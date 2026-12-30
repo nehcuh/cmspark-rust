@@ -626,18 +626,29 @@ impl Workspace {
             }),
             cx.subscribe(&search, |s, _, e, cx| {
                 if matches!(e, InputEvent::Change) {
-                    if s.history_find.take().is_some() {
-                        cx.notify();
-                    }
+                    s.history_find = None;
+                    // Clearing or pasting a phrase is one edit. Only debounce
+                    // incremental typing and requests to a linked companion.
+                    let raw = s.search.read(cx).value();
+                    let query = store::ThreadLookup::list_query(&raw);
+                    let immediate = s.local.is_some()
+                        && (query.is_empty()
+                            || (s.debounce.is_none() && s.history_view.is_bulk_search(query)));
                     s.debounce = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(160))
-                            .await;
+                        if !immediate {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(160))
+                                .await;
+                        }
                         let _ = this.update(cx, |s, cx| {
-                            s.refresh(cx);
+                            s.debounce = None;
+                            if s.local.is_none() || s.history_query_pending(cx) {
+                                s.refresh(cx);
+                            }
                             cx.notify()
                         });
                     }));
+                    cx.notify();
                 }
             }),
             cx.subscribe(&key, |s, _, e, cx| {
@@ -1785,11 +1796,8 @@ impl Workspace {
         if let Some(db) = &self.local {
             match db.list(&q, self.archived) {
                 Ok(rows) => {
-                    self.history_view.sync(
-                        &rows,
-                        db.selected,
-                        self.archived || !store::ThreadLookup::list_query(&q).is_empty(),
-                    );
+                    self.history_view
+                        .sync(&rows, db.selected, self.archived, &q);
                     self.rows = rows;
                     #[cfg(feature = "native-runtime")]
                     self.sync_filtered_project();
@@ -1812,11 +1820,8 @@ impl Workspace {
         if let Some(db) = &self.local
             && let Ok(rows) = db.with_nonblocking_busy_timeout_ref(|db| db.list(&q, self.archived))
         {
-            self.history_view.sync(
-                &rows,
-                db.selected,
-                self.archived || !store::ThreadLookup::list_query(&q).is_empty(),
-            );
+            self.history_view
+                .sync(&rows, db.selected, self.archived, &q);
             self.rows = rows;
             self.sync_filtered_project();
         }

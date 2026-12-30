@@ -54,6 +54,7 @@ pub(crate) struct State {
     neighbors: HashSet<i64>,
     focus: Option<Focus>,
     filtering: bool,
+    query: String,
     pub(super) scroll: gpui_kit::ScrollHandle,
     pub(super) long_scroll: gpui_kit::UniformListScrollHandle,
     reveal: std::cell::Cell<bool>,
@@ -75,12 +76,13 @@ impl State {
             neighbors: HashSet::new(),
             focus: None,
             filtering: false,
+            query: String::new(),
             // Share the offset when folding or filtering crosses the threshold.
             scroll: long_scroll.0.borrow().base_handle.clone(),
             long_scroll: long_scroll.clone(),
             reveal: std::cell::Cell::new(false),
         };
-        view.sync(rows, 0, false);
+        view.sync(rows, 0, false, "");
         view
     }
 
@@ -101,6 +103,16 @@ impl State {
         }
     }
 
+    pub(crate) fn is_bulk_search(&self, query: &str) -> bool {
+        !self.query.starts_with(query)
+            && query
+                .strip_prefix(&self.query)
+                .unwrap_or(query)
+                .chars()
+                .nth(2)
+                .is_some()
+    }
+
     pub(crate) fn leave_focus(&mut self) {
         self.focus = None;
     }
@@ -114,13 +126,25 @@ impl State {
     /// Refresh only when the history changes, never on animation frames.
     /// During search the store has already ranked a subset. Do not infer
     /// different relationships from whichever rows survived the filter.
-    pub(crate) fn sync(&mut self, rows: &[store::Thread], selected: i64, filtering: bool) {
+    pub(crate) fn sync(
+        &mut self,
+        rows: &[store::Thread],
+        selected: i64,
+        archived: bool,
+        raw: &str,
+    ) {
+        let query = store::ThreadLookup::list_query(raw);
+        let filtering = archived || !query.is_empty();
+        let changed = self.query != query;
+        if changed {
+            query.clone_into(&mut self.query);
+        }
         let previously_filtered = std::mem::replace(&mut self.filtering, filtering);
         if self.mode != Mode::Related || filtering {
             self.focus = None;
             self.related.clear();
             self.neighbors.clear();
-            if filtering && !previously_filtered {
+            if filtering && (changed || !previously_filtered) {
                 self.scroll.set_offset(Default::default());
             }
         } else {
@@ -156,6 +180,8 @@ impl State {
                     members.push(r.id);
                 }
             };
+            // A manual topic takes precedence even when its label happens to
+            // be another chat's inferred title. Explicit tags can still link it.
             if let Some(folder) = r.folder.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
                 add(Reason::Folder(folder.to_owned()));
             } else {
@@ -221,8 +247,8 @@ impl State {
     }
 }
 
-// Prefer literal phrases to arbitrary sliding windows. Strip request
-// boilerplate before extracting a bounded number of prefixes per phrase.
+// Emit complete subjects. A truncated prefix shared by two longer subjects
+// would otherwise survive in the focused view even after sorting by length.
 fn title_terms(title: &str) -> Vec<String> {
     let text = title.chars().take(72).collect::<String>();
     let mut out = Vec::new();
@@ -232,7 +258,7 @@ fn title_terms(title: &str) -> Vec<String> {
             "请问", "请", "帮我", "帮忙", "麻烦", "一下", "如何", "怎么", "继续", "现在", "我们",
             "你看", "看下", "能否", "可以", "需要", "关于", "分析", "整理", "核对", "检查", "总结",
             "介绍", "搜索", "查找", "查询", "阅读", "改进", "优化", "解释", "编写", "导出", "生成",
-            "对比", "比较",
+            "对比", "比较", "起草", "撰写", "编制", "复核", "审阅", "校对", "修订",
         ]
         .iter()
         .find_map(|p| phrase.strip_prefix(*p))
@@ -240,8 +266,7 @@ fn title_terms(title: &str) -> Vec<String> {
             phrase = rest;
         }
         // Ignore requests about the form of the reply and generic questions.
-        // Do this before prefix extraction so a truncated instruction cannot
-        // become a heading. Other phrases in the same title are still usable.
+        // Other phrases in the same title are still usable.
         if [
             "只回答",
             "只回复",
@@ -276,13 +301,34 @@ fn title_terms(title: &str) -> Vec<String> {
         {
             continue;
         }
-        // Prefer a complete short phrase when two titles share it.
-        // Every Han scalar in the selected range occupies three UTF-8 bytes.
-        let length = phrase.len() / 3;
-        for width in (4..=length.min(12)).filter(|w| *w == length || w % 2 == 0) {
-            let prefix = &phrase[..width * 3];
-            if !matches!(
-                prefix,
+        // Keep at least four Han characters after removing a trailing action.
+        // Keep the distinguishing noun even if the first four characters match.
+        let subject = [
+            "整理",
+            "导出",
+            "复核",
+            "核对",
+            "检查",
+            "审阅",
+            "校对",
+            "修订",
+            "起草",
+            "撰写",
+            "编制",
+            "编写",
+            "生成",
+            "归档",
+            "翻译",
+            "初稿",
+            "修订版",
+        ]
+        .iter()
+        .find_map(|suffix| phrase.strip_suffix(*suffix))
+        .filter(|s| s.chars().nth(3).is_some())
+        .unwrap_or(phrase);
+        if subject.chars().nth(3).is_some()
+            && !matches!(
+                subject,
                 "使用方法"
                     | "解决方案"
                     | "方案设计"
@@ -291,20 +337,24 @@ fn title_terms(title: &str) -> Vec<String> {
                     | "主要内容"
                     | "编程语言"
                     | "官方网站"
-            ) {
-                out.push(prefix.to_owned());
-            }
+            )
+        {
+            out.push(subject.to_owned());
         }
     }
-    // A shared product token alone ("CMspark …") is not a topic. Use a
-    // second word or an exact standalone name, ignoring ASCII case.
-    let mut words = text
+    // Strip verbs only at the edge. In a subject like "release review
+    // checklist", the middle word distinguishes it from other checklists.
+    if !text.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return out;
+    }
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<_> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| {
             w.len() >= 2
                 && w.bytes().any(|b| b.is_ascii_alphabetic())
                 && !matches!(
-                    w.to_ascii_lowercase().as_str(),
+                    *w,
                     "http"
                         | "https"
                         | "please"
@@ -321,14 +371,51 @@ fn title_terms(title: &str) -> Vec<String> {
                         | "to"
                         | "and"
                         | "for"
+                        | "can"
+                        | "you"
+                        | "me"
+                        | "of"
                 )
-        });
-    if let Some(first) = words.next() {
-        if let Some(next) = words.next() {
-            out.push(format!("{first} {next}").to_ascii_lowercase());
-        } else if first.len() >= 4 && text.trim() == first {
-            out.push(first.to_ascii_lowercase());
-        }
+        })
+        .collect();
+    let action = |w: &str| {
+        matches!(
+            w,
+            "review"
+                | "draft"
+                | "prepare"
+                | "edit"
+                | "write"
+                | "check"
+                | "verify"
+                | "summarize"
+                | "update"
+                | "revise"
+                | "audit"
+                | "generate"
+                | "create"
+                | "analyze"
+        )
+    };
+    let mut subject = words.as_slice();
+    if let [verb, rest @ ..] = subject
+        && action(verb)
+    {
+        subject = rest;
+    }
+    if let [rest @ .., verb] = subject
+        && rest.len() >= 2
+        && action(verb)
+    {
+        subject = rest;
+    }
+    if subject.len() >= 2 {
+        out.push(subject.join(" "));
+    } else if let [word] = subject
+        && word.len() >= 4
+        && lower.trim() == *word
+    {
+        out.push((*word).to_owned());
     }
     out
 }
@@ -463,6 +550,12 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn history_query_pending(&self, cx: &gpui_kit::App) -> bool {
+        self.local.is_some()
+            && self.history_view.query
+                != store::ThreadLookup::list_query(&self.search.read(cx).value())
+    }
+
     pub(super) fn history_modes(&self, cx: &Context<Self>) -> Div {
         let mut buttons = h_flex().flex_none().w_full().mt_2().gap_1();
         for (mode, key, id, name, hint) in [
@@ -518,10 +611,15 @@ impl Workspace {
                         }
                         s.history_view.mode = mode;
                         let selected = s.local.as_ref().map_or(0, |db| db.selected);
-                        let filtering =
-                            !store::ThreadLookup::list_query(&s.search.read(cx).value()).is_empty();
-                        s.history_view.sync(&s.rows, selected, filtering);
-                        s.reveal_history_selection();
+                        if !s.history_query_pending(cx) {
+                            s.history_view.sync(
+                                &s.rows,
+                                selected,
+                                s.archived,
+                                &s.search.read(cx).value(),
+                            );
+                            s.reveal_history_selection();
+                        }
                         if let Some(db) = &s.local
                             && let Err(e) = db.set("history_view", key)
                         {
@@ -532,7 +630,11 @@ impl Workspace {
             );
         }
         let selected = self.local.as_ref().map_or(0, |db| db.selected);
-        if self.history_view.mode != Mode::Related || selected == 0 || self.history_view.filtering {
+        if self.history_view.mode != Mode::Related
+            || selected == 0
+            || self.history_view.filtering
+            || self.history_query_pending(cx)
+        {
             return buttons;
         }
         let focused = self.history_view.focus_for(selected).is_some();
@@ -759,7 +861,7 @@ mod tests {
     #[test]
     fn title_matches_respect_section_kind_project_and_specific_phrase() {
         let terms = super::title_terms("请用中文简短回答，城市更新规划");
-        assert_eq!(terms, ["城市更新", "城市更新规划"]);
+        assert_eq!(terms, ["城市更新规划"]);
         assert!(super::title_terms("请只返回列表，谁？").is_empty());
         let mut db = Store::memory();
         let a = completed(&mut db, "CMspark 会议纪要整理");
@@ -797,6 +899,43 @@ mod tests {
         let matches = &state.focus_for(a).unwrap().matches;
         assert_eq!(matches.len(), 1);
         assert!(matches.contains_key(&b));
+    }
+
+    #[test]
+    fn title_actions_vary_but_common_prefixes_are_not_secondary_links() {
+        let mut db = Store::memory();
+        let chinese = completed(&mut db, "起草河谷隧道排水技术备忘录");
+        let check = completed(&mut db, "请核对河谷隧道排水技术备忘录");
+        let revise = completed(&mut db, "河谷隧道排水技术备忘录修订版");
+        let other = completed(&mut db, "核对河谷隧道排水技术验收标准");
+        let english = completed(&mut db, "Please prepare Opal QA report");
+        let peer = completed(&mut db, "CHECK Opal QA report");
+        let unrelated = completed(&mut db, "Check Opal QA calendar");
+        let manual = completed(&mut db, "河谷隧道排水技术备忘录");
+        db.host_update(
+            manual,
+            &serde_json::json!({"updates":{"topic_folder":"河谷隧道排水技术备忘录"}}),
+        )
+        .unwrap();
+        let mut rows = db.list("", false).unwrap();
+        let mut state = State::new(Some("related"), &rows);
+        for _ in 0..2 {
+            state.index(&rows, Some(chinese));
+            let links = &state.focus_for(chinese).unwrap().matches;
+            assert_eq!(links.len(), 2);
+            for id in [check, revise] {
+                assert_eq!(links[&id], state.related[&chinese]);
+            }
+            assert!(matches!(state.related[&manual], Reason::Folder(_)));
+            state.index(&rows, Some(english));
+            let links = &state.focus_for(english).unwrap().matches;
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[&peer], state.related[&english]);
+            for id in [other, unrelated, manual] {
+                assert!(!state.neighbors.contains(&id));
+            }
+            rows.reverse();
+        }
     }
 
     #[gpui_kit::test]
@@ -904,6 +1043,31 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn changing_search_hides_stale_results_until_the_new_rows_arrive(cx: &mut TestAppContext) {
+        let (win, app) = crate::tests::fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let db = s.local.as_mut().unwrap();
+                completed(db, "港口报告");
+                completed(db, "车辆调度");
+                s.search.update(cx, |v, cx| v.set_value("港口", w, cx));
+                s.refresh(cx);
+            });
+            w.render_frame(cx);
+            assert!(w.find("thread-1").visible());
+            app.update(cx, |s, cx| {
+                s.search.update(cx, |v, cx| v.set_value("车辆", w, cx));
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("thread-1").is_none(), "old hit still actionable");
+            app.update(cx, |s, cx| s.refresh(cx));
+            w.render_frame(cx);
+            assert!(w.find("thread-2").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn long_history_renders_a_window_and_reveals_deep_matches(cx: &mut TestAppContext) {
         let (win, app) = crate::tests::fixture(cx, false);
         cx.update_window(win, |_, w, cx| {
@@ -949,6 +1113,24 @@ mod tests {
             assert!(w.try_find("thread-600").is_none());
             app.update(cx, |s, cx| {
                 s.search.update(cx, |v, cx| v.set_value("已完成", w, cx));
+                s.refresh(cx);
+            });
+            w.render_frame(cx);
+            w.render_frame(cx);
+            assert!(w.find("thread-hit-600").visible());
+            // A background refresh keeps the reader's position. Replacing a
+            // broad search with another broad search starts at the best hit.
+            app.read(cx)
+                .history_view
+                .long_scroll
+                .scroll_to_item(425, gpui_kit::ScrollStrategy::Top);
+            w.render_frame(cx);
+            w.render_frame(cx);
+            app.update(cx, |s, cx| s.refresh(cx));
+            w.render_frame(cx);
+            assert!(w.try_find("thread-600").is_none());
+            app.update(cx, |s, cx| {
+                s.search.update(cx, |v, cx| v.set_value("出差报销", w, cx));
                 s.refresh(cx);
             });
             w.render_frame(cx);

@@ -187,9 +187,11 @@ impl Workspace {
         self.page == Page::Chat
             && self.panel == Panel::Models
             && self.can_pick_model()
-            && self.connection_state.request.is_none()
             && Arc::ptr_eq(&visit.session, &self.host.book.session)
             && Arc::ptr_eq(&visit.generation, &self.connection_state.generation)
+    }
+    fn can_activate_saved(&self, visit: &PickerVisit) -> bool {
+        self.same_picker(visit) && self.connection_state.request.is_none()
     }
     pub(crate) fn load_picker_connections(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.host.book.session = Arc::new(());
@@ -206,7 +208,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.host.book.busy
-            || !self.same_picker(&visit)
+            || !self.can_activate_saved(&visit)
             || !self.host.book.labels.contains(&label)
         {
             return;
@@ -235,7 +237,7 @@ impl Workspace {
             let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 s.host.book.busy = false;
                 cx.notify();
-                if !yes || !s.same_picker(&visit) {
+                if !yes || !s.can_activate_saved(&visit) {
                     return;
                 }
                 if asked.elapsed() >= Duration::from_secs(60) {
@@ -369,6 +371,9 @@ impl Workspace {
         };
         let before = self.model_record(cx);
         let editor = self.connection_state.edit_generation.clone();
+        // A cold start reads the current catalog and stored labels in parallel.
+        // Labels may arrive first. Only activation requires both to be idle.
+        let list_only = matches!(task, Task::List);
         self.host.book.busy = true;
         if picker.is_some() {
             self.host.book.picker_message.clear();
@@ -383,7 +388,8 @@ impl Workspace {
                 cx.notify();
                 if s.studio.quitting
                     || match &picker {
-                        Some(visit) => !s.same_picker(visit),
+                        Some(visit) if list_only => !s.same_picker(visit),
+                        Some(visit) => !s.can_activate_saved(visit),
                         None => s.page != Page::Settings,
                     }
                     || !std::sync::Arc::ptr_eq(&editor, &s.connection_state.edit_generation)
@@ -555,6 +561,121 @@ mod tests {
                     .is_empty()
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn picker_enter_on_saved_address_reviews_the_receiver_even_if_catalog_arrives_last(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt;
+        let dir = crate::store::private_test_dir();
+        execute(dir.path(), Task::Save(example("saved-test-key"))).unwrap();
+        let db = crate::Store::open(dir.path()).unwrap();
+        let (win, app) = crate::tests::fixture_with_store(cx, db, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.model.update(cx, |m, cx| m.set_value("before", w, cx));
+                s.settings(true, w, cx);
+            });
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.input("待发问题", cx);
+            w.click("choose", cx);
+            // Simulate a slower automatic local catalog read. The saved
+            // connection should still be shown, but not usable until idle.
+            app.update(cx, |s, _| s.connection_state.request = Some(Arc::default()));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("picker-saved", 0usize)).disabled(), Some(true));
+            app.update(cx, |s, cx| {
+                s.connection_state.cancel_list();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("model-filter", cx);
+            w.input("example.org", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("picker-apply").label(), Some("核对连接"));
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (_, detail) = cx.pending_prompt().unwrap();
+        assert!(detail.contains("https://example.org/v1") && detail.contains("synthetic"));
+        assert!(!detail.contains("saved-test-key"));
+        cx.simulate_prompt_answer("取消");
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            let s = app.read(cx);
+            assert!(s.panel == Panel::Models && s.chosen == "before");
+            assert_eq!(s.input.read(cx).value().as_ref(), "待发问题");
+            assert!(!s.approved(cx));
+            w.click("picker-apply", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("本次允许联网并使用");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let s = app.read(cx);
+            assert!(s.approved(cx) && s.panel == Panel::None);
+            assert_eq!(s.chosen, "synthetic");
+            assert_eq!(s.endpoint, "https://example.org/v1");
+            assert_eq!(
+                s.local.as_ref().unwrap().get("model").unwrap().as_deref(),
+                Some("before")
+            );
+            assert_eq!(s.input.read(cx).value().as_ref(), "待发问题");
+            assert_eq!(s.count(), 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn picker_duplicate_model_across_services_needs_an_explicit_choice(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt;
+        let (win, app) = crate::tests::fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.model.update(cx, |m, cx| m.set_value("before", w, cx));
+                s.settings(true, w, cx);
+                s.models = vec!["synthetic".into()];
+                s.host.book.labels = vec![example("unused-test-key").label.clone()];
+            });
+            w.render_frame(cx);
+            w.click("choose", cx);
+            w.render_frame(cx);
+            w.click("model-filter", cx);
+            w.input("synthetic", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("picker-apply").disabled(), Some(true));
+            w.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        cx.update_window(win, |_, w, cx| {
+            let s = app.read(cx);
+            assert!(s.panel == Panel::Models && s.chosen == "before");
+            // A manual ID remains available on this service even when
+            // another saved service offers that ID and the catalog is empty.
+            app.update(cx, |s, cx| {
+                s.models.clear();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("picker-manual", cx);
+            let s = app.read(cx);
+            assert!(s.panel == Panel::None && s.chosen == "synthetic");
+            assert_eq!(s.active_endpoint().unwrap().provider(), Provider::Local);
+            assert!(!s.approved(cx));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

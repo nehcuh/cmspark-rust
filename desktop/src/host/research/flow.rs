@@ -268,7 +268,13 @@ fn main_regrant_cannot_restore_the_failed_lookups_receipts(cx: &mut TestAppConte
     interrupted_lookup(cx, Interruption::AfterRead, true);
 }
 
+#[gpui_kit::test]
+fn main_resume_when_proxy_closes_with_a_partial_json_document(cx: &mut TestAppContext) {
+    interrupted_lookup(cx, Interruption::PartialJson, false);
+}
+
 enum Interruption {
+    PartialJson,
     AfterRead,
     AfterSearch,
     InvalidReads,
@@ -290,10 +296,11 @@ fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bo
     const DRAFT: &str = "下一条尚未发送的私人草稿";
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    let after_read = matches!(failure, Interruption::AfterRead);
+    let after_read = matches!(failure, Interruption::AfterRead | Interruption::PartialJson);
+    let partial_json = matches!(failure, Interruption::PartialJson);
     let rejected = matches!(failure, Interruption::InvalidReads);
     let cut = match failure {
-        Interruption::AfterRead => 3,
+        Interruption::AfterRead | Interruption::PartialJson => 3,
         Interruption::AfterSearch => 2,
         Interruption::InvalidReads => 4,
     };
@@ -326,7 +333,9 @@ fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bo
                         }));
                         // A real 200 response cut off mid-body, not a fabricated
                         // database failure or an error returned by a fake model.
-                        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{{\"choices\":[").unwrap();
+                        let prefix = r#"{"choices":["#;
+                        let len = if partial_json { prefix.len() } else { 500 };
+                        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{prefix}").unwrap();
                         return;
                     }
                     if round == cut + 1 {

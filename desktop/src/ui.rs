@@ -655,6 +655,7 @@ impl Workspace {
             label
         };
         let hit_line = hit.map(|m| m.line);
+        let query = self.search.read(cx).value();
         Button::new(SharedString::from(format!("thread-{id}")))
             .ghost()
             .w_full()
@@ -703,6 +704,9 @@ impl Workspace {
                 v.child(muted("已中断", cx).flex_none().text_size(px(11.5)))
             })
             .on_click(cx.listener(move |s, _, w, cx| {
+                if s.search.read(cx).value() != query {
+                    return;
+                }
                 s.choose(&id, w, cx);
                 if let Some(line) = hit_line
                     && s.id() == id
@@ -717,10 +721,30 @@ impl Workspace {
 
     fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
-        let rows = self.history_items(cx);
+        let pending = self.history_query_pending(cx);
         let selection = self.id();
-        self.scroll_history_to_selection(&rows, &selection);
-        let entries = if rows.len() > history_view::VIRTUALIZE_AFTER {
+        let rows = if pending {
+            vec![]
+        } else {
+            let rows = self.history_items(cx);
+            self.scroll_history_to_selection(&rows, &selection);
+            rows
+        };
+        let entries = if pending {
+            v_flex()
+                .flex_1()
+                .px_3()
+                .pt_5()
+                .child(muted(
+                    if self.debounce.is_some() {
+                        "正在查找对话…"
+                    } else {
+                        "未能读取对话，请重试"
+                    },
+                    cx,
+                ))
+                .into_any_element()
+        } else if rows.len() > history_view::VIRTUALIZE_AFTER {
             // UniformList measures the first row. Give headings and chats the
             // same outer height and leave space for body hits during search.
             let height = if self.rows.iter().any(|r| r.hit.is_some()) {
@@ -3443,6 +3467,13 @@ impl Workspace {
           .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{}   {}",self.form_provider().label(),self.base.read(cx).value())))
           .child(muted("此服务将收到 API 密钥。发送对话会附带历史上下文。生成纪要、分析页面或拆解目标会提交所选内容。请核对域名和信息范围。",cx))
           .child(h_flex().child(Button::new("authorize-model").small().label(if self.editing_active_approval(cx) {"撤销当前授权并停止请求"}else if approved{"取消草稿联网授权"}else{"确认本次运行可连接此地址"})
-            .on_click(cx.listener(|s,_,w,cx|s.toggle_approval(w,cx)))))
+            .on_click(cx.listener(|s,_,w,cx|s.toggle_approval(w,cx))))
+            .when(approved, |row| row.child(
+                Button::new("model-proxy-compat").small().ghost()
+                  .label(if self.form_model_proxy() {"关闭模型代理兼容"} else {"开启模型代理兼容"})
+                  .tooltip("仅在信任本机代理时开启。允许此连接使用 198.18/15 合成地址，仍校验 HTTPS 域名和证书。仅本次运行有效。")
+                  .on_click(cx.listener(|s,_,w,cx|s.toggle_model_proxy(w,cx)))
+            )))
+          .when(approved && self.form_model_proxy(), |v| v.child(muted("本次运行允许当前地址经可信代理连接（198.18/15），仍校验 HTTPS 证书。",cx)))
     }
 }

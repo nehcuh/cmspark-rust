@@ -2,6 +2,16 @@
 //! The picker has its own input so cancelling never saves a model or edits a draft.
 use super::*;
 
+#[derive(PartialEq, Eq)]
+enum PickerTarget {
+    Model(String),
+    #[cfg(feature = "native-runtime")]
+    Saved(crate::host::book::Label),
+    Manual,
+    Ambiguous,
+    Waiting,
+}
+
 impl Workspace {
     pub(crate) fn can_pick_model(&self) -> bool {
         #[cfg(feature = "native-runtime")]
@@ -95,24 +105,68 @@ impl Workspace {
         hits
     }
 
+    // Keyboard and button must resolve the same visible results. A saved
+    // connection can match on its address or protocol, not just its model ID.
+    fn picker_target(&self, name: &str, hits: &[usize]) -> PickerTarget {
+        if name.is_empty() || self.connection_state.request.is_some() {
+            return PickerTarget::Waiting;
+        }
+        #[cfg(feature = "native-runtime")]
+        {
+            let book = &self.host.book;
+            if book.busy {
+                return PickerTarget::Waiting;
+            }
+            let query = name.to_lowercase();
+            let mut saved = book.labels.iter().filter(|label| label.matches(&query));
+            if let Some(label) = saved.next() {
+                if !book.picker_message.is_empty() || !hits.is_empty() || saved.next().is_some() {
+                    return PickerTarget::Ambiguous;
+                }
+                return PickerTarget::Saved(label.clone());
+            }
+        }
+        if let Some(&idx) = hits.iter().find(|&&idx| self.models[idx] == name) {
+            PickerTarget::Model(self.models[idx].clone())
+        } else if let [idx] = hits {
+            PickerTarget::Model(self.models[*idx].clone())
+        } else if hits.is_empty() {
+            PickerTarget::Manual
+        } else {
+            PickerTarget::Ambiguous
+        }
+    }
+
     pub(crate) fn confirm_model_query(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.apply_model_query(None, w, cx)
+    }
+
+    fn apply_model_query(
+        &mut self,
+        expected: Option<&PickerTarget>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let value = self.model_query.read(cx).value();
         let name = value.trim();
         if name.is_empty() || self.model_query.read(cx).is_composing() {
             return;
         }
         let hits = self.model_hits(&name.to_lowercase());
-        let target = if let Some(id) = self.models.iter().find(|id| id.as_str() == name) {
-            id.clone()
-        } else if let [idx] = hits.as_slice() {
-            self.models[*idx].clone()
-        } else if hits.is_empty() {
-            name.to_owned()
-        } else {
-            // The live hint names the ambiguity. Never turn a filter into an ID.
+        let target = self.picker_target(name, &hits);
+        if expected.is_some_and(|previous| *previous != target) {
             return;
-        };
-        self.use_model(target, &self.connection_state.generation.clone(), w, cx)
+        }
+        let generation = self.connection_state.generation.clone();
+        match target {
+            PickerTarget::Model(model) => self.use_model(model, &generation, w, cx),
+            PickerTarget::Manual => self.use_model(name.to_owned(), &generation, w, cx),
+            #[cfg(feature = "native-runtime")]
+            PickerTarget::Saved(label) => {
+                self.choose_stored_connection(label, self.picker_visit(), w, cx);
+            }
+            PickerTarget::Ambiguous | PickerTarget::Waiting => {}
+        }
     }
 
     fn model_rows(
@@ -298,8 +352,24 @@ impl Workspace {
         let partial = !search.is_empty()
             && !hits.is_empty()
             && !hits.iter().any(|i| self.models[*i] == query.trim());
-        let ambiguous = partial && hits.len() > 1;
         let typed = query.trim().to_owned();
+        let target = self.picker_target(&typed, &hits);
+        let (apply_label, tip, enabled) = match &target {
+            PickerTarget::Waiting => ("切换", "请先选择型号或连接", false),
+            PickerTarget::Ambiguous => ("切换", "请点选具体型号或连接", false),
+            PickerTarget::Manual => ("使用此 ID", "在当前服务使用输入的完整模型 ID", ready),
+            PickerTarget::Model(_) => ("切换", "使用匹配的完整型号 · Enter", ready),
+            #[cfg(feature = "native-runtime")]
+            PickerTarget::Saved(_) => (
+                "核对连接",
+                "确认已存连接的接收方 · Enter",
+                self.can_pick_model(),
+            ),
+        };
+        let ambiguous = target == PickerTarget::Ambiguous;
+        let manual = partial
+            || (hits.is_empty() && !matches!(target, PickerTarget::Manual | PickerTarget::Waiting));
+        let show_hint = hits.is_empty() && !loading && !manual;
         let base = self.base.read(cx).value();
         let key = self.key.read(cx).value();
         let address = if inference::validate_endpoint(provider, base.trim()).is_ok()
@@ -434,22 +504,17 @@ impl Workspace {
                         Button::new("picker-apply")
                             .small()
                             .primary()
-                            .label(if hits.is_empty() {
-                                "使用此 ID"
-                            } else {
-                                "切换"
-                            })
-                            .tooltip(if ambiguous {
-                                "请选择具体型号"
-                            } else if hits.is_empty() {
-                                "使用输入的完整模型 ID"
-                            } else {
-                                "使用匹配的完整型号 · Enter"
-                            })
-                            .disabled(!ready || search.is_empty() || ambiguous)
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                if s.picker_ready(&generation, cx) {
-                                    s.confirm_model_query(w, cx)
+                            .label(apply_label)
+                            .tooltip(tip)
+                            .disabled(!enabled)
+                            .on_click(cx.listener({
+                                let typed = typed.clone();
+                                move |s, _, w, cx| {
+                                    if Arc::ptr_eq(&generation, &s.connection_state.generation)
+                                        && s.model_query.read(cx).value().trim() == typed
+                                    {
+                                        s.apply_model_query(Some(&target), w, cx)
+                                    }
                                 }
                             })),
                     ),
@@ -458,7 +523,7 @@ impl Workspace {
                 v.child(muted(self.connection.clone(), cx))
             })
             .when(ambiguous, |v| {
-                v.child(muted("有多个匹配项，请点选具体型号。", cx))
+                v.child(muted("有多个匹配项，请点选具体型号或连接。", cx))
             })
             .when(!hits.is_empty(), |v| {
                 v.child(
@@ -469,15 +534,15 @@ impl Workspace {
                         .child(self.model_rows(hits.clone(), true, cx)),
                 )
             })
-            .when(hits.is_empty() && !loading, |v| v.child(muted(hint, cx)))
-            .when(partial, |v| {
+            .when(show_hint, |v| v.child(muted(hint, cx)))
+            .when(manual, |v| {
                 let token = self.connection_state.generation.clone();
                 v.child(
                     Button::new("picker-manual")
                         .small()
                         .ghost()
                         .disabled(!ready)
-                        .label("直接使用输入的完整 ID")
+                        .label("在当前服务使用输入的完整 ID")
                         .on_click(cx.listener(move |s, _, w, cx| {
                             if s.model_query.read(cx).value().trim() == typed {
                                 s.use_model(typed.clone(), &token, w, cx)

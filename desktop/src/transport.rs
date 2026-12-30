@@ -63,6 +63,7 @@ fn validate_addresses(addresses: &[SocketAddr]) -> Result<(), ConnectError> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DnsPolicy {
     Public,
+    ApprovedModel,
     #[cfg(feature = "native-runtime")]
     AnonymousMcp,
     #[cfg(feature = "native-runtime")]
@@ -127,6 +128,20 @@ impl TlsTarget {
             fixture: None,
         }
     }
+    pub(crate) async fn connect_approved_model(
+        &self,
+        proxy_compat: bool,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
+        // Only the approved receiver may use a synthetic proxy route. Never
+        // accept arbitrary private addresses, mixed answers or non-HTTPS ports.
+        self.open(if proxy_compat {
+            DnsPolicy::ApprovedModel
+        } else {
+            DnsPolicy::Public
+        })
+        .await
+    }
+
     pub async fn connect(
         &self,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
@@ -544,6 +559,41 @@ pub(crate) mod fixture {
             }
         });
         (peer, server)
+    }
+
+    #[test]
+    fn approved_model_adds_only_pure_synthetic_https_answers() {
+        let proxy = "198.18.1.100:443".parse().unwrap();
+        let pool = vec![proxy, "198.19.2.11:443".parse().unwrap()];
+        let policy = DnsPolicy::ApprovedModel;
+        assert_eq!(
+            destinations(pool.clone(), DnsPolicy::Public),
+            Err(ConnectError::NonPublic)
+        );
+        assert_eq!(destinations(pool.clone(), policy), Ok(pool));
+        assert!(destinations(vec![], policy).is_err());
+        let public = "8.8.8.8:443".parse().unwrap();
+        assert_eq!(destinations(vec![public], policy), Ok(vec![public]));
+        assert_eq!(
+            destinations(vec![proxy, public], policy),
+            Err(ConnectError::NonPublic)
+        );
+        for address in [
+            "127.0.0.1:443",
+            "10.0.0.1:443",
+            "[::1]:443",
+            "198.18.1.100:8443",
+            "[::ffff:0:c612:164]:443",
+        ] {
+            let denied = address.parse().unwrap();
+            for answers in [vec![denied], vec![proxy, denied]] {
+                assert_eq!(
+                    destinations(answers, policy),
+                    Err(ConnectError::NonPublic),
+                    "{address}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "native-runtime")]

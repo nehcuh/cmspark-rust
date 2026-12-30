@@ -110,7 +110,10 @@ impl Cancellation<'_> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Value, String> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| BAD_RESPONSE)?;
+    // A gateway may close a truncated document with a valid HTTP length.
+    // An unfinished value is a lost reply, never an executable tool call.
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|e| if e.is_eof() { LOST_BODY } else { BAD_RESPONSE })?;
     if !value["error"].is_null() {
         return Err(SERVICE_ERROR.into());
     }
@@ -381,6 +384,10 @@ impl Endpoint {
             };
             let mut consume = |data: &[u8]| {
                 cancel.check()?;
+                #[cfg(test)]
+                if let Some(probe) = &self.live_probe {
+                    probe.response(data);
+                }
                 answer.consume(data, &mut emit)
             };
             while let Some(frame) = {
@@ -419,6 +426,10 @@ impl Endpoint {
                 }
             }
             if json_mode == Some(true) {
+                #[cfg(test)]
+                if let Some(probe) = &self.live_probe {
+                    probe.response(&json_bytes);
+                }
                 let value = parse(&json_bytes)?;
                 answer.complete_json(&value, &mut emit)?;
                 return answer.finish();

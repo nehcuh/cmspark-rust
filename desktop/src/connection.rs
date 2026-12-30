@@ -17,6 +17,7 @@ enum Activation {
 // committed provider, approval and endpoints until a successful transaction.
 struct Draft {
     provider: Provider,
+    proxy_compat: bool,
     approval: Option<Approval>,
     observed_key: Zeroizing<String>,
     previous_models: Vec<String>,
@@ -272,6 +273,11 @@ impl Workspace {
         self.connection_state.draft = Some(Draft {
             provider: self.connection_state.provider,
             approval: self.connection_state.approval.clone(),
+            proxy_compat: self
+                .connection_state
+                .remote
+                .as_ref()
+                .is_some_and(Endpoint::model_proxy_compat),
             observed_key: Zeroizing::new(self.committed_key().to_owned()),
             previous_models: self.models.clone(),
             previous_message: std::mem::take(&mut self.connection),
@@ -307,6 +313,7 @@ impl Workspace {
         self.connection_state.cancel_list();
         if let Some(draft) = &mut self.connection_state.draft {
             draft.approval = None;
+            draft.proxy_compat = false;
             draft.observed_key = Zeroizing::new(self.key.read(cx).value().to_string());
         }
         self.models.clear();
@@ -388,6 +395,31 @@ impl Workspace {
                 && b == self.base.read(cx).value().trim()
                 && k.as_str() == self.key.read(cx).value().as_ref()
         })
+    }
+    pub(crate) fn form_model_proxy(&self) -> bool {
+        self.connection_state.draft.as_ref().map_or_else(
+            || {
+                self.connection_state
+                    .remote
+                    .as_ref()
+                    .is_some_and(Endpoint::model_proxy_compat)
+            },
+            |d| d.proxy_compat,
+        )
+    }
+    pub(crate) fn toggle_model_proxy(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.check_destination(w, cx) || !self.form_approved(cx) {
+            return;
+        }
+        self.begin_connection_draft();
+        self.connection_state.cancel_list();
+        self.connection_state.edit_generation = Arc::new(());
+        if let Some(draft) = &mut self.connection_state.draft {
+            draft.proxy_compat = !draft.proxy_compat;
+        }
+        self.models.clear();
+        self.connection = "可重新获取模型。保存后才用于对话。".into();
+        cx.notify();
     }
     pub(crate) fn editing_active_approval(&self, cx: &App) -> bool {
         self.approved(cx)
@@ -636,6 +668,7 @@ impl Workspace {
             Endpoint::local(&base, &key)
         } else if self.form_approved(cx) {
             Endpoint::confirm_remote(provider, &base, &key)
+                .map(|ep| ep.with_model_proxy_compat(self.form_model_proxy()))
         } else {
             Err("先核对服务地址并确认本次联网授权".into())
         };
@@ -690,6 +723,19 @@ impl Workspace {
                 );
                 if self.endpoint != base && origin(&self.endpoint) == origin(&base) {
                     detail.push_str("\n同一服务的地址路径有变化。");
+                }
+                if self
+                    .connection_state
+                    .remote
+                    .as_ref()
+                    .is_some_and(Endpoint::model_proxy_compat)
+                    != endpoint.model_proxy_compat()
+                {
+                    detail.push_str(if endpoint.model_proxy_compat() {
+                        "\n本次运行允许此地址使用可信代理的合成地址。"
+                    } else {
+                        "\n将关闭此地址的模型代理兼容。"
+                    });
                 }
                 if self.committed_key() != key.as_str() {
                     detail.push_str("\n连接密钥有变化。");

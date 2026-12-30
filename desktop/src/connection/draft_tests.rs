@@ -12,6 +12,54 @@ use std::{
 };
 
 #[gpui_kit::test]
+fn proxy_opt_in_follows_one_approved_connection_not_the_model_or_next_draft(
+    cx: &mut TestAppContext,
+) {
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.page(Page::Settings, w, cx);
+            s.select_provider(Provider::OpenAi, w, cx);
+            s.key.update(cx, |v, cx| v.set_value("test-key", w, cx));
+            s.toggle_model_proxy(w, cx);
+            assert!(!s.form_model_proxy());
+            s.toggle_approval(w, cx);
+            assert!(s.form_approved(cx) && !s.form_model_proxy());
+            s.toggle_model_proxy(w, cx);
+            s.model.update(cx, |v, cx| v.set_value("model-a", w, cx));
+            s.settings(true, w, cx);
+            let first = s.active_endpoint().unwrap();
+            assert!(first.model_proxy_compat());
+            assert!(s.switch_chat_model("model-b", true, w, cx));
+            let active = s.active_endpoint().unwrap();
+            assert!(first.is_revoked() && active.model_proxy_compat());
+
+            s.page(Page::Settings, w, cx);
+            s.toggle_model_proxy(w, cx);
+            assert!(!s.form_model_proxy() && s.active_endpoint().unwrap().model_proxy_compat());
+            s.discard_connection_draft(w, cx);
+            assert!(s.form_model_proxy());
+            s.key.update(cx, |v, cx| v.set_value("new-key", w, cx));
+            s.toggle_approval(w, cx);
+            assert!(s.form_approved(cx) && !s.form_model_proxy());
+            s.toggle_model_proxy(w, cx);
+            s.base
+                .update(cx, |v, cx| v.set_value("https://other.example/v1", w, cx));
+            s.address_changed(w, cx);
+            assert!(!s.form_approved(cx) && !s.form_model_proxy());
+            s.discard_connection_draft(w, cx);
+            assert!(s.form_model_proxy() && !active.is_revoked());
+            s.toggle_approval(w, cx);
+            assert!(active.is_revoked() && !s.form_model_proxy());
+            s.key.update(cx, |v, cx| v.set_value("test-key", w, cx));
+            s.toggle_approval(w, cx);
+            assert!(s.form_approved(cx) && !s.form_model_proxy());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn sidebar_exit_discards_a_probe_and_ignores_its_late_reply(cx: &mut TestAppContext) {
     use std::sync::{
         Arc,

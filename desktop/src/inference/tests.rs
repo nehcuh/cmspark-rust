@@ -12,6 +12,16 @@ const STOP: &str =
     "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
 const DONE: &str = "data: [DONE]\n\n";
 
+#[test]
+fn truncated_json_is_distinct_from_malformed_documents_and_service_errors() {
+    assert_eq!(parse(br#"{"choices":[{"delta":"p"#).unwrap_err(), LOST_BODY);
+    assert_eq!(parse(br#"{"choices":]}"#).unwrap_err(), BAD_RESPONSE);
+    assert_eq!(
+        parse(br#"{"error":{"code":400}}"#).unwrap_err(),
+        SERVICE_ERROR
+    );
+}
+
 fn messages() -> Vec<Value> {
     vec![
         json!({"role":"system","content":"请使用中文。"}),

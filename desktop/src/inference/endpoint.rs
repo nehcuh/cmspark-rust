@@ -93,6 +93,7 @@ pub fn validate_endpoint(provider: Provider, base: &str) -> Result<(), String> {
 #[derive(Clone)]
 struct Remote {
     target: TlsTarget,
+    proxy_compat: bool,
     authority: String,
     prefix: String,
 }
@@ -122,6 +123,7 @@ impl Remote {
         }
         Ok(Self {
             target,
+            proxy_compat: false,
             authority: authority.to_owned(),
             prefix,
         })
@@ -136,6 +138,8 @@ enum Route {
 
 #[derive(Clone)]
 pub struct Endpoint {
+    #[cfg(test)]
+    pub(crate) live_probe: Option<crate::tests::remote_live::Probe>,
     provider: Provider,
     base: String,
     key: Arc<Zeroizing<String>>,
@@ -182,6 +186,8 @@ impl Endpoint {
             return Err(BAD_KEY.into());
         }
         Ok(Self {
+            #[cfg(test)]
+            live_probe: None,
             provider,
             base: base.to_owned(),
             key: Arc::new(Zeroizing::new(key.to_owned())),
@@ -229,10 +235,22 @@ impl Endpoint {
         !self.key.is_empty() && text.contains(self.key.as_str())
     }
 
+    pub(crate) fn model_proxy_compat(&self) -> bool {
+        matches!(&self.route, Route::Remote(r) if r.proxy_compat)
+    }
+
+    pub(crate) fn with_model_proxy_compat(mut self, enabled: bool) -> Self {
+        if let Route::Remote(r) = &mut self.route {
+            r.proxy_compat = enabled;
+        }
+        self
+    }
+
     pub(crate) fn same_connection(&self, other: &Self) -> bool {
         self.provider == other.provider
             && self.base == other.base
             && self.key.as_str() == other.key.as_str()
+            && self.model_proxy_compat() == other.model_proxy_compat()
             && !self.is_revoked()
     }
 
@@ -298,6 +316,10 @@ impl Endpoint {
         }
         let request = match post {
             Some((model, bytes)) => {
+                #[cfg(test)]
+                if let Some(probe) = &self.live_probe {
+                    probe.request(&bytes);
+                }
                 let path = match self.provider {
                     Provider::Local | Provider::OpenAi => format!("{prefix}/chat/completions"),
                     Provider::Responses => format!("{prefix}/responses"),
@@ -367,9 +389,17 @@ impl Endpoint {
                 exchange(socket, request, || cancel.check()).await?
             }
             Route::Remote(remote) => {
-                let socket = timeout(CONNECT_TIMEOUT, remote.target.connect())
-                    .await
-                    .map_err(|_| CONNECT)??;
+                let socket = timeout(
+                    CONNECT_TIMEOUT,
+                    remote.target.connect_approved_model(remote.proxy_compat),
+                )
+                .await
+                .map_err(|_| CONNECT)?
+                .map_err(|e| match e {
+                    crate::transport::ConnectError::NonPublic if !remote.proxy_compat =>
+                        "模型地址未解析到公网。若使用可信代理的 198.18/15 合成地址，可在模型设置中开启代理兼容。".to_owned(),
+                    _ => String::from(e),
+                })?;
                 exchange(socket, request, || cancel.check()).await?
             }
         };

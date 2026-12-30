@@ -1768,3 +1768,5 @@ fn remote_model_save_remains_visible_with_large_catalog_and_caption(cx: &mut Tes
     })
     .unwrap();
 }
+
+pub(crate) mod remote_live;

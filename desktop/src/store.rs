@@ -1116,6 +1116,13 @@ impl Store {
     pub fn list(&self, query: &str, archived: bool) -> Result<Vec<Thread>> {
         let query = ThreadLookup::list_query(query);
         let lookup = ThreadLookup::new(query);
+        // SQLite lower() only changes ASCII letters. Avoid copying every
+        // message through it for a Chinese, numeric or punctuation-only query.
+        // Only the function name varies. Bind the folded term separately from
+        // the original public ID so a case-sensitive ID hit still ranks first.
+        let fold_ascii = query.bytes().any(|b| b.is_ascii_alphabetic());
+        let fold = if fold_ascii { "lower" } else { "" };
+        let needle = query.to_ascii_lowercase();
         #[cfg(feature = "native-runtime")]
         let (project, joins) = (
             "b.project_id, CASE WHEN p.archived_at IS NULL THEN p.name ELSE p.name || '（已归档）' END",
@@ -1129,43 +1136,45 @@ impl Store {
                 "SELECT t.id,COALESCE(NULLIF(t.title,''),'新对话'),t.updated,t.pinned,h.public_id,{} AS id_rank,
                    COALESCE((SELECT state='上次生成意外中断' FROM lines WHERE thread=t.id ORDER BY id DESC LIMIT 1),0),
                    hit.id,
-                   substr(hit.body,max(1,instr(lower(hit.body),lower(?2))-6),length(?2)+48),
+                   substr(hit.body,max(1,instr({fold}(hit.body),?2)-6),length(?2)+48),
                    {project} AS history_project, json_extract(h.metadata,'$.topic_folder'),
                    json_extract(h.metadata,'$.user_tags'), json_extract(h.metadata,'$.digest.tags')
                  FROM threads t
                  JOIN host_threads h ON h.thread=t.id
                  {joins}
                  LEFT JOIN lines hit ON hit.id=CASE WHEN ?2<>'' THEN (
-                   SELECT id FROM lines WHERE thread=t.id AND instr(lower(body),lower(?2))>0
+                   SELECT id FROM lines WHERE thread=t.id AND instr({fold}(body),?2)>0
                    ORDER BY id LIMIT 1) END
                  WHERE t.archived=?1 AND h.trashed IS NULL
                    AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
-                   AND (?2='' OR id_rank>0 OR instr(lower(t.title), lower(?2))>0
-                     OR instr(lower(history_project), lower(?2))>0
-                     OR instr(lower(json_extract(h.metadata,'$.topic_folder')), lower(?2))>0
-                     OR instr(lower(json_extract(h.metadata,'$.digest.tldr')), lower(?2))>0
+                   AND (?2='' OR id_rank>0 OR instr({fold}(t.title),?2)>0
+                     OR instr({fold}(history_project),?2)>0
+                     OR instr({fold}(json_extract(h.metadata,'$.topic_folder')),?2)>0
+                     OR instr({fold}(json_extract(h.metadata,'$.digest.tldr')),?2)>0
                      OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.user_tags')
-                               WHERE type='text' AND instr(lower(value), lower(?2))>0)
+                               WHERE type='text' AND instr({fold}(value),?2)>0)
                      OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.digest.tags')
-                               WHERE type='text' AND instr(lower(value), lower(?2))>0)
+                               WHERE type='text' AND instr({fold}(value),?2)>0)
                      OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.digest.bullets')
-                               WHERE type='text' AND instr(lower(value), lower(?2))>0)
+                               WHERE type='text' AND instr({fold}(value),?2)>0)
                      OR hit.id IS NOT NULL)
                  ORDER BY id_rank DESC, t.pinned DESC, t.updated DESC, t.id DESC",
                 ThreadLookup::SQL
             ))
             .map_err(db_error)?;
-        let needle = query.to_ascii_lowercase();
-        stmt.query_map(params![archived, query, lookup.id, lookup.prefix], |r| {
+        stmt.query_map(params![archived, needle, lookup.id, lookup.prefix], |r| {
             let stamp: i64 = r.get(2)?;
             let date = chrono::DateTime::from_timestamp_millis(stamp)
                 .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
                 .unwrap_or_default();
             let hit = if let Some(line) = r.get::<_, Option<i64>>(7)? {
                 let body = r.get::<_, String>(8)?;
-                body.to_ascii_lowercase()
-                    .find(&needle)
-                    .map(|start| HistoryHit::new(line, &body, start, needle.len()))
+                let start = if fold_ascii {
+                    body.to_ascii_lowercase().find(&needle)
+                } else {
+                    body.find(&needle)
+                };
+                start.map(|start| HistoryHit::new(line, &body, start, needle.len()))
             } else {
                 None
             };
@@ -4210,6 +4219,68 @@ mod tests {
         assert!(Store::open(dir.path()).is_err());
         drop(reopened);
         assert!(Store::open(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn history_search_keeps_literal_matches_case_and_original_excerpt() {
+        let mut s = Store::memory();
+        let first = s.begin("整理日程", false).unwrap();
+        s.delta(first.ticket, "一二三四五六七八 📦青瓷%_' 风铃 MiXeD-版本9");
+        s.finish(first.ticket, Ok(())).unwrap();
+        let id = s.selected;
+        let answer = s.lines[1].id;
+        s.rename("核对东岸Qa清单").unwrap();
+        #[cfg(feature = "native-runtime")]
+        {
+            let (project, _) = s.quick_create_project("海岚Ops", 0).unwrap();
+            s.quick_set_project(&s.public_id(id).unwrap(), Some(&project), 1)
+                .unwrap();
+            for term in ["海岚", "海岚oPs"] {
+                assert_eq!(s.list(term, false).unwrap()[0].id, id);
+            }
+        }
+        let metadata = json!({
+            "topic_folder": "工单Ab", "user_tags": ["值班Cd"],
+            "digest": {"tldr": "接力Ef", "tags": ["确认Gh"], "bullets": ["余量Ij"]}
+        });
+        s.db.execute(
+            "UPDATE host_threads SET metadata=? WHERE thread=?",
+            params![metadata.to_string(), id],
+        )
+        .unwrap();
+        for term in [
+            "东岸", "东岸qa", "工单", "工单aB", "值班", "值班CD", "接力", "接力EF", "确认",
+            "确认gh", "余量", "余量ij",
+        ] {
+            let rows = s.list(term, false).unwrap();
+            assert_eq!(rows.len(), 1, "{term}");
+            assert!(rows[0].hit.is_none());
+        }
+        for (term, original) in [
+            ("📦青瓷%_'", "📦青瓷%_'"),
+            ("mixed-版本9", "MiXeD-版本9"),
+            ("版本9", "版本9"),
+        ] {
+            let rows = s.list(term, false).unwrap();
+            let hit = rows[0].hit.as_ref().unwrap();
+            assert_eq!(hit.line, answer);
+            assert_eq!(&hit.excerpt[hit.highlight.clone()], original);
+        }
+        assert!(s.list("青%风铃", false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_search_preserves_case_sensitive_id_priority_over_pins() {
+        let s = Store::memory();
+        s.db.execute_batch(
+            "INSERT INTO threads(id,title,updated,pinned) VALUES
+                (1,'准确编号',1,0),(2,'大小写不同',2,1),(3,'前缀',3,1),(4,'标题 Qa91',4,1);
+             UPDATE host_threads SET public_id=CASE thread
+                WHEN 1 THEN 'Qa91' WHEN 2 THEN 'qa91' WHEN 3 THEN 'qa91more' ELSE 'other' END;",
+        )
+        .unwrap();
+        let rows = s.list("Qa91", false).unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
     }
 
     #[test]
