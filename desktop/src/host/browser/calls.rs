@@ -572,8 +572,7 @@ impl Calls {
                     | "scroll_to"
             ) && classify_action_class(req) == ActionClass::ScrollAndRead;
             let local = receiver.provider == crate::inference::Provider::Local.protocol();
-            if !launch && !observation
-                || req.local.is_some()
+            if req.local.is_some()
                 || req.outbound.is_some()
                 || req.capture.is_some()
                 || req.v2_stage.is_some()
@@ -586,6 +585,23 @@ impl Calls {
                 || req.preview.trim().is_empty()
                 || frame["full_preview"] != req.preview
             {
+                continue;
+            }
+            if !launch && !observation {
+                // Desktop has a separate receiver label. The full-review
+                // extension window only renders the preview for these writes.
+                if local
+                    && matches!(req.name, "click" | "type" | "select_option")
+                    && frame["code_preview"] == req.preview
+                {
+                    let preview = format!(
+                        "本机模型 · {}\n本机服务可能转发到远程。\n{}",
+                        receiver.display_label(),
+                        req.preview
+                    );
+                    frame["full_preview"] = json!(preview);
+                    frame["code_preview"] = json!(preview);
+                }
                 continue;
             }
             let label = if local {

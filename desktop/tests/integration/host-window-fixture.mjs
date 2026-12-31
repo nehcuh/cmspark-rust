@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { wait } from "./installed-chrome-pipe.mjs"
 import { dailyDraftGuard } from "./browser-foreground.mjs"
 
-export async function withBrowserHost(executable, model, run) {
+export async function withBrowserHost(executable, model, run, gateway) {
   assert(existsSync(executable), "expected Rust test executable")
   const live = process.argv.includes("--remote-browser")
   if (live) {
@@ -53,8 +53,9 @@ export async function withBrowserHost(executable, model, run) {
     assert(Number.isInteger(port) && port > 0 && port <= 65535)
     await run({
       port,
-      live, command,
-      steps: live ? ["paste", "authorize", "remote-read", "remote-window", "revoke", "quit"] :
+      live, command, gateway,
+      steps: gateway ? ["paste", "authorize", "remote-window", "quit"] :
+        live ? ["paste", "authorize", "remote-read", "remote-window", "revoke", "quit"] :
         process.argv.includes("--browser-handoff") ?
         ["paste", "ask", "manual", "inline-stop", "inline-read", "task-handoff", "quit"] :
         ["paste", "ask", "manual", "inline-stop", "inline-read", "task-takeover", "task-run",

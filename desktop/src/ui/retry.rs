@@ -1,5 +1,5 @@
 //! Keep the failed attempt. Only a reviewed, public search can offer a new
-//! lookup. A browser action always goes back through the editor.
+//! lookup. Do not put a dispatched browser action back in the editor.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -12,10 +12,101 @@ enum Origin {
     App,
 }
 
+#[cfg(feature = "native-runtime")]
+const CHECK_RESULT: &str = "请先回原任务窗口核对网站结果，再输入剩余步骤。结果不明时请勿重复提交。";
+
+#[cfg(feature = "native-runtime")]
+fn progress_label(progress: &crate::store::diagnostics::TaskWindowProgress) -> String {
+    let mut parts = Vec::new();
+    for (tool, action) in [
+        ("type", "填写"),
+        ("select_option", "选择"),
+        ("click", "点击"),
+    ] {
+        let Some(counts) = progress.actions.get(tool) else {
+            continue;
+        };
+        if counts.acknowledged > 0 {
+            parts.push(format!("已收到 {} 次{action}回执", counts.acknowledged));
+        }
+        if counts.uncertain > 0 {
+            parts.push(format!("{} 次{action}待核实", counts.uncertain));
+        }
+        if counts.not_sent > 0 {
+            parts.push(format!("{} 次{action}未派发", counts.not_sent));
+        }
+    }
+    if progress.incomplete && progress.actions.values().all(|a| a.uncertain == 0) {
+        parts.push("部分操作无法核实".into());
+    }
+    parts.join(" · ")
+}
+
 #[cfg(all(test, feature = "native-runtime"))]
 mod tests {
     use crate::{host::coordinator::TaskMode, tests::fixture};
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn task_window_retry_keeps_draft_and_requires_review_after_dispatch(cx: &mut TestAppContext) {
+        use crate::store::{diagnostics::Outcome, taints::TaintSet};
+        for state in [Outcome::Ok, Outcome::Unknown, Outcome::NotDispatched] {
+            let (win, app) = fixture(cx, false);
+            let body = "打开 https://example.com/，点击申请一次，读取回执";
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    let db = s.local.as_mut().unwrap();
+                    let ticket = db
+                        .begin_web_with_taint(body, TaintSet::public(), true)
+                        .unwrap()
+                        .ticket;
+                    let op = db.start_operation(ticket, "click").unwrap();
+                    db.mark_operation_dispatched_by_id(op, "click", true)
+                        .unwrap();
+                    db.finish_operation(ticket, "click", state).unwrap();
+                    db.stop_thread(db.selected).unwrap();
+                    db.select(db.selected).unwrap();
+                    if state != Outcome::NotDispatched {
+                        let progress = db
+                            .task_window_progress(db.lines.last().unwrap().id)
+                            .unwrap();
+                        let label = super::progress_label(&progress);
+                        assert_eq!(
+                            label,
+                            if state == Outcome::Ok {
+                                "已收到 1 次点击回执"
+                            } else {
+                                "1 次点击待核实"
+                            }
+                        );
+                        s.set_input("下一条草稿".into(), w, cx);
+                    }
+                    s.sync_list(false, cx);
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                if state == Outcome::NotDispatched {
+                    assert!(w.try_find("web-retry-progress").is_none());
+                    w.click("retry", cx);
+                    let s = app.read(cx);
+                    assert!(s.background_web_selected());
+                    assert_eq!(s.input.read(cx).value().as_str(), body);
+                } else {
+                    assert!(w.try_find("retry").is_none());
+                    assert!(w.try_find("web-retry-progress").is_some());
+                    assert_eq!(app.read(cx).input.read(cx).value().as_str(), "下一条草稿");
+                    app.update(cx, |s, cx| {
+                        s.set_input(String::new(), w, cx);
+                        s.restore_request(super::Origin::Chrome, w, cx);
+                    });
+                    assert!(app.read(cx).input.read(cx).value().is_empty());
+                    assert!(!app.read(cx).web_open());
+                }
+                assert!(!app.read(cx).sending());
+            })
+            .unwrap();
+        }
+    }
 
     #[gpui_kit::test]
     fn retry_public_browser_only_restores_after_the_draft_is_clear(cx: &mut TestAppContext) {
@@ -115,6 +206,45 @@ impl Workspace {
         let blocked = self.unread_draft || self.input.read(cx).is_composing();
         let row = h_flex().flex_wrap().justify_center().gap_2();
         #[cfg(feature = "native-runtime")]
+        let row = if origin == Origin::Chrome
+            && let Some(db) = self.local.as_ref()
+            && db.lines.last().is_some_and(|line| line.task_window)
+        {
+            let progress = db.task_window_progress(target.1);
+            if !progress.as_ref().is_ok_and(|p| !p.needs_review()) {
+                let title = progress
+                    .as_ref()
+                    .map(progress_label)
+                    .unwrap_or_else(|_| "暂时无法核实上次网页操作".to_owned());
+                return Some(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .p_2()
+                        .rounded(px(10.))
+                        .bg(cx.theme().accent)
+                        .child(
+                            div()
+                                .id("web-retry-progress")
+                                .test_support()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(muted(CHECK_RESULT, cx)),
+                );
+            }
+            if let Ok(progress) = progress
+                && progress.actions.values().any(|a| a.not_sent > 0)
+            {
+                row.child(muted(progress_label(&progress), cx))
+            } else {
+                row
+            }
+        } else {
+            row
+        };
+        #[cfg(feature = "native-runtime")]
         let row = row.when(origin == Origin::Search, |row| {
             let row = if let Some(saved) = self.research_checkpoint(target.1) {
                 let count = saved.read_count();
@@ -198,18 +328,24 @@ impl Workspace {
     #[cfg(feature = "native-runtime")]
     fn restore_request(&mut self, origin: Origin, w: &mut Window, cx: &mut Context<Self>) {
         use crate::host::coordinator::TaskMode;
-        let Some(line) = self
-            .local
-            .as_ref()
-            .and_then(|db| db.lines.iter().rev().nth(1))
-        else {
+        let Some(db) = self.local.as_ref() else {
             return;
         };
-        let task_window = self
-            .local
-            .as_ref()
-            .and_then(|db| db.lines.last())
-            .is_some_and(|reply| reply.task_window);
+        let [.., line, reply] = db.lines.as_slice() else {
+            return;
+        };
+        let task_window = reply.task_window;
+        // Another window or a late receipt may change the journal before
+        // mouse-up. Repeat the check before touching any draft or task mode.
+        if task_window
+            && !db
+                .task_window_progress(reply.id)
+                .is_ok_and(|p| !p.needs_review())
+        {
+            self.notice = CHECK_RESULT.into();
+            cx.notify();
+            return;
+        }
         let taints = line.taints.clone();
         self.set_input(line.body.clone(), w, cx);
         self.mark_draft_taints(&taints);

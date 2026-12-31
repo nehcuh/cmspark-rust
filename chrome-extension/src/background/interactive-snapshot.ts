@@ -370,6 +370,12 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
     const at = document.elementFromPoint(rect[4] + rect[6] / 2, rect[5] + rect[7] / 2)
     return !!at && (at === el || Node.prototype.contains.call(el, at))
   }
+  // A background task always opens a fresh tab. Keep node identity inside
+  // that document's isolated world so a renamed button cannot be clicked
+  // twice. No page text, form values or site-visible attributes are added.
+  const isolatedWorld = globalThis as typeof globalThis & { __cmTaskButtons?: WeakSet<Element> }
+  const usedButtons = request.isolated?.background
+    ? (isolatedWorld.__cmTaskButtons ??= new WeakSet<Element>()) : undefined
   const gather = () => {
     resetPassBudget()
     const documents = request.articlePattern ? new RegExp(request.articlePattern) : undefined
@@ -414,7 +420,7 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
         !(request.isolated?.background && node instanceof HTMLAnchorElement)
       const opt = optionsOf(node)
       if (budgetExceeded) { passComplete = false; break }
-      rows.push({ id: rows.length + 1, role, label, exact_label: exactLabel && !!label, state, can_click: actionable && clickable, can_type: actionable && field, ambiguous: false })
+      rows.push({ id: rows.length + 1, role, label, exact_label: exactLabel && !!label, state, can_click: actionable && clickable && !usedButtons?.has(node), can_type: actionable && field, ambiguous: false })
       nodes.push(node); rects.push(rect); options.push(opt)
       // During replay of a partial snapshot (`mode === "act"` + `allowPartial === true`),
       // stop immediately once all delivered rows in the bound slice are re-verified so
@@ -792,6 +798,7 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
           const timer = setTimeout(()=>finish(false), 1200)
           observer.observe(document.documentElement, {childList:true, subtree:true, characterData:true,
             attributes:true,attributeFilter:["aria-expanded","aria-checked","aria-selected","aria-pressed","class","open","hidden","disabled"]})
+          if (node instanceof HTMLButtonElement) usedButtons?.add(node)
           HTMLElement.prototype.click.call(node)
           if (node instanceof HTMLInputElement && checked!==node.checked) finish(true)
         })

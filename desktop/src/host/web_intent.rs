@@ -272,7 +272,15 @@ impl Intent {
         static READ_ONLY: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?:，|,|。|；|但|并且)?(?:请)?(?:不要|不用|无需|别|禁止)(?:再)?(?:点击|点按|操作|滚动|填写|输入|提交)(?:任何)?(?:按钮|链接|表单|内容)?[。！!]*$").unwrap()
         });
-        let mut s = READ_ONLY.replace(&text, "").into_owned();
+        // A ban on replay is not a request to click. Only strip an isolated
+        // qualifier for routing, leaving the actual message and vetoes intact.
+        static NO_REPLAY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"[，,；;。](?:请)?(?:不要|不能|禁止|别)重复(?:提交|点击|填写|操作)(?:表单)?(?:[。！!]*$|[，,；;])").unwrap()
+        });
+        let routed = NO_REPLAY.replace(&text, "，");
+        let mut s = READ_ONLY
+            .replace(routed.trim_end_matches('，'), "")
+            .into_owned();
         if let Some((task, subject)) = s.split_once(['，', ',', '；', ';'])
             && !explaining(task)
             && has!(task, r"总结|概括|阅读|读取|查看|看下|打开|访问|翻译")
@@ -673,6 +681,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn replay_warning_preserves_the_explicit_action_but_never_creates_one() {
+        for warning in ["不要重复提交", "不能重复点击", "请禁止重复操作"] {
+            let read = Intent::detect(&format!("打开 https://example.com/，读取结果，{warning}。"))
+                .unwrap();
+            assert!(read.single_read());
+            let act = Intent::detect(&format!(
+                "打开 https://example.com/，先点击申请，再点击归档，{warning}。"
+            ))
+            .unwrap();
+            assert!(matches!(act.goal, Goal::Act { click: true, .. }));
+        }
+        assert!(Intent::detect("不要打开 https://example.com/，不要重复提交").is_none());
+        assert!(Intent::detect("打开 https://example.com/，不要重复提交，禁止联网").is_none());
     }
 
     #[test]

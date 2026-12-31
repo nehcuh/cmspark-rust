@@ -5451,6 +5451,7 @@ impl Workspace {
                         .map(|(id, _, du)| (*id, du.as_str()));
                     web_intent::guide(&mut messages, intent.as_ref(), opened, st_ref);
                 }
+                let steps = std::cell::RefCell::new(desktop_web::steps::WindowSteps::default());
                 let tx_preflight = tx.clone();
                 let cancel_preflight = cancel.clone();
                 let preflight_batch = |batch: &[(String, Value)],
@@ -5463,6 +5464,23 @@ impl Workspace {
                     // reaches preflight (even if the batch is rejected and retried without
                     // calling `dispatch_detailed`) (`R30-P2-05`).
                     final_text.borrow_mut().clear();
+                    if task {
+                        let steps = steps.borrow();
+                        let mut proposed = std::collections::HashSet::new();
+                        let denials=batch.iter().map(|(name,args)| {
+                            match steps.pending(name,args) {
+                                Ok(Some(step)) => if proposed.insert(step) {None} else {
+                                    Some(inference::PreflightDenial::InvalidArguments(
+                                        "同一批不能重复操作同一个控件。请每次只请求一步并核对回执。".into()))
+                                },
+                                Ok(None) => None,
+                                Err(reason) => Some(inference::PreflightDenial::InvalidArguments(reason.into())),
+                            }
+                        }).collect::<Vec<_>>();
+                        if denials.iter().any(Option::is_some) {
+                            return Err(denials);
+                        }
+                    }
                     if receipts.readback_only()
                         && (batch.len() != 1
                             || batch[0].0 != "get_page_text"
@@ -5544,8 +5562,27 @@ impl Workspace {
                             error: "任务窗口仅限操作已核对的网页。".into(),
                         };
                     }
+                    let step = if task {
+                        match steps.borrow().pending(name, &args) {
+                            Ok(key) => key,
+                            Err(reason) => {
+                                return inference::DispatchOutcome::FailedBeforeDispatch {
+                                    error: reason.into(),
+                                };
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let out = dispatch_detailed(name, args, remaining_active);
-                    if let inference::DispatchOutcome::Completed { approval_wait, .. } = &out {
+                    if let inference::DispatchOutcome::Completed {
+                        approval_wait,
+                        value,
+                    } = &out
+                    {
+                        if task && let Some(tab) = opened {
+                            steps.borrow_mut().observe(name, tab, step, value);
+                        }
                         latest_active_deadline.set(
                             latest_active_deadline
                                 .get()
@@ -5560,6 +5597,7 @@ impl Workspace {
                 budget.initial_tool_calls = initial_tool_calls;
                 budget.initial_side_effect_actions = initial_side_effect_actions;
                 budget.initial_active_elapsed = initial_active_elapsed;
+                budget.resume_window_request = task && opened.is_some();
                 let chunks_dropped = std::cell::Cell::new(false);
                 let chunk_wall_clock_hit = std::cell::Cell::new(false);
                 let mut result = endpoint.tool_exchange::<true>(
@@ -5636,7 +5674,16 @@ impl Workspace {
                 {
                     result = Err(crate::QUEUE_OVERFLOW_OUTPUT_LOSS.into());
                 }
-                if task && result.is_err() {
+                if task && let Err(error) = &result {
+                    if error == inference::TIMED_OUT || inference::interrupted_request(error) {
+                        return Err("模型连接中断或超时，已停止续做，未重放网页操作。请在原窗口核对结果，只继续未完成的步骤。".into());
+                    }
+                    if matches!(
+                        error.as_str(),
+                        inference::CANCELLED | inference::OUTCOME_UNKNOWN_NOTICE
+                    ) {
+                        return result;
+                    }
                     return Err("任务窗口未取得完整回执。若页面未响应、需要登录或人工操作，请接手核对，勿重复提交。".into());
                 }
                 result

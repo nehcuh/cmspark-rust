@@ -7,7 +7,23 @@ import { wait } from "./installed-chrome-pipe.mjs"
 import { inlineReview } from "./browser-inline-review.mjs"
 import { typeInOriginalTab } from "./browser-foreground.mjs"
 
-export const destination = new URL("https://example.com/cm-window")
+const localHandoff = process.argv.includes("--local-handoff")
+const localSteps = process.argv.includes("--local-steps")
+const dual = localSteps || process.argv.includes("--remote-steps")
+if (dual && ((!localSteps && !process.argv.includes("--remote-browser")) || !process.argv.includes("--continuous") ||
+    process.argv.includes("--expect-window-blocked") || process.argv.includes("--windows-focus") ||
+    process.argv.includes("--installed") || process.argv[3] !== "--browser-window"))
+  throw Error("Use a headless Rust test host with --browser-window --remote-browser --continuous --remote-steps")
+export const destination = new URL(dual ? "https://example.com/cm-steps" : "https://example.com/cm-window")
+// Count actual incoming POSTs independently from the manual site's write
+// counters. A successful idempotent response cannot hide a replay.
+export const stepTrace = dual ? {posts:[], state:null} : null
+const dualSite = dual && (await import("./installed-manual-browser.mjs")).newManualSite((kind,path,state)=>{
+  if (kind==="CHECK" && path===destination.pathname) {
+    stepTrace.state = state
+    console.log("Task site writes", {Apply:state.Apply,Archive:state.Archive})
+  }
+})
 const question = "打开 " + destination.href + "，点击 Apply，然后读取结果"
 const answer = "已在独立任务窗口读回本次操作结果"
 export const receipts = []
@@ -15,8 +31,10 @@ let opens = 0
 if (process.argv.includes("--browser-handoff") &&
     (process.argv.includes("--remote-browser") || process.argv.includes("--installed")))
   throw Error("The authentication fixture uses only the isolated browser-window test host")
-const handoff = process.argv.includes("--browser-handoff") ?
+export const handoff = (localHandoff || process.argv.includes("--browser-handoff")) ?
   (await import("./installed-browser-handoff.mjs")).createHandoffFixture(destination,receipts) : null
+const multi = process.argv.includes("--multi-step") ?
+  (await import("./installed-browser-steps.mjs")).multiStepFixture(destination) : null
 
 export function tunnel(req, socket, head, port) {
   if (req.url !== destination.host + ":443") return socket.destroy()
@@ -32,16 +50,26 @@ export function tunnel(req, socket, head, port) {
 
 export function serve(req, res) {
   if (req.headers.host !== destination.host) return false
+  if (dualSite) {
+    if (req.method==="POST") {
+      const action = ["Apply","Archive"].find(name=>req.url===destination.pathname+"/"+name)
+      stepTrace.posts.push(action ?? "other")
+    }
+    dualSite.serve(req,res)
+    return true
+  }
   if (req.url === destination.pathname && req.method === "GET") {
     opens++
     if (handoff) return handoff.start(res)
+    if (multi) return multi.start(res)
     res.writeHead(200, { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store",
       "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'" })
     res.end(`<!doctype html><meta charset="utf-8"><title>本机任务验收</title>
       <button type="button" onclick="fetch('/receipt',{method:'POST'}).then(r=>r.text()).then(text=>{
         const main=document.createElement('main'); main.textContent=text; document.body.append(main)
       })">Apply</button>`)
-  } else if (handoff) return handoff.serve(req,res)
+  } else if (multi) return multi.serve(req,res)
+  else if (handoff) return handoff.serve(req,res)
   else if (req.url === "/receipt" && req.method === "POST") {
     receipts.push("APPLIED_" + crypto.randomUUID())
     res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" }).end(receipts.at(-1))
@@ -53,6 +81,7 @@ export function serve(req, res) {
 let early = false
 const premature = "未核实的提前结论"
 export function reply(request, prompt, last) {
+  if (multi) return multi.reply(request, prompt, last)
   const verification = handoff?.reply(request,prompt)
   if (verification) return verification
   const messages = request.messages
@@ -93,7 +122,7 @@ export function reply(request, prompt, last) {
   }
 }
 
-export async function reviewClick({ base, pipe, panel, fixture }, tabId) {
+export async function reviewClick({ base, pipe, panel, fixture }, tabId, label = "Apply") {
   const { click, read, findTarget, attach, send } = pipe
   await click(panel, "前往确认台")
   const popup = await wait("explicit cockpit", () => findTarget(base + "tabs/cockpit.html"))
@@ -101,9 +130,10 @@ export async function reviewClick({ base, pipe, panel, fixture }, tabId) {
   const code = await wait("click review", () => read(cockpit, `(() => {
     const section = document.querySelector('input[maxlength="6"]')?.closest("section")
     const preview = section?.querySelector("pre")?.innerText
-    if (!section?.innerText.includes("确认抬升 · click") || !preview?.includes("Apply") ||
+    if (!section?.innerText.includes("确认抬升 · click") || !preview?.includes(${JSON.stringify(label)}) ||
         !preview.includes("#${tabId}") || !preview.includes("${destination.origin}")) return
     if (${fixture?.live === true} && (!/远程模型/.test(preview) || !/glm-5\\.3/i.test(preview))) return
+    if (${!!fixture?.gateway} && !["本机模型", "fixture", "127.0.0.1", "可能转发到远程"].every(s=>preview.includes(s))) return
     return section.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]
   })()`))
   await click(cockpit, 'input[maxlength="6"]', true)
@@ -187,7 +217,7 @@ export function browserSteps(ctx) {
   steps.set("inline-read", () => manual(false))
 
   async function run(mode) {
-    const takeover = mode === "takeover", continuous = mode === "continuous" || handoff?.automatic
+    const takeover = mode === "takeover", continuous = mode === "continuous" || handoff?.automatic || mode === "multi"
     early = mode==="continuous" && !handoff
     const start = outcomes.length, beforeOpen = opens, beforeClick = receipts.length
     await send("Target.activateTarget", { targetId: page.targetId })
@@ -197,7 +227,8 @@ export function browserSteps(ctx) {
     assert(!await choice() && await dom('!document.querySelector("textarea").value'))
     await tap(chooser)
     assert(await choice() && await dom('document.body.innerText.includes("共享登录")'))
-    await compose(question)
+    if (multi) await multi.watch(dom)
+    await compose(multi?.question ?? question)
     await approve("create_tab", [destination.href])
     const target = await wait("task tab", () => findTarget(destination.href), 15000)
     const task = await wait("separate tab", () => dom(`chrome.tabs.query({}).then(t=>
@@ -224,6 +255,13 @@ export function browserSteps(ctx) {
         !await pipe.buttons(panel, "前往确认台"))
       await delay(700)
       assert(!await cockpit())
+    } else if (multi) {
+      await multi.verify(ctx, task, reviewClick, start)
+      await background()
+      assert.equal(opens, beforeOpen + 1)
+      await send("Target.closeTarget", { targetId: target.targetId })
+      await send("Target.activateTarget", { targetId: page.targetId })
+      return
     } else if (handoff) {
       const popup = await reviewClick(ctx,task.id)
       await handoff.verify(ctx,task,target,popup)
@@ -298,6 +336,10 @@ export function browserSteps(ctx) {
     return
   }
   steps.set("task-takeover", () => run("takeover"))
+  if (multi) {
+    steps.set("task-run", () => run("multi"))
+    return
+  }
   steps.set("task-run", async () => {
     await run("once")
     await run("continuous")

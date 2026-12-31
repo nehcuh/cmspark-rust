@@ -201,11 +201,15 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
       pass("one explicit send, only the switched page body arrived")
     }
   }
-  let readIndex
+  const readResult = "巡航已读取合成页：LOOPBACK_VISIBLE_TEXT"
+  const visibleReads = () => dom('(document.querySelector(".cm-chat-content")?.innerText || "").split(' +
+    JSON.stringify(readResult) + ').length - 1')
+  let readIndex, previousReads
   async function readPage() {
     assert((await chip()).includes("不限网站 · 剩余 300 次"))
     const prior = await findTarget(base + "tabs/cockpit.html")
     readIndex = outcomes.length
+    previousReads = await visibleReads()
     await compose(readQuestion, true)
     const { selector } = await inlineReview(dom, wait, "list_tabs")
     assert.equal(outcomes.length, readIndex, "no model request before lookup approval")
@@ -217,9 +221,12 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
   }
   async function verifyRead() {
     assert(readIndex !== undefined)
+    // Earlier manual reads may have the same answer. Wait for a new
+    // response and a new visible copy, even if the quota updated first.
     await wait("automatic HTTPS page read", async () =>
-      await chat("巡航已读取合成页：LOOPBACK_VISIBLE_TEXT") && (await chip()).includes("299 次"), 18000)
-    assert.deepEqual(outcomes.slice(readIndex), ["巡航已读取合成页：LOOPBACK_VISIBLE_TEXT"])
+      outcomes.length > readIndex && await idle() && await visibleReads() === previousReads + 1 &&
+      (await chip()).includes("299 次"), 18000)
+    assert.deepEqual(outcomes.slice(readIndex), [readResult])
     readIndex = undefined
     pass("verified this run's page marker in one model request, 300 → 299")
   }
@@ -269,11 +276,11 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
       guidance: await dom('["授权","标签标题","未开启","外发","已拒绝","请在桌面","未连接","当前页","不可用","未发送","重试","输入权"].filter(t=>document.body.innerText.includes(t))'),
     })],
   ])
-  if (fixture?.live) {
+  if (fixture?.live || fixture?.gateway) {
     const { liveSteps } = await import("./host-browser-live.mjs")
     for (const name of steps.keys()) if (name !== "paste") steps.delete(name)
     liveSteps({ steps, pipe, base, panel, page, dom, visible, tap, pass, compose, idle, chrome,
-      chat, outcomes, origin, marker, fixture })
+      chat, outcomes, origin, marker, fixture, chip, toolsOff })
   } else if (phase === "fresh" && process.argv.includes("--browser-window")) {
     const { browserSteps } = await import("./installed-browser-window.mjs")
     for (const name of steps.keys()) {
@@ -513,8 +520,8 @@ export async function runInstalled() {
   }, upgrade >= 0 ? process.argv[upgrade + 1] : undefined)
 }
 
-// GPUI test host with a private clipboard and workspace. Only the explicit
-// --remote-browser mode contacts the configured live test receiver.
+// GPUI test host with a private clipboard and workspace. Live requests require
+// --remote-browser or an explicit --local-steps / --local-handoff gateway.
 export async function runWindowFixture(executable) {
   const { withBrowserHost } = await import("./host-window-fixture.mjs")
   await freshChrome(async (context, fixture) => {
@@ -524,5 +531,5 @@ export async function runWindowFixture(executable) {
     } finally {
       await pipe.send("Browser.close").catch(() => context.chrome.kill())
     }
-  }, undefined, (model, start) => withBrowserHost(executable, model, start))
+  }, undefined, (model, start, gateway) => withBrowserHost(executable, model, start, gateway))
 }

@@ -100,6 +100,9 @@ pub(crate) struct ToolBudget {
     pub initial_tool_calls: usize,
     pub initial_side_effect_actions: usize,
     pub initial_active_elapsed: Duration,
+    /// An explicitly opened task window owns an in-memory operation ledger.
+    /// Only the interrupted model exchange can be retried, never a tool.
+    pub resume_window_request: bool,
 }
 
 impl Default for ToolBudget {
@@ -114,6 +117,7 @@ impl Default for ToolBudget {
             initial_tool_calls: 0,
             initial_side_effect_actions: 0,
             initial_active_elapsed: Duration::ZERO,
+            resume_window_request: false,
         }
     }
 }
@@ -2401,6 +2405,7 @@ impl Endpoint {
                 });
 
                 let mut final_only = false;
+                let mut may_resume = budget.resume_window_request;
                 let mut consecutive_recoverable_errors = 0usize;
                 let mut total_tool_calls = budget.initial_tool_calls;
                 let mut side_effect_actions = budget.initial_side_effect_actions;
@@ -2471,46 +2476,74 @@ impl Endpoint {
                         });
                         return Err(WALL_CLOCK_EXCEEDED.into());
                     }
-                    let req_timeout = IDLE_TIMEOUT.min(remaining_after_recheck);
-                    let response = timeout(
-                        req_timeout,
-                        self.request_mode(Some((model, bytes)), cancel, false),
-                    )
-                    .await
-                    .map_err(|_| {
-                        if req_timeout < IDLE_TIMEOUT {
-                            WALL_CLOCK_EXCEEDED
-                        } else {
-                            TIMED_OUT
+                    let model_response = async {
+                        let req_timeout = IDLE_TIMEOUT.min(remaining_after_recheck);
+                        let response = timeout(
+                            req_timeout,
+                            self.request_mode(Some((model, bytes)), cancel, false),
+                        )
+                        .await
+                        .map_err(|_| {
+                            if req_timeout < IDLE_TIMEOUT {
+                                WALL_CLOCK_EXCEEDED
+                            } else {
+                                TIMED_OUT
+                            }
+                        })??;
+                        let after_headers = active_elapsed_now(total_approval_wait);
+                        let body_remaining = budget.max_wall_clock.saturating_sub(after_headers);
+                        if after_headers >= budget.max_wall_clock || body_remaining.is_zero() {
+                            on_diag(ToolDiagnostic {
+                                round: round as u32,
+                                stage: DiagnosticStage::Terminal,
+                                error_code: "wall_clock_exceeded",
+                                tool_category: "none",
+                                tool_name_for_digest: None,
+                            });
+                            return Err(WALL_CLOCK_EXCEEDED.into());
                         }
-                    })??;
-                    let after_headers = active_elapsed_now(total_approval_wait);
-                    let body_remaining = budget.max_wall_clock.saturating_sub(after_headers);
-                    if after_headers >= budget.max_wall_clock || body_remaining.is_zero() {
-                        on_diag(ToolDiagnostic {
-                            round: round as u32,
-                            stage: DiagnosticStage::Terminal,
-                            error_code: "wall_clock_exceeded",
-                            tool_category: "none",
-                            tool_name_for_digest: None,
-                        });
-                        return Err(WALL_CLOCK_EXCEEDED.into());
+                        let body_timeout = IDLE_TIMEOUT.min(body_remaining);
+                        let response_bytes = timeout(
+                            body_timeout,
+                            Limited::new(response.into_body(), MAX_REPLY).collect(),
+                        )
+                        .await
+                        .map_err(|_| {
+                            if body_timeout < IDLE_TIMEOUT {
+                                WALL_CLOCK_EXCEEDED
+                            } else {
+                                TIMED_OUT
+                            }
+                        })?
+                        .map_err(body_error)?
+                        .to_bytes();
+                        Ok::<_, String>(response_bytes)
                     }
-                    let body_timeout = IDLE_TIMEOUT.min(body_remaining);
-                    let bytes = timeout(
-                        body_timeout,
-                        Limited::new(response.into_body(), MAX_REPLY).collect(),
-                    )
-                    .await
-                    .map_err(|_| {
-                        if body_timeout < IDLE_TIMEOUT {
-                            WALL_CLOCK_EXCEEDED
-                        } else {
-                            TIMED_OUT
+                    .await;
+                    let bytes = match model_response {
+                        Ok(value) => value,
+                        Err(error)
+                            if may_resume
+                                && round < budget.max_rounds
+                                && (error == TIMED_OUT || super::interrupted_request(&error)) =>
+                        {
+                            // Tool responses already belong to this provider session. Retry
+                            // from its head, charging both rounds to the original budget.
+                            // The next iteration rechecks cancellation and disclosure.
+                            may_resume = false;
+                            cache = None;
+                            on_diag(ToolDiagnostic {
+                                round: round as u32,
+                                stage: DiagnosticStage::Recovery,
+                                error_code: "window_model_interrupted",
+                                tool_category: "none",
+                                tool_name_for_digest: None,
+                            });
+                            cancel.check()?;
+                            continue;
                         }
-                    })?
-                    .map_err(body_error)?
-                    .to_bytes();
+                        Err(error) => return Err(error),
+                    };
                     #[cfg(test)]
                     if let Some(probe) = &self.live_probe {
                         probe.response(&bytes);
@@ -3979,6 +4012,61 @@ pub(crate) mod tests {
             assert!(output.is_empty());
             assert_eq!(error, RECOVERABLE_LIMIT_EXCEEDED);
             assert!(!error.contains(secret) && !error.contains("private"));
+        }
+    }
+
+    #[test]
+    fn window_retry_rechecks_grants_and_never_retries_denials_or_an_ordinary_chat() {
+        use std::io::Write;
+        for (code, window, retry) in [
+            (401, true, false),
+            (403, true, false),
+            (429, true, false),
+            (504, false, false),
+            (504, true, true),
+            (408, true, true),
+            (200, true, true),
+        ] {
+            let (base, server) = crate::inference::tests::serve(move |socket, _, _| {
+                // A short HTTP 200 body exercises loss after headers.
+                write!(
+                    socket,
+                    "HTTP/1.1 {code} Test\r\nContent-Length: 600\r\nConnection: close\r\n\r\n{{"
+                )
+                .unwrap();
+            });
+            let mut rounds = vec![];
+            let error = Endpoint::local(&base, "")
+                .unwrap()
+                .with_tools_bounded(
+                    MODEL,
+                    messages(),
+                    Arc::default(),
+                    tools(),
+                    ToolBudget {
+                        resume_window_request: window,
+                        ..ToolBudget::browse()
+                    },
+                    |round, _| {
+                        rounds.push(round);
+                        if round > 1 {
+                            return Err("授权已撤销".into());
+                        }
+                        Ok(())
+                    },
+                    |_, _| panic!("no model response"),
+                    |_, _, _| panic!("never execute a tool"),
+                    |_| panic!("never render a partial response"),
+                    |_| {},
+                )
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(
+                rounds.len(),
+                if retry { 2 } else { 1 },
+                "HTTP {code}: {error}"
+            );
+            assert_eq!(error == "授权已撤销", retry);
         }
     }
 

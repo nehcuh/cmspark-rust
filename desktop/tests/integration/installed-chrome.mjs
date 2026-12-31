@@ -14,11 +14,21 @@ import { fileURLToPath } from "node:url"
 import { localSearch, containsDailyDraft } from "./browser-foreground.mjs"
 
 const loopback = "127.0.0.1"
-const windowTest = process.argv.includes("--browser-window") ? await import("./installed-browser-window.mjs") : null
-const live = process.argv.includes("--remote-browser")
-if (live && (!windowTest || process.env.CMSPARK_TEST_REMOTE_LIVE !== "1" ||
+const localFlow = process.argv.some(a=>["--local-steps","--local-handoff","--inject-504"].includes(a))
+if (localFlow && (basename(process.argv[1] ?? "")!=="host-chrome.mjs" ||
+    process.argv[2]?.startsWith("--") || !process.env.CMSPARK_TEST_EXTENSION))
+  throw Error("Use an isolated native test executable and unpacked production extension")
+const local = localFlow ? await import("./host-local-gateway.mjs") : null
+const gatewayConfig = local?.localConfiguration(process.env,process.argv.slice(3))
+const manualBrowser = process.argv.includes("--manual-browser")
+if (manualBrowser && (process.argv.length !== 3 || !process.env.CMSPARK_TEST_EXTENSION))
+  throw Error("Use --manual-browser alone with CMSPARK_TEST_EXTENSION set to the unpacked release")
+const manual = manualBrowser ? (await import("./installed-manual-browser.mjs")).newManualSite() : null
+const windowTest = manual || process.argv.includes("--browser-window") ? await import("./installed-browser-window.mjs") : null
+const live = !!manual || process.argv.includes("--remote-browser")
+if (!manual && live && (!windowTest || process.env.CMSPARK_TEST_REMOTE_LIVE !== "1" ||
   process.argv.some(a => a.startsWith("--") && !["--browser-window", "--remote-browser",
-    "--continuous", "--windows-focus", "--observe-foreground", "--expect-window-blocked"].includes(a))))
+    "--continuous", "--windows-focus", "--observe-foreground", "--expect-window-blocked", "--remote-steps"].includes(a))))
   throw Error("Select the isolated browser-window test host and explicitly enable remote testing")
 if (process.argv.includes("--observe-foreground") && (!live || !process.argv.includes("--windows-focus")))
   throw Error("Foreground observation requires --remote-browser --windows-focus")
@@ -70,7 +80,7 @@ function certificate() {
     "req", "-x509", "-newkey", "rsa:2048", "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
     "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", "-", "-out", "-",
   ], { windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-    ...(live ? { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+    ...(live || localFlow ? { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
       TEMP: process.env.TEMP, TMP: process.env.TMP } } : {}) })
   const key = pem.match(/-----BEGIN (?:RSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA )?PRIVATE KEY-----/)?.[0]
   const cert = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/)?.[0]
@@ -250,6 +260,11 @@ function modelHandler(origin, outcomes) {
         return
       }
       const result = pilot ? await pilot.receive(request) : await reply(request, origin)
+      if (process.argv.includes("--multi-step") && result.interrupt === 504) {
+        res.writeHead(504).end()
+        console.log("INTERRUPTED model request after first website write (504)")
+        return
+      }
       // Log only our fixed response labels, never a request, title or message.
       outcomes.push(result.tool_calls?.[0].function.name || result.fixtureLabel || result.content)
       delete result.fixtureLabel
@@ -303,6 +318,7 @@ export async function fixtures(port = modelPort) {
   }
   try {
     const sitePort = await listen(https.createServer({ cert, key }, (req, res) => {
+      if (manual) return manual.serve(req, res, sitePort)
       if (windowTest?.serve(req, res)) return
       if (!(req.url === "/" || (paths && req.url === "/second")) || req.method !== "GET") { res.writeHead(404).end(); return }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
@@ -313,13 +329,14 @@ export async function fixtures(port = modelPort) {
       res.end(req.url === "/" ? first : page.replaceAll("CMspark 本机验收", "切换后的第二页").replace(marker, switched))
     }))
     const origin = "https://" + loopback + ":" + sitePort
-    const model = live ? null : await listen(http.createServer(modelHandler(origin, outcomes)), port)
+    const gateway = local?.localGateway(gatewayConfig,windowTest)
+    const model = live ? null : await listen(http.createServer(gateway?.handle ?? modelHandler(origin, outcomes)), port)
     const block = http.createServer((_req, res) => res.writeHead(403).end())
     block.on("upgrade", (_req, socket) => socket.destroy())
     block.on("connect", (req, socket, head) =>
       windowTest ? windowTest.tunnel(req, socket, head, sitePort) : socket.destroy())
     const proxy = await listen(block)
-    return { sitePort, origin, model, proxy, pin, cert, close, outcomes }
+    return { sitePort, origin, model, proxy, pin, cert, close, outcomes, gateway }
   } catch (error) { close(); throw error }
 }
 
@@ -334,7 +351,7 @@ export async function freshChrome(driver, previous, fixture) {
   let services
   try {
     services = await fixtures(fixture ? 0 : driver ? 19733 : modelPort)
-    if (fixture) return await fixture(services.model, host => launch(production, "fresh", host))
+    if (fixture) return await fixture(services.model, host => launch(production, "fresh", host),services.gateway)
     if (!previous) return await launch(production, "fresh")
     // Preserve path (unpacked ID) and storage across an actual browser restart.
     const old = realpathSync(previous)
@@ -376,7 +393,9 @@ export async function freshChrome(driver, previous, fixture) {
       "--ignore-certificate-errors-spki-list=" + pin, origin + "/",
     ], { env, stdio: driver ? ["ignore", "ignore", "ignore", "pipe", "pipe"] : "ignore" })
     await once(chrome, "spawn")
-    if (live) console.log("READY native remote test, no local model listener")
+    if (services.gateway) console.log("READY isolated local test host and explicit loopback gateway")
+    else if (manual) console.log("READY manual browser", "page=" + origin + "/", "chrome_pid=" + chrome.pid)
+    else if (live) console.log("READY native remote test, no local model listener")
     else console.log("READY", "model=http://" + loopback + ":" + model + "/v1", "name=" + modelName,
       "page=" + origin + "/", "chrome_pid=" + chrome.pid)
     const stop = () => chrome.kill()
@@ -387,6 +406,7 @@ export async function freshChrome(driver, previous, fixture) {
       if (driver) await driver({ chrome, extension, origin, outcomes: services.outcomes, phase, marker }, host)
       else console.log("Manual mode. Close this Chrome window to stop the fixtures and remove the temporary profile.")
       const [code] = await exited
+      if (manual) manual.report()
       if (code) process.exitCode = code
     } finally {
       process.off("SIGINT", stop)

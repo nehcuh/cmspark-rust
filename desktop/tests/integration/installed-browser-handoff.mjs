@@ -75,7 +75,9 @@ export function createHandoffFixture(destination, receipts) {
       reveal()
     }
     await wait("fixture waiting for authentication",()=>confirm && receipts.length===1)
-    const checkpoint=outcomes.length
+    const gateway=ctx.fixture?.gateway
+    const count=()=>gateway ? gateway.stats().posts : outcomes.length
+    const checkpoint=count()
     await tap('[data-testid="task-takeover"]')
     await wait("handoff stops pending work",async()=> await idle() && await buttons(panel,button))
     const open=await findTarget(base+"tabs/cockpit.html")
@@ -90,7 +92,7 @@ export function createHandoffFixture(destination, receipts) {
     await wait("unrelated window in front",async()=>await focused()===decoy)
     await click(panel,button)
     await wait("different active tab rejected",()=>dom('document.body.innerText.includes("请在刚接手的任务窗口")'))
-    assert.equal(outcomes.length,checkpoint)
+    assert.equal(count(),checkpoint)
     pass("a different active tab could not stand in for the handed-over document")
     await dom("chrome.windows.remove("+decoy+")")
     const originalWindows=(await targets()).map(t=>t.targetId)
@@ -109,7 +111,8 @@ export function createHandoffFixture(destination, receipts) {
     await wait("new side panel connected",()=>inspect('!!document.querySelector("textarea")?.offsetWidth'))
     if (!await buttons(side,button)) {
       await click(side,".cm-thread-manager-trigger",true)
-      await click(side,'.cm-history-panel .cm-thread-open[title*="侧栏首问验收"]',true)
+      const original=gateway ? "cm-window" : "侧栏首问验收"
+      await click(side,'.cm-history-panel .cm-thread-open[title*="'+original+'"]',true)
     }
     await wait("return to the original task",()=>buttons(side,button))
     assert.equal(await inspect("chrome.tabs.query({active:true,currentWindow:true}).then(t=>t[0]?.id)"),task.id)
@@ -119,7 +122,7 @@ export function createHandoffFixture(destination, receipts) {
     await click(side,button)
     await wait("pending verification refused",()=>inspect('document.body.innerText.includes("请亲自在原网站完成登录或验证")'))
     assert(!await inspect('!!document.querySelector(\'[data-testid="browser-inline-review"]\')'))
-    assert.equal(outcomes.length,checkpoint)
+    assert.equal(count(),checkpoint)
     assert.equal(requests,0)
     assert.equal(edits,0)
     pass("visible verification field blocked reading, with no model call or automatic entry")
@@ -127,7 +130,7 @@ export function createHandoffFixture(destination, receipts) {
     await wait("website returned to its result document",()=>inspect(
       "chrome.tabs.get("+task.id+").then(t=>t.status==='complete' && t.url==="+JSON.stringify(destination.origin+resultPath)+")"))
     assert.equal(receipts.length,1)
-    assert.equal(outcomes.length,checkpoint)
+    assert.equal(count(),checkpoint)
     await click(side,button)
     const list=await inlineReview(inspect,wait,"list_tabs")
     // The panel may already show the read request while the worker is still
@@ -141,9 +144,11 @@ export function createHandoffFixture(destination, receipts) {
     assert(readCard.preview.includes("#"+task.id) && readCard.preview.includes(destination.origin))
     assert(!readCard.preview.includes("FIXTURE_QUERY_MUST_STAY_PRIVATE"))
     await click(side,readCard.selector,true)
+    const expected=gateway ? receipts[0] : answer+" "+receipts[0]
     await wait("one read and the exact new receipt in the conversation",()=>inspect(
-      'document.querySelector(".cm-chat-content")?.innerText.includes('+JSON.stringify(answer+" "+receipts[0])+')'),16000)
-    assert.equal(requests,1)
+      'document.querySelector(".cm-chat-content")?.innerText.includes('+JSON.stringify(expected)+')'),gateway ? 90000 : 16000)
+    if (gateway) assert.equal(count(),checkpoint+1)
+    else assert.equal(requests,1)
     assert.equal(receipts.length,1)
     assert.equal(edits,0)
     assert.equal(resultVisits,1)

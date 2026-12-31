@@ -3,6 +3,7 @@
 //! access to its cruise, workspace, MCP, apps, fleet, or queued instructions.
 use super::*;
 use std::cell::Cell;
+pub(super) mod steps;
 
 #[cfg(target_os = "macos")]
 pub(crate) use super::web_intent::suggests_app;

@@ -14,6 +14,10 @@ import { fileURLToPath } from "node:url"
 import { chromePipe, extensionId, wait } from "./installed-chrome-pipe.mjs"
 import { inlineReview } from "./browser-inline-review.mjs"
 
+if (process.argv.some(a=>["--local-steps","--local-handoff","--inject-504"].includes(a)) &&
+    (process.argv[2]?.startsWith("--") || process.argv[3]!=="--browser-window"))
+  throw Error("Use host-chrome.mjs <test-host> --browser-window --continuous with a local scenario")
+
 if (process.argv[2] === "--installed") {
   const { runInstalled } = await import("./installed-chrome-steps.mjs")
   await runInstalled()
