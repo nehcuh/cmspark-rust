@@ -2,6 +2,8 @@ use super::{AppContext, Duration, Page, Store, Value, json, mpsc, px};
 use gpui_kit::{TestAppContext, test::TestWindowExt};
 use std::io::{BufRead, Write};
 use std::time::Instant;
+#[cfg(windows)]
+mod acp;
 
 #[gpui_kit::test]
 fn internal_tray_and_overlay_never_enter_the_authenticated_panel_router(cx: &mut TestAppContext) {
@@ -163,6 +165,8 @@ fn paired_workspace(cx: &mut TestAppContext) {
     let (win, app) = crate::tests::fixture(cx, false);
     let (tx, rx) = async_channel::bounded(256);
     let remote_browser = std::env::var("CMSPARK_TEST_REMOTE_BROWSER").as_deref() == Ok("1");
+    #[cfg(windows)]
+    let mut acp = acp::Fixture::from_env(remote_browser);
     let probe = remote_browser.then(|| {
         assert!(std::env::var("CMSPARK_TEST_REMOTE_LIVE").as_deref() == Ok("1"));
         assert!(std::env::var_os("CMSPARK_HOST_MODEL").is_none());
@@ -230,6 +234,10 @@ fn paired_workspace(cx: &mut TestAppContext) {
                     s.settings(true, w, cx);
                     assert_eq!(s.chosen, "fixture");
                 }
+                #[cfg(windows)]
+                if let Some(f) = &acp {
+                    f.register(s.local.as_ref().unwrap());
+                }
                 if let Ok(id) = std::env::var("CMSPARK_HOST_EXTENSION") {
                     s.host.extension = id;
                     s.enable_host(0, cx).unwrap();
@@ -286,12 +294,61 @@ fn paired_workspace(cx: &mut TestAppContext) {
         while !ui.is_full()
             && let Ok(value) = rx.try_recv()
         {
+            #[cfg(windows)]
+            if let Some(f) = &mut acp
+                && let crate::Event::Host(super::wire::Update::Frame(_, msg, _)) = &value
+            {
+                f.observe(msg);
+            }
             ui.try_send(value).unwrap();
         }
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(10));
         match input.try_recv() {
             Ok(line) if line == "quit" => break,
+            #[cfg(windows)]
+            Ok(line) if line.starts_with("acp-") && acp.is_some() => {
+                let f = acp.as_mut().unwrap();
+                let pick = cx.did_prompt_for_paths();
+                if line == "acp-pick" && pick {
+                    cx.simulate_path_prompt_response(|options| {
+                        assert!(!options.files && options.directories && !options.multiple);
+                        Some(vec![f.root.clone()])
+                    });
+                    cx.run_until_parked();
+                }
+                let result = cx.update_window(win, |_, w, cx| {
+                    let click = app.update(cx, |s, cx| {
+                        s.plugin_tick(cx);
+                        if line == "acp-end" {
+                            let (id, _) = s.held_agent().expect("expected retained session");
+                            s.end_agent(id, cx);
+                        }
+                        if matches!(line.as_str(), "acp-approve" | "acp-deny" | "acp-retain") {
+                            let (_, summary, ready, run) = s.plugin_review().expect("missing request");
+                            assert!(run && ready);
+                            let click = f.check(&line, summary);
+                            w.activate_window();
+                            s.page(Page::Resources, w, cx);
+                            s.studio.tools.show = true;
+                            Some(click)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(button) = click {
+                        w.render_frame(cx);
+                        assert!(w.find(button).visible());
+                        w.click(button, cx);
+                    }
+                    let s = app.read(cx);
+                    f.status(&line, pick, s.plugin_review().is_some_and(|(_,_,ready,_)| ready),
+                        s.held_agent().is_some(),
+                        s.studio.runtime.busy(crate::store::jobs::Service::Tools),
+                        s.studio.runtime.tool_output.as_deref().unwrap_or(""))
+                }).unwrap();
+                publish(result);
+            }
             Ok(line) if remote_browser => {
                 let (chat, browser, ready) = cx
                     .update_window(win, |_, _, cx| {

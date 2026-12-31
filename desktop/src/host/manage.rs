@@ -34,9 +34,10 @@ impl Host {
 }
 
 impl Workspace {
-    pub(super) fn pending_chat_editor(&self, row: i64, public: &str) -> bool {
+    pub(super) fn pending_chat_editor(&self, row: i64, public: &str, cx: &Context<Self>) -> bool {
         self.studio.edits.files.contains_key(&row)
             || self.studio.edits.missing.contains_key(&row)
+            || self.studio.tools.has_agent_draft(row, cx)
             || self.studio.quick.parked(public)
             || self.studio.quick.thread == public
     }
@@ -143,7 +144,7 @@ impl Workspace {
                     && (m["type"] != "thread.cleanup_empty"
                         || db
                             .host_id(id, false)
-                            .is_ok_and(|row| !self.pending_chat_editor(row, id)))
+                            .is_ok_and(|row| !self.pending_chat_editor(row, id, cx)))
             },
             || !self.studio.quitting && self.host.peers.contains(&peer) && self.host.active(peer),
         )?;

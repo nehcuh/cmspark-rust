@@ -660,7 +660,9 @@ export function useWebSocket() {
         }
         return false
       }
-      const codingFeedback = takeCodingOperationReply(msg)
+      if ((msg.type.startsWith("acp.") || msg.type === "error" && msg.family === "acp") &&
+          sender && !isDesktopBroadcast(sender)) return false
+      const codingFeedback = takeCodingOperationReply(msg,dispatch)
       if (codingFeedback) { dispatch(codingFeedback); return false }
       // Outbound UI→SW commands (armed via Settings etc.) must not be processed here.
       // Background is the sole handler; a throw in this listener can break the response path.

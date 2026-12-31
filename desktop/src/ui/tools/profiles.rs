@@ -50,6 +50,7 @@ impl Tools {
         self.picker = None;
         self.hub = None;
         self.pending = None;
+        self.agent.cancel_review();
         #[cfg(target_os = "macos")]
         {
             self.terminal = None;
@@ -155,7 +156,7 @@ impl Workspace {
                 .child(
                     div()
                         .id("plugin-review")
-                        .max_h(px(if diff { 300. } else { 180. }))
+                        .max_h(px(if diff || run { 300. } else { 180. }))
                         .overflow_y_scroll()
                         .bg(cx.theme().muted)
                         .p_3()

@@ -3,6 +3,7 @@
 import { useEffect, useRef, type CSSProperties } from "react"
 import { tokens } from "../ui/tokens"
 import { codingHandoffCopy } from "../coding-handoff/copy"
+import { codingDraft, pendingDraft } from "../coding-handoff/drafts"
 import { isModeCInvolved, modeCBannerText, modeCStopLabel, modeCStopTitle } from "../coding-handoff/embed-entry"
 import type { CodingSessionState } from "../store/agentStore"
 import { useAgentStore, codingSessionBelongsToThread, selectCodingOperationError, selectCodingManualEntry } from "../store/agentStore"
@@ -27,10 +28,12 @@ export function CodingSessionChip({
   const stopControl = useCodingStop(session)
   const actionError = selectCodingOperationError(state, session)
   const manualEntry = selectCodingManualEntry(state, session)
+  const draft = codingDraft(state.codingDrafts, session.threadId, session.sessionId)
+  const waiting = pendingDraft(state.codingDrafts, session.threadId)
 
   useEffect(() => {
     if (session.state !== "closed" || session.executionPhase === "preparing" || session.executionPhase === "running" || session.executionPhase === "closing") return
-    if (actionError || manualEntry) return
+    if (actionError || manualEntry || draft?.text || draft?.submission || waiting) return
     // Do not auto-dismiss while applyable diffs remain (UX: 应用 diff must stay reachable)
     if (session.hasPendingDiff) return
     const t = window.setTimeout(() => {
@@ -38,7 +41,7 @@ export function CodingSessionChip({
         threadRevision: state.activeThreadSelectionRevision, selectionRevision: state.activeCodingSelectionRevision })
     }, 12_000)
     return () => window.clearTimeout(t)
-  }, [state.activeThreadSelectionRevision, state.activeCodingSelectionRevision, session.state, session.executionPhase, session.sessionId, session.hasPendingDiff, actionError, manualEntry, dispatch])
+  }, [state.activeThreadSelectionRevision, state.activeCodingSelectionRevision, session.state, session.executionPhase, session.sessionId, session.hasPendingDiff, actionError, manualEntry, draft, waiting, dispatch])
   const peers = (state.codingSessionIdsByThread[session.threadId] || []).map(id => state.codingSessionsById[id]).filter(Boolean)
   const counts = { offered: peers.filter(row => row.state === "offered").length,
     preparing: peers.filter(row => row.executionPhase === "preparing").length,
@@ -60,13 +63,14 @@ export function CodingSessionChip({
   const modeCHint = isModeCInvolved(session.localTerminal, session.openLocalTerminal)
 
   const onFollowup = () => {
-    if (!codingSessionBelongsToThread(session, state.activeThreadId)) return
-    const goal = window.prompt("继续追问编程助手（将开新一轮并确认）")
+    if (waiting || !current() || !codingSessionBelongsToThread(session, state.activeThreadId)) return
+    const goal = window.prompt("继续追问编程助手（将开新一轮并确认）", draft?.text ?? "")
     if (!goal?.trim()) return
+    dispatch({type:"ACP_DRAFT_EDIT",threadId:session.threadId,sessionId:session.sessionId,text:goal})
     sendCodingOperation(session, dispatch, {
       type: "acp.session.followup", goal: goal.trim(),
       mode: session.mode === "propose_diff" ? "propose_diff" : "review_readonly",
-    }, captureCodingSelection(state), current)
+    }, captureCodingSelection(state), current, undefined, {state,text:goal})
   }
 
   const onApply = () => {
@@ -92,6 +96,7 @@ export function CodingSessionChip({
       {session.error && !(session.state === "closed" && session.error === "cancelled") ? <div style={styles.err}>{session.error}</div> : null}
       {stopControl.error ? <div style={styles.err} role="alert">{stopControl.error}</div> : null}
       {actionError ? <div style={styles.err} role="alert">{actionError}</div> : null}
+      {waiting?.submission?.phase === "unknown" ? <div role="status">请打开面板核对上次发送结果。</div> : null}
       {stopControl.pending ? <div role="status">停止请求已发送，等待本机会话确认。</div> : null}
       {live && modeCHint ? (
         <div style={styles.modeCHint}>{modeCBannerText(session.localTerminal)}</div>
@@ -113,7 +118,7 @@ export function CodingSessionChip({
           </button>
         ) : null}
         {!live && session.state === "closed" ? (
-          <button type="button" style={styles.stop} onClick={onFollowup}>
+          <button type="button" style={styles.stop} onClick={onFollowup} disabled={!!waiting || state.connectionState !== "connected"}>
             {codingHandoffCopy.ctaFollowup}
           </button>
         ) : null}

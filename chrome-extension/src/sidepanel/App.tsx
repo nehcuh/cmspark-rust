@@ -58,6 +58,7 @@ import { ThreadRefChips } from "./components/ThreadRefChips"
 import { UploadChips } from "./components/UploadChips"
 import { VoiceBanner } from "./components/VoiceBanner"
 import { AgentStoreProvider, useAgentStore, selectCodingSession } from "./store/agentStore"
+import { useCodingDraftMemory } from "./hooks/useCodingDraftMemory"
 import type { CapabilityLevel, FileAttachment } from "./types"
 import {
   composerPlaceholder,
@@ -194,6 +195,11 @@ function AppContent() {
   // Full-height Coding Agent Panel (Zed-like shell) — primary /code surface
   const [codingPanelOpen, setCodingPanelOpen] = useState(false)
   const [codingPanelSeed, setCodingPanelSeed] = useState<string | undefined>()
+  const closeCodingOnPairingChange = useCallback(() => {
+    setCodingPanelOpen(false)
+    setCodingPanelSeed(undefined)
+  },[])
+  useCodingDraftMemory(appState.codingDrafts, dispatch, closeCodingOnPairingChange)
 
   useEffect(() => {
     const onOpen = (ev: Event) => {

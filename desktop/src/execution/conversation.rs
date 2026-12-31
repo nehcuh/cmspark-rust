@@ -181,7 +181,7 @@ fn serve(rx: Receiver<Turn>, stop: &AtomicBool, group: &Mutex<Option<platform::G
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(state) = &mut current
-                    && state.process.idle().is_err()
+                    && state.process.idle(&mut state.protocol).is_err()
                 {
                     break;
                 }
@@ -217,7 +217,7 @@ fn serve(rx: Receiver<Turn>, stop: &AtomicBool, group: &Mutex<Option<platform::G
                     if proof.as_ref() != r.proof.as_ref() {
                         return Err(CHANGED.into());
                     }
-                    r.process.idle()?;
+                    r.process.idle(&mut r.protocol)?;
                     if !r.process.buffer.is_empty() {
                         return Err(BROKEN.into());
                     }
@@ -259,7 +259,7 @@ fn serve(rx: Receiver<Turn>, stop: &AtomicBool, group: &Mutex<Option<platform::G
     }
 }
 impl Session<'_> {
-    fn idle(&mut self) -> Result<()> {
+    fn idle(&mut self, protocol: &mut protocol::Context) -> Result<()> {
         // An unsolicited response cannot be attributed to the next turn.
         // Bound server chatter and never allow requests for host capabilities.
         self.drain_stderr();
@@ -291,7 +291,11 @@ impl Session<'_> {
                 return Err(BROKEN.into());
             }
             let op = frame["method"].as_str().ok_or(BROKEN)?;
-            if let Some(id) = frame.get("id") {
+            if op == "session/update" {
+                if !protocol.discard_idle_usage(&frame) {
+                    return Err(BROKEN.into());
+                }
+            } else if let Some(id) = frame.get("id") {
                 self.send(&protocol::control_reply(op, id)?)?;
             } else if !op.starts_with("notifications/") {
                 return Err(BROKEN.into());

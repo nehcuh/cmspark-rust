@@ -276,7 +276,12 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
       guidance: await dom('["授权","标签标题","未开启","外发","已拒绝","请在桌面","未连接","当前页","不可用","未发送","重试","输入权"].filter(t=>document.body.innerText.includes(t))'),
     })],
   ])
-  if (fixture?.live || fixture?.gateway) {
+  if (fixture?.acp) {
+    const { acpSteps } = await import("./host-acp-ui.mjs")
+    for (const name of steps.keys()) if (!["paste", "ask"].includes(name)) steps.delete(name)
+    acpSteps({ steps, pipe, base, panel, page, dom, visible, tap, pass, compose, idle, chrome,
+      chat, outcomes, origin, marker, fixture, chip, toolsOff })
+  } else if (fixture?.live || fixture?.gateway) {
     const { liveSteps } = await import("./host-browser-live.mjs")
     for (const name of steps.keys()) if (name !== "paste") steps.delete(name)
     liveSteps({ steps, pipe, base, panel, page, dom, visible, tap, pass, compose, idle, chrome,

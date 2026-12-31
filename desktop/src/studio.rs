@@ -922,6 +922,14 @@ impl Workspace {
             Ok(Some(job)) if job.kind.review_result() && job.saved() => {
                 self.attach_review_result(job)
             }
+            Ok(Some(job)) if job.kind == crate::store::jobs::Kind::Agent => {
+                self.studio.tools.finish_agent_task(
+                    job.id,
+                    job.saved() && self.studio.runtime.tool_output_job == Some(job.id),
+                    w,
+                    cx,
+                );
+            }
             Ok(Some(job)) if job.kind.service() == Service::Files => {
                 self.studio
                     .files

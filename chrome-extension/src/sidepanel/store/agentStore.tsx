@@ -21,6 +21,7 @@ import { acknowledgeSettingsSubmission, compareSettingsRevisions, createSettings
 import { isImmediateSaveInFlight } from "../utils/settings-save-guard"
 import { pruneCodingSessionCache, codingSessionMembership } from "../utils/coding-session-cache"
 import { parseCodingHistory, type CodingHistory } from "../coding-handoff/history"
+import { editCodingDrafts, disconnectDrafts, reconcileDrafts, restoreCodingDrafts, type CodingDrafts, type DraftAction } from "../coding-handoff/drafts"
 import type { ConversationFontSize } from "../utils/conversation-font"
 import type { NativeCruise } from "../utils/native-cruise"
 import type { NativeChatState } from "../utils/native-chat"
@@ -95,6 +96,8 @@ export type CodingSessionState = {
 
 export type CodingSessionEvent = {
   type?: string
+  submission_id?: string
+  turn_outcome?: "completed" | "failed" | "stopped" | "rejected" | "unknown"
   session_id?: string
   thread_id?: string
   agent_id?: string
@@ -477,6 +480,7 @@ export interface AgentState {
    * Not L2 computer-use — separate Composition handoff surface.
    */
   codingSessionsById: Record<string, CodingSessionState>
+  codingDrafts: CodingDrafts
   codingSessionIdByThread: Record<string, string>
   codingSessionIdsByThread: Record<string, string[]>
   codingHistory?: CodingHistory | null
@@ -611,6 +615,9 @@ export interface AgentState {
 }
 
 export type AgentAction =
+  | DraftAction
+  | {type:"ACP_DRAFT_RESTORE"; snapshot: unknown}
+  | {type:"ACP_PAIRING_CHANGED"}
   | { type: "SET_WORKSPACE_HINTS"; view: WorkspaceHintView | null }
   | { type: "SET_DESKTOP_MAXIMUM"; expiresAt: number | null; launchOnly?: boolean }
   | { type: "SET_CONNECTION"; state: ConnectionState }
@@ -1060,6 +1067,7 @@ export const initialState: AgentState = {
   appsPlatform: null,
   computerTask: null,
   codingSessionsById: {},
+  codingDrafts: {},
   codingSessionIdByThread: {},
   codingSessionIdsByThread: {},
   acpAgents: [],
@@ -1169,6 +1177,22 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
     activeCodingSelectionRevision: 0,
   }
   switch (action.type) {
+    case "ACP_PAIRING_CHANGED":
+      return {...state, codingDrafts:{}, codingSessionsById:{}, codingSessionIdByThread:{}, codingSessionIdsByThread:{},
+        codingHistory:null, codingOperationError:null, codingManualEntry:null, workspaceHints:null,
+        activeCodingSelectionRevision:state.activeCodingSelectionRevision+1,
+        codingHistoryConnectionRevision:(state.codingHistoryConnectionRevision ?? 0)+1}
+    case "ACP_DRAFT_RESTORE":
+      return {...state,codingDrafts:restoreCodingDrafts(state.codingDrafts,action.snapshot)}
+    case "ACP_DRAFT_FORGET":
+    case "ACP_DRAFT_SUBMIT":
+    case "ACP_DRAFT_EDIT":
+    case "ACP_DRAFT_RELEASE":
+    case "ACP_DRAFT_RECEIPT": {
+      if (action.type !== "ACP_DRAFT_RECEIPT" && action.threadId !== state.activeThreadId) return state
+      const drafts = editCodingDrafts(state.codingDrafts, action)
+      return drafts === state.codingDrafts ? state : {...state, codingDrafts:drafts}
+    }
     case "SET_WORKSPACE_HINTS": {
       const v = action.view
       if (v && (state.connectionState !== "connected" || state.activeThreadId !== v.threadId || state.activeThreadSelectionRevision !== v.revision)) return state
@@ -1178,6 +1202,7 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
     case "SET_CONNECTION": {
       if (!["connected", "connecting", "disconnected"].includes(action.state)) return state
       const historyRevision = state.codingHistoryConnectionRevision ?? 0
+      if (action.state !== "connected") state = { ...state, codingDrafts:disconnectDrafts(state.codingDrafts) }
       const codingHistoryConnectionRevision = action.state !== "connected" && state.connectionState === "connected"
         ? historyRevision + 1 : historyRevision
       // A short outage may be visible only to the connection broadcast, not
@@ -2937,6 +2962,9 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         [result.threadId]: (state.codingSessionIdsByThread[result.threadId] || []).filter(id => !retired.has(id)) }
         : state.codingSessionIdsByThread
       return { ...state, codingSessionIdByThread: selection, codingSessionIdsByThread: membership,
+        codingDrafts:result.status === "ok"
+          ? reconcileDrafts(state.codingDrafts,result.threadId,result.submissionReceipts)
+          : state.codingDrafts,
         codingHistory: { ...pending, runtimeAtRequest: undefined, runtimesAtRequest: undefined,
           pending: false, status: result.status, rows: result.rows } }
     }
@@ -2950,6 +2978,11 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       if (previous?.cacheCompacted) return state
       if ((previous?.cancelConfirmed || previous?.state === "closed") && e.state && e.state !== "closed") return state
       const pending = e.pending_diffs
+      // A retained ACP session can run a new turn after a rejection. Its old
+      // error is not an attribute of the process, but partial updates to this
+      // same turn must retain the error until the next run actually starts.
+      const freshTurn = !!e.submission_id && (e.turn_outcome === "completed" ||
+        (e.state === "running" && e.turn_outcome === undefined))
       const next: CodingSessionState = {
         sessionId: e.session_id,
         threadId: owner,
@@ -2960,7 +2993,7 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           ? e.execution_phase : previous?.executionPhase,
         progressTail: e.progress_tail ?? previous?.progressTail,
         handback: e.handback ?? previous?.handback,
-        error: e.error ?? previous?.error,
+        error: e.error === "user_denied" ? "已拒绝本次请求。" : e.error ?? (freshTurn ? undefined : previous?.error),
         goal: e.goal ?? previous?.goal,
         workspaceRoot: e.workspace_root ?? previous?.workspaceRoot,
         partial: e.partial ?? previous?.partial,
@@ -3042,7 +3075,9 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
     case "ACP_OPERATION_ERROR": {
       if (!action.sessionId && state.activeThreadId === action.threadId &&
           action.threadRevision === state.activeThreadSelectionRevision && action.selectionRevision === state.activeCodingSelectionRevision) {
-        if (action.type === "ACP_OPERATION_ERROR") return { ...state, processingStatus: action.error.slice(0, 1000) }
+        if (action.type === "ACP_OPERATION_ERROR") return { ...state, codingOperationError:{
+          threadId:action.threadId, sessionId:"", error:action.error.slice(0,1000) } }
+        if (state.codingOperationError?.sessionId === "") state = {...state,codingOperationError:null}
         if (action.type === "ACP_OPERATION_SETTLED" && action.resultSessionId) {
           const result = state.codingSessionsById[action.resultSessionId]
           if (result?.threadId === action.threadId && !result.cacheCompacted) return { ...state,

@@ -50,6 +50,9 @@ impl Mode {
 
 pub struct Tools {
     agents: agents::Discovery,
+    agent: agents::AgentForm,
+    agent_owner: Option<agents::Owner>,
+    agent_drafts: std::collections::HashMap<agents::Owner, agents::AgentForm>,
     pub(crate) hub: Option<crate::hub::Hub>,
     npm: Option<npm::Setup>,
     pub show: bool,
@@ -76,6 +79,9 @@ impl Tools {
     pub fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
             agents: Default::default(),
+            agent: agents::AgentForm::new(w, cx),
+            agent_owner: None,
+            agent_drafts: Default::default(),
             hub: None,
             npm: None,
             show: !cfg!(target_os = "macos"),
@@ -111,18 +117,23 @@ impl Tools {
     fn change_operation(&mut self, mode: Mode, w: &mut Window, cx: &mut Context<Workspace>) {
         self.picker = None;
         self.mode = mode;
+        // MCP fields belong to one operation. The ACP editor is separate so
+        // replacing a connection does not clear a task or put it in an MCP request.
         for field in [&self.target, &self.content] {
             field.update(cx, |input, cx| input.set_value("", w, cx));
         }
     }
 
     fn prepare(&self, cx: &App) -> Result<Prepared> {
+        let agent_prompt = if self.mode == Mode::Agent {
+            Some(self.agent.prompt(cx)?)
+        } else {
+            None
+        };
+        let target = self.target.read(cx).value();
+        let target = agent_prompt.as_deref().unwrap_or(&target);
         if let Some(entry) = &self.profiles.selected {
-            let mut p = entry.prepare(
-                self.mode,
-                &self.target.read(cx).value(),
-                &self.content.read(cx).value(),
-            )?;
+            let mut p = entry.prepare(self.mode, target, &self.content.read(cx).value())?;
             if let Some(selected) = &self.conversation {
                 selected.link.attach(&mut p)?;
             }
@@ -132,7 +143,7 @@ impl Tools {
             return Prepared::http(
                 self.mode,
                 &self.endpoint.read(cx).value(),
-                &self.target.read(cx).value(),
+                target,
                 &self.content.read(cx).value(),
             );
         }
@@ -141,7 +152,7 @@ impl Tools {
             self.program.as_deref().ok_or("请选择可信的可执行文件")?,
             self.directory.as_deref().ok_or("请选择工作目录")?,
             &self.launch_arguments(cx)?,
-            &self.target.read(cx).value(),
+            target,
             &self.content.read(cx).value(),
         )
     }
@@ -206,7 +217,7 @@ impl Workspace {
         self.tool_form_current() && t.profiles.selected.is_none() && !(t.mode.mcp() && t.http)
     }
 
-    fn choose_tool_path(&mut self, path: ToolPath, cx: &mut Context<Self>) {
+    fn choose_tool_path(&mut self, path: ToolPath, w: &mut Window, cx: &mut Context<Self>) {
         if !self.can_choose_tool_path()
             || matches!(path, ToolPath::Script)
                 && self.studio.tools.npm.as_ref().is_none_or(|f| f.advanced)
@@ -230,9 +241,9 @@ impl Workspace {
                 .into(),
             ),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(w, async move |this, cx| {
             let selected = pick.await;
-            let _ = this.update(cx, |s, cx| {
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 if s.studio.tools.picker != Some(ticket) {
                     return;
                 }
@@ -256,7 +267,18 @@ impl Workspace {
                                     s.notice = crate::execution::PROTECTED_ROOT.into();
                                 }
                             }
-                            ToolPath::Program => tools.program = paths.pop(),
+                            ToolPath::Program => {
+                                let next = paths.pop();
+                                if tools.mode == Mode::Agent
+                                    && tools.program != next
+                                    && tools.program.is_some()
+                                {
+                                    // Raw arguments and directory were chosen for a different program.
+                                    tools.directory = None;
+                                    tools.arguments.update(cx, |v, cx| v.set_value("", w, cx));
+                                }
+                                tools.program = next;
+                            }
                             ToolPath::Script => {
                                 if let Some(form) = &mut tools.npm
                                     && let Err(reason) = form.select_script(paths.remove(0))
@@ -561,7 +583,7 @@ impl Workspace {
                 .child(
                     div()
                         .id("command-preview")
-                        .max_h(px(176.))
+                        .max_h(px(if p.mode == Mode::Agent { 320. } else { 176. }))
                         .overflow_y_scroll()
                         .bg(cx.theme().muted)
                         .p_3()
@@ -577,8 +599,17 @@ impl Workspace {
                         .child(
                             Button::new("deny-process")
                                 .label("取消")
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.studio.tools.cancel();
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    let t = &mut s.studio.tools;
+                                    if !t.pending.as_ref().is_some_and(|p| p.ticket == ticket) {
+                                        return;
+                                    }
+                                    if t.mode == Mode::Agent {
+                                        t.pending = None;
+                                        t.agent.cancel_review();
+                                    } else {
+                                        t.cancel();
+                                    }
                                     cx.notify()
                                 })),
                         )
@@ -591,6 +622,8 @@ impl Workspace {
                                     if s.page == Page::Resources
                                         && s.studio.tools.show
                                         && w.is_window_active()
+                                        && !s.studio.runtime.busy(Service::Tools)
+                                        && s.agent_scope_current(w, cx)
                                         && let Some(p) = s
                                             .studio
                                             .tools
@@ -598,7 +631,23 @@ impl Workspace {
                                             .take_if(|p| p.can_confirm(ticket, e.click_count()))
                                     {
                                         if s.studio.tools.current(s.local.as_ref()) {
-                                            s.run_task(Request::Execute(Box::new(p)), cx)
+                                            let agent = p.mode == Mode::Agent;
+                                            if agent
+                                                && !s.studio.tools.agent.review_current(ticket, cx)
+                                            {
+                                                s.notice = "任务已变化，请重新核对。".into();
+                                                cx.notify();
+                                                return;
+                                            }
+                                            s.run_task(Request::Execute(Box::new(p)), cx);
+                                            if agent
+                                                && let Some(run) =
+                                                    s.studio.runtime.running().iter().find(|run| {
+                                                        run.kind == crate::store::jobs::Kind::Agent
+                                                    })
+                                            {
+                                                s.studio.tools.agent.submitted(run.id);
+                                            }
                                         } else {
                                             s.notice = "连接已变化，请重新选择。".into();
                                             s.studio.tools.cancel();
@@ -621,7 +670,7 @@ impl Workspace {
                     })
                     .label(caption)
                     .small()
-                    .on_click(cx.listener(move |s, _, _, cx| s.choose_tool_path(kind, cx))),
+                    .on_click(cx.listener(move |s, _, w, cx| s.choose_tool_path(kind, w, cx))),
                 )
                 .child(
                     muted(
@@ -700,11 +749,11 @@ impl Workspace {
             Mode::Call => Some("工具名称"),
             Mode::Read => Some("资源 URI"),
             Mode::Prompt => Some("提示词名称"),
-            Mode::Agent => Some("智能体任务"),
-            Mode::Terminal | Mode::List => None,
+            Mode::Agent | Mode::Terminal | Mode::List => None,
         };
         let preview_npm = t.npm.is_some() && t.profiles.selected.is_none() && t.mode == Mode::List;
         panel = panel
+            .when(t.mode == Mode::Agent, |v| v.child(self.agent_task_form(cx)))
             .when_some(target, |v, label| {
                 v.child(
                     v_flex()
@@ -718,7 +767,7 @@ impl Workspace {
             })
             .child(muted(
                 match t.mode {
-                    Mode::Agent => "仅接收文本答复。智能体的权限申请、文件和终端反向请求会被拒绝。",
+                    Mode::Agent => "仅接收文字答复。拒绝反向权限、文件和终端请求。程序仍可用你的账户权限访问文件和网络。",
                     Mode::Terminal => "逐个传递参数。仅显示标准输出，超时 3 分钟。请勿填写凭据。",
                     _ if t.conversation.is_some() => {
                         "沿用已确认的服务进程，每次调用前重新核对目录、参数和凭据。"
@@ -741,8 +790,8 @@ impl Workspace {
                         })
                         .disabled(t.profiles.selected.is_some() && !t.current(self.local.as_ref()))
                         .primary()
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if !s.tool_form_current() {
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            if !s.tool_form_current() || !s.agent_scope_current(w, cx) {
                                 return;
                             }
                             s.notice.clear();
@@ -750,8 +799,11 @@ impl Workspace {
                             #[cfg(target_os = "macos")]
                             s.studio.mac.desktop.clear();
                             match s.studio.tools.prepare(cx) {
-                                Ok(p) => {
+                                Ok(mut p) => {
                                     let ticket = p.ticket;
+                                    if p.mode == Mode::Agent {
+                                        s.studio.tools.agent.review(&mut p, cx);
+                                    }
                                     s.studio.tools.pending = Some(p);
                                     cx.spawn(async move |this, cx| {
                                         cx.background_executor()
@@ -784,6 +836,7 @@ impl Workspace {
                                                 .take_if(|p| p.ticket == ticket)
                                                 .is_some()
                                             {
+                                                s.studio.tools.agent.cancel_review();
                                                 s.notice = "运行确认已过期，请重新核对。".into();
                                                 cx.notify()
                                             }

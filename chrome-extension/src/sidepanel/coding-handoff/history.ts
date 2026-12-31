@@ -12,11 +12,11 @@ export type CodingHistory = { threadId: string; requestId: string; selectionRevi
   runtimesAtRequest?: { sessionId: string; threadId: string }[] }
 const STATUS = new Set(["ok", "disabled", "unavailable", "invalid", "private_refused", "commit_unknown", "capacity"])
 const STATES = new Set(["offered", "confirmed", "running", "handback", "closed"])
-const KEYS = new Set(["session_id", "thread_id", "agent_id", "mode", "created_at", "updated_at", "observed_state", "terminal_kind", "source", "history_status"])
+const KEYS = new Set(["session_id", "thread_id", "agent_id", "mode", "created_at", "updated_at", "observed_state", "terminal_kind", "source", "history_status", "submission_id", "turn_outcome"])
 const bytes = (v: string) => new TextEncoder().encode(v).length
 const id = (v: unknown): v is string => typeof v === "string" && !!v && bytes(v) <= 256 && !/[\x00-\x1f\x7f]/.test(v)
 const iso = (v: unknown) => typeof v === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v) && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v
-export function parseCodingHistory(message: any): { threadId: string; requestId: string; status: string; rows: CodingHistoryRow[] } | null {
+export function parseCodingHistory(message: any): { threadId: string; requestId: string; status: string; rows: CodingHistoryRow[]; submissionReceipts?: unknown } | null {
   if (!message || message.type !== "acp.sessions.list_result" || !id(message.thread_id) ||
       typeof message.request_id !== "string" || !/^[A-Za-z0-9:_-]{1,100}$/.test(message.request_id) ||
       !STATUS.has(message.status) || !Array.isArray(message.rows) || message.rows.length > 32 ||
@@ -24,6 +24,8 @@ export function parseCodingHistory(message: any): { threadId: string; requestId:
   const seen = new Set<string>()
   for (const r of message.rows) {
     if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).some(k => !KEYS.has(k)) ||
+        r.submission_id !== undefined && !id(r.submission_id) ||
+        r.turn_outcome !== undefined && !["completed","failed","stopped","rejected","unknown"].includes(r.turn_outcome) ||
         !id(r.session_id) || !id(r.agent_id) || r.thread_id !== message.thread_id || seen.has(r.session_id) ||
         !["review_readonly", "propose_diff"].includes(r.mode) || !iso(r.created_at) || !iso(r.updated_at) ||
         !STATES.has(r.observed_state) || !["live", "history"].includes(r.source) ||
@@ -33,7 +35,9 @@ export function parseCodingHistory(message: any): { threadId: string; requestId:
     seen.add(r.session_id)
   }
   if (message.status === "disabled" && message.rows.length) return null
-  return { threadId: message.thread_id, requestId: message.request_id, status: message.status, rows: message.rows }
+  return { threadId: message.thread_id, requestId: message.request_id, status: message.status,
+    rows: message.rows.map(({submission_id,turn_outcome,...row}:any)=>row),
+    ...(message.submission_receipts ? {submissionReceipts:message.submission_receipts} : {}) }
 }
 export function codingHistoryLabel(row: CodingHistoryRow): string {
   if (row.history_status === "interrupted") return "已中断；无法恢复原进程关联"

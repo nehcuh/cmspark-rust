@@ -11,6 +11,8 @@ use std::sync::{
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg(feature = "native-runtime")]
+mod acp;
+#[cfg(feature = "native-runtime")]
 pub(crate) mod delivery;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod diagnostics;
@@ -821,6 +823,7 @@ impl Store {
             quick_draft::init(&setup)?;
             packs::init(&setup)?;
             diagnostics::init(&setup)?;
+            acp::init(&setup)?;
             plans::init(&setup)?;
             delivery::init(&setup)?;
             schedules::init(&setup)?;

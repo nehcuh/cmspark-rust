@@ -46,6 +46,7 @@ struct Client<'a, T> {
 pub(crate) struct Context {
     serial: u64,
     established: Option<Established>,
+    idle_usage_left: u8,
 }
 enum Established {
     Mcp([bool; 3]),
@@ -149,6 +150,7 @@ impl<T: Transport> Client<'_, T> {
         if result["stopReason"] != "end_turn" || self.text.trim().is_empty() {
             return Err("智能体未正常返回完整的文本答复。".into());
         }
+        self.context.idle_usage_left = IDLE_USAGE_LIMIT;
         Ok(std::mem::take(&mut self.text))
     }
 }
@@ -158,7 +160,44 @@ fn version() -> &'static str {
 pub fn run(op: Operation, link: &mut impl Transport) -> Result<String> {
     Context::default().run(op, link)
 }
+// Bound post-turn metadata across all idle polls. This never extends the
+// process lifetime, grants a capability or preserves data for the next prompt.
+const IDLE_USAGE_LIMIT: u8 = 64;
 impl Context {
+    // Kimi Code reports context usage after the final session/prompt response.
+    // Accept only a notification for this exact live ACP conversation. The
+    // ordinary per-drain frame and byte limits still apply before this point.
+    pub(crate) fn discard_idle_usage(&mut self, frame: &Value) -> bool {
+        let Some(Established::Acp { id, .. }) = &self.established else {
+            return false;
+        };
+        let params = &frame["params"];
+        let update = &params["update"];
+        if self.idle_usage_left == 0
+            || frame["jsonrpc"] != "2.0"
+            || frame["method"] != "session/update"
+            || frame.get("id").is_some()
+            || frame.get("result").is_some()
+            || frame.get("error").is_some()
+            || params["sessionId"].as_str() != Some(id.as_str())
+            || update["sessionUpdate"] != "usage_update"
+            || !update["used"].is_u64()
+            || !update["size"].is_u64()
+            || !update.as_object().is_some_and(|fields| {
+                fields.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "sessionUpdate" | "used" | "size" | "cost" | "_meta"
+                    )
+                })
+            })
+        {
+            return false;
+        }
+        self.idle_usage_left -= 1;
+        true
+    }
+
     pub(crate) fn run(&mut self, op: Operation, link: &mut impl Transport) -> Result<String> {
         let mut client = Client {
             link,

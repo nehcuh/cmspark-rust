@@ -31,6 +31,15 @@ impl State {
     }
 }
 impl Session {
+    pub(super) fn can_resume_after_denial(&self, s: &Workspace) -> bool {
+        self.link.is_some()
+            && !self.propose
+            && self.valid(s)
+            && self
+                .prior_turn
+                .is_some_and(|(completed, _)| completed.elapsed() < Duration::from_secs(300))
+            && s.host.plugins.previous.is_none()
+    }
     pub(super) fn scope(&self, s: &Workspace) -> bool {
         self.link.as_ref().is_none_or(Conversation::active)
             && s.host.plugins.workspaces.matches(
@@ -43,6 +52,24 @@ impl Session {
     }
 }
 impl Workspace {
+    pub(super) fn decline_followup(&mut self, mut session: Session, request: &Value) {
+        let (completed, submission) = session.prior_turn.take().expect("active follow-up");
+        let mut denied = session.frame("acp.session.prompt.denied", "running");
+        denied["turn_outcome"] = json!("rejected");
+        denied["error"] = json!("已拒绝本次追问，原会话仍可继续。");
+        denied["request_type"] = request["type"].clone();
+        denied["progress_tail"] = denied["error"].clone();
+        self.host.response(session.peer, request, denied.clone());
+        denied["type"] = json!("acp.session.event");
+        self.host.send(session.peer, denied);
+        session.submission = submission;
+        self.host.plugins.previous = Some(Previous {
+            session,
+            completed,
+            patch: None,
+        });
+    }
+
     pub(super) fn agent_receipts(&self, peer: u64, thread: &str) -> Vec<Value> {
         let state = &self.host.plugins;
         let pending = state.pending.as_ref().and_then(|p| match &p.action {
@@ -66,12 +93,21 @@ impl Workspace {
             });
         [pending,running,last].into_iter().flatten()
             .filter(|(s,_)|s.peer==peer && s.thread==thread && s.valid(self))
-            .map(|(s,status)|json!({
+            .map(|(s,status)|{
+                let mut frame=json!({
                 "thread_id":thread,"session_id":s.id.to_string(),"agent_id":s.entry.name,"mode":s.mode(),
                 "created_at":s.created.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
                 "updated_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
                 "observed_state":status,"history_status":status,"source":"live"
-            })).collect()
+            });
+                if let Some(id)=s.submission {
+                    frame["submission_id"]=json!(id.to_string());
+                    if self.host.plugins.previous.as_ref().is_some_and(|p|p.session.submission==Some(id)) {
+                        frame["turn_outcome"]=json!("completed");
+                    }
+                }
+                frame
+            }).collect()
     }
     pub(super) fn next_agent_turn(&mut self, peer: u64, m: &Value) -> Result<Action> {
         let p = &self.host.plugins;
@@ -95,7 +131,13 @@ impl Workspace {
             || m.as_object().ok_or(EXPIRED)?.keys().any(|k| {
                 !matches!(
                     k.as_str(),
-                    "type" | "id" | "operation_id" | "thread_id" | "session_id" | "mode"
+                    "type"
+                        | "id"
+                        | "operation_id"
+                        | "thread_id"
+                        | "session_id"
+                        | "mode"
+                        | "submission_id"
                 ) && k != field
             })
         {
@@ -120,7 +162,9 @@ impl Workspace {
                 .preview
                 .push_str("\n上一进程已结束。本轮新建智能体会话，不带入历史文本。");
         }
-        let mut session = self.host.plugins.previous.take().ok_or(EXPIRED)?.session;
+        let previous = self.host.plugins.previous.take().ok_or(EXPIRED)?;
+        let mut session = previous.session;
+        session.prior_turn = live.then_some((previous.completed, session.submission));
         session.parent = (!live).then_some(session.id);
         if !live {
             session.id = Uuid::new_v4();
@@ -131,6 +175,10 @@ impl Workspace {
     pub(super) fn completed_agent(&mut self, session: Session, job: u64, cx: &mut Context<Self>) {
         let live = session.link.is_some();
         let mut event = session.frame("acp.session.event", if live { "running" } else { "closed" });
+        event["turn_outcome"] = json!("completed");
+        if let (Some(db), Some(id)) = (self.local.as_ref(), session.submission) {
+            let _ = db.settle_acp(session.row, id, "completed");
+        }
         if live {
             event["progress_tail"] =
                 json!("本轮已完成，可继续提问。每次都需桌面批准，结果仅在桌面显示。");

@@ -13,6 +13,7 @@ import {
 import { tokens } from "../ui/tokens"
 import { useCodingStop } from "../hooks/useCodingStop"
 import { sendCodingOperation, captureCodingSelection } from "../utils/coding-operation-send"
+import { codingDraft, pendingDraft } from "../coding-handoff/drafts"
 import { codingHandoffCopy } from "../coding-handoff/copy"
 import {
   isEmbeddedTerminalSupported,
@@ -160,18 +161,21 @@ export function CodingAgentPanel({
   const confirmQueue = state.pendingSecurityConfirmations
   const pendingConfirm = confirmQueue.length > 0
   const headConfirm = confirmQueue[0]
-  // Companion errors also land on processingStatus for ACP
-  const externalStatus = state.processingStatus
+  // Only the legacy Companion routes start errors via global chat status.
+  const externalStatus = state.codingOperationError?.sessionId === "" && state.codingOperationError.threadId === threadId
+    ? state.codingOperationError.error : state.acpNative ? null : state.processingStatus
   /** Store-level enabled flag (updated by acp.list / SET_ACP_LIST). */
   const storeAcpEnabled = state.acpEnabled === true
   const history = state.codingHistory?.threadId === threadId ? state.codingHistory : null
+  const waiting = pendingDraft(state.codingDrafts, threadId)
+  const uncertainId = waiting?.submission?.phase === "unknown" ? waiting.submission.id : undefined
   useEffect(() => {
     if (!open || !threadId || threadId !== state.activeThreadId || !storeAcpEnabled || state.connectionState !== "connected") return
     if (typeof crypto?.randomUUID !== "function") return
     const requestId = `history:${crypto.randomUUID()}`
     dispatch({ type: "ACP_HISTORY_REQUEST", threadId, requestId, selectionRevision: state.activeThreadSelectionRevision })
     chrome.runtime.sendMessage({ type: "acp.sessions.list", thread_id: threadId, request_id: requestId }, () => { void chrome.runtime.lastError })
-  }, [open, threadId, state.activeThreadId, state.activeThreadSelectionRevision, state.connectionState, state.codingHistoryConnectionRevision, storeAcpEnabled, session?.sessionId, session?.state, dispatch])
+  }, [open, threadId, state.activeThreadId, state.activeThreadSelectionRevision, state.connectionState, state.codingHistoryConnectionRevision, storeAcpEnabled, session?.sessionId, session?.state, uncertainId, dispatch])
   /** Prefer prop; fall back to config store (settings optimistically sets coding_handoff). */
   const configOpenLocalTerminal =
     openLocalTerminal ||
@@ -182,14 +186,26 @@ export function CodingAgentPanel({
     () => summarizeDialogMessages(messages, 6),
     [messages],
   )
-  const [goal, setGoal] = useState(seedGoal || "")
-  const [agentId, setAgentId] = useState("")
+  const goalDraft = codingDraft(state.codingDrafts, threadId)
+  const promptDraft = session ? codingDraft(state.codingDrafts, threadId, session.sessionId) : undefined
+  const delivery = waiting ?? (promptDraft?.submission ? promptDraft : goalDraft)
+  // A workspace toast can outlive the host's immediate refusal. Show the
+  // actual reason beside the preserved initial draft in the very same frame.
+  const refusal = state.acpNative && delivery?.sessionId === "" &&
+    delivery.submission?.phase === "rejected" ? externalStatus : null
+  const [suggestion,setSuggestion] = useState("")
+  const goal = goalDraft?.text ?? suggestion
+  const input = promptDraft?.text ?? ""
+  const setGoal = (text:string) => threadId && dispatch({type:"ACP_DRAFT_EDIT",threadId,sessionId:"",text})
+  const setInput = (text:string) => threadId && session && dispatch({type:"ACP_DRAFT_EDIT",threadId,sessionId:session.sessionId,text})
+  const [selectedAgent, setAgentId] = useState("")
   const [mode, setMode] = useState<"review_readonly" | "propose_diff">("review_readonly")
-  const [cloudDisclosure, setCloudDisclosure] = useState(false)
   const [status, setStatus] = useState("")
-  const [input, setInput] = useState("")
   const [showCopyOnly, setShowCopyOnly] = useState(false)
   const [starting, setStarting] = useState(false)
+  useEffect(() => {
+    if (goalDraft?.submission && goalDraft.submission.phase !== "waiting") setStarting(false)
+  }, [goalDraft?.submission])
   /** B-lite S1: one-line git status under 工作区 (branch · dirty N / 非 git / —) */
   const [gitStatusLine, setGitStatusLine] = useState<string | null>(null)
   const [embedOpenError, setEmbedOpenError] = useState("")
@@ -279,16 +295,28 @@ export function CodingAgentPanel({
     [acpAgents, state.acpNative],
   )
 
-  // Prefer first ready agent when list arrives / changes
+  const agent = readyAgents.find(a => a.id === selectedAgent) ?? readyAgents[0]
+  const agentId = agent?.id ?? ""
+  // A late workspace picker, config ACK or enable poll cannot authorize
+  // a different target or a revision the person never reviewed.
+  const scope = useMemo(() => ({}), [open, threadId, agentId, agent?.command, mode, goal, effectiveWorkspace,
+    state.activeThreadSelectionRevision, state.activeCodingSelectionRevision, session?.sessionId,
+    state.connectionState, state.codingHistoryConnectionRevision, state.acpNative,
+    state.acpNative ? null : pageUrl, state.acpNative ? null : pageTitle])
+  const [approvedScope,setApprovedScope] = useState<object | null>(null)
+  const cloudDisclosure = scope === approvedScope
+  const setCloudDisclosure = (allowed:boolean) => setApprovedScope(allowed ? scope : null)
+  const currentGrant = useRef<object|null>(null)
+  currentGrant.current = cloudDisclosure ? scope : null
   useEffect(() => {
-    if (!readyAgents.length) return
-    if (!agentId || !readyAgents.some((a) => a.id === agentId)) {
-      setAgentId(readyAgents[0].id)
-    }
-  }, [readyAgents, agentId])
+    clearEnablePollTimers()
+    setStarting(false)
+  }, [scope, clearEnablePollTimers])
   const repoHint = useMemo(() => parseRepoFromUrl(pageUrl), [pageUrl])
   const selectableSessions = (threadId ? state.codingSessionIdsByThread[threadId] || [] : [])
     .map(id => state.codingSessionsById[id]).filter(row => row && row.threadId === threadId && !row.cacheCompacted)
+  const inactiveDrafts = Object.values(state.codingDrafts).filter(row => row.threadId === threadId &&
+    row.sessionId && row.sessionId !== session?.sessionId && (row.text || row.submission))
   const live = session?.state === "running" || session?.state === "offered" || session?.state === "confirmed"
   const timeline = (session?.timeline || []) as TimelineRow[]
 
@@ -308,7 +336,9 @@ export function CodingAgentPanel({
     if (!open) return
     if (!rising) return
     const msgs = messagesRef.current
-    setGoal(
+    // A suggestion from chat is not an edited draft. Don't save a copy of
+    // private chat messages in the browser merely for opening this panel.
+    setSuggestion(
       seedGoal?.trim() ||
         msgs
           .filter((m) => m.role === "user" && m.content)
@@ -318,19 +348,12 @@ export function CodingAgentPanel({
     )
     setStatus("")
     setCloudDisclosure(false)
-    setInput("")
     setStarting(false)
     clearEnablePollTimers()
     chrome.runtime.sendMessage({ type: "acp.list" }, () => {
       void chrome.runtime.lastError
     })
   }, [open, seedGoal, clearEnablePollTimers])
-
-  useEffect(() => {
-    if (readyAgents.length && !readyAgents.some((a) => a.id === agentId)) {
-      setAgentId(readyAgents[0].id)
-    }
-  }, [readyAgents, agentId])
 
   const flash = (msg: string, ms = 3500) => {
     setStatus(msg)
@@ -559,7 +582,8 @@ export function CodingAgentPanel({
   /** Fire acp.ui_start (Companion still L2-confirms — confirm UI is in this panel). */
   const sendUiStart = useCallback(() => {
     const ws = effectiveWorkspace
-    if (!mountedRef.current || threadId !== state.activeThreadId || !threadId || !agentId || !ws) {
+    if (!mountedRef.current || threadId !== state.activeThreadId || !threadId || !agentId || !ws ||
+        currentGrant.current !== scope || !cloudDisclosure || waiting || state.connectionState !== "connected") {
       setStarting(false)
       return
     }
@@ -590,8 +614,9 @@ export function CodingAgentPanel({
         if (current() && startingRef.current) setStarting(false)
       }, 12000)
       enablePollTimersRef.current.push(tid)
-    })
+    }, {state,text:goal})
     if (!sent) setStarting(false)
+    else setCloudDisclosure(false)
   }, [
     state.acpNative,
     threadId,
@@ -608,6 +633,7 @@ export function CodingAgentPanel({
     pageTitle,
     repoHint,
     setStoreAcpEnabledFalse,
+    scope, cloudDisclosure, waiting,
   ])
 
   /**
@@ -650,7 +676,7 @@ export function CodingAgentPanel({
    * If master switch still off, enable it inline then start — no detour to Settings.
    */
   const doStart = useCallback(() => {
-    if (starting) return
+    if (starting || waiting) return
     if (!threadId) {
       flash("请先选择对话")
       return
@@ -709,7 +735,7 @@ export function CodingAgentPanel({
       },
     )
   }, [
-    starting,
+    starting, waiting,
     threadId,
     effectiveWorkspace,
     agentId,
@@ -721,20 +747,30 @@ export function CodingAgentPanel({
     dispatch,
   ])
 
-  const doCopyPackage = useCallback(async () => {
-    const pkg = buildCodingTaskPackage({
-      goal: goal.trim() || "（未填目标）",
-      workspaceRoot: effectiveWorkspace,
-      pageUrl,
-      pageTitle,
-      dialogSummary: dialogDefault,
-      includeDialog: true,
-      includeUrl: true,
-      includePageExcerpt: false,
-    })
-    const ok = await copyTextToClipboard(pkg.markdown)
-    flash(ok ? codingHandoffCopy.copiedOk : codingHandoffCopy.clipboardFailed)
-  }, [goal, effectiveWorkspace, pageUrl, pageTitle, dialogDefault])
+  // Opt in to each extra material separately. The preview and the clipboard
+  // share one snapshot, even when the active tab or the conversation changes.
+  const [copyExtras, setCopyExtras] = useState<{ dir?: string; page?: string; dialog?: string }>({})
+  const pageKey = JSON.stringify([threadId, pageTitle, pageUrl])
+  const dirKey = JSON.stringify([threadId, effectiveWorkspace])
+  const dialogKey = JSON.stringify([threadId, dialogDefault])
+  useEffect(() => {
+    setCopyExtras({})
+    setShowCopyOnly(false)
+  }, [open, threadId, mode, agentId, effectiveWorkspace])
+  const copyPreview = useMemo(() => showCopyOnly ? buildCodingTaskPackage({
+    goal: goal.trim(),
+    mode,
+    workspaceRoot: copyExtras.dir === dirKey ? effectiveWorkspace : undefined,
+    pageUrl, pageTitle, dialogSummary: dialogDefault,
+    includeDialog: copyExtras.dialog === dialogKey,
+    includeUrl: copyExtras.page === pageKey,
+  }).markdown : "", [showCopyOnly, goal, mode, copyExtras, dirKey, effectiveWorkspace, pageUrl, pageTitle,
+    dialogDefault, dialogKey, pageKey])
+  const doCopyPackage = async () => {
+    if (!copyPreview || !goal.trim()) return
+    const ok = await copyTextToClipboard(copyPreview)
+    flash(ok ? "已复制预览中的文字，未发送给助手。" : codingHandoffCopy.clipboardFailed)
+  }
 
   /**
    * Workspace pick is async. If 启动 opened the picker, continue start once
@@ -785,13 +821,12 @@ export function CodingAgentPanel({
   const composerDisabled = isCliTransport
 
   const onSend = () => {
-    if (composerDisabled) return
+    if (composerDisabled || waiting) return
     const t = input.trim()
     if (!t || !session?.sessionId || !codingSessionBelongsToThread(session, state.activeThreadId)) return
     sendCodingOperation(session, dispatch, { type: "acp.session.prompt", text: t }, captureCodingSelection(state), () => currentSessionRef.current === session &&
       currentSelectionRef.current.revision === state.activeThreadSelectionRevision &&
-      currentSelectionRef.current.selectionRevision === state.activeCodingSelectionRevision)
-    setInput("")
+      currentSelectionRef.current.selectionRevision === state.activeCodingSelectionRevision, undefined, {state,text:input})
   }
 
   const toggleOpenLocalTerminal = useCallback((v: boolean) => {
@@ -932,6 +967,37 @@ export function CodingAgentPanel({
           </div>
         ) : null}
 
+        {delivery?.submission ? (
+          <div role="status" style={{padding:"6px 12px",fontSize:12}} data-acp-delivery={delivery.submission.phase}>
+            {({
+              waiting:"正在等桌面确认，草稿已保留。",
+              accepted:"桌面已接收，正在等待本轮结果。",
+              unknown:"还不能确认本轮结果。请先到桌面核对原任务，侧栏不会自动重发。",
+              rejected:refusal ? `${refusal} 已保留原文。` : "本轮未获受理，已保留原文。",
+              failed:"本轮失败，已保留原文。请先核对已执行的操作。",
+              stopped:"本轮已停止，已保留原文。请先核对已执行的操作。",
+            })[delivery.submission.phase]}
+            {delivery.submission.phase !== "waiting" && delivery.submission.phase !== "accepted" ? <>
+              <details>
+                <summary>{delivery.sessionId ? "查看原追问" : "查看原任务"}</summary>
+                <div style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",maxHeight:100,overflowY:"auto"}}>{delivery.submission.text}</div>
+              </details>
+              <button type="button" style={styles.linkBtn} onClick={() => dispatch({
+                type:"ACP_DRAFT_RELEASE",threadId:delivery.threadId,submissionId:delivery.submission!.id
+              })}>{delivery.submission.phase === "unknown" ? "已核对原任务，继续编辑" : "关闭提示"}</button>
+            </> : null}
+          </div>
+        ) : null}
+        {inactiveDrafts.map(draft => <details key={draft.sessionId} style={{padding:"6px 12px",fontSize:12}} data-acp-inactive-draft>
+          <summary>其他会话的追问草稿 · {state.codingSessionsById[draft.sessionId]?.agentId || draft.sessionId.slice(-6)}</summary>
+          <div style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",maxHeight:100,overflowY:"auto"}}>
+            {draft.text}
+            {draft.submission && draft.submission.text !== draft.text ? <p>上次发送的原文 · {draft.submission.text}</p> : null}
+          </div>
+          {draft !== waiting ? <button type="button" style={styles.linkBtn} onClick={() => dispatch({
+            type:"ACP_DRAFT_FORGET",threadId:draft.threadId,sessionId:draft.sessionId
+          })}>丢弃这条追问草稿</button> : null}
+        </details>)}
         <details style={{ padding: "6px 12px", fontSize: 11 }} data-acp-history>
           <summary>会话清单（只读，不恢复进程）</summary>
           <div style={{ maxHeight: 140, overflowY: "auto" }}>
@@ -1091,7 +1157,10 @@ export function CodingAgentPanel({
                     <option value="propose_diff">{codingHandoffCopy.modeDraftOption}</option>
                   </select>
                 </label>
-                <p style={styles.footnote}>{codingHandoffCopy.modeFootnote}</p>
+                <p style={styles.footnote}>{state.acpNative ? (
+                  mode === "propose_diff" ? "请助手只起草差异。应用差异需要另行确认。" :
+                    "请助手只审查并给出依据和建议。"
+                ) : codingHandoffCopy.modeFootnote}</p>
                 <label style={styles.check}>
                   <input
                     type="checkbox"
@@ -1101,7 +1170,10 @@ export function CodingAgentPanel({
                   {codingHandoffCopy.disclosureCheckbox}
                 </label>
                 {state.acpNative ? (
-                  <p style={styles.footnote}>请在桌面核对启动与文件改动。程序输出只在桌面显示。</p>
+                  <p style={styles.footnote}>
+                    本次发送任务文字和所选操作要求，使用已确认的工作目录。不附网页或历史对话。
+                    外部程序以当前账户权限运行，无法强制只读。请在桌面核对实际请求并查看结果。
+                  </p>
                 ) : <label style={styles.check} title={codingHandoffCopy.settingsOpenLocalTerminalHint}>
                   <input
                     type="checkbox"
@@ -1115,7 +1187,7 @@ export function CodingAgentPanel({
                 {(() => {
                   // Disable while starting OR any pending L2 confirm (avoid double ui_start)
                   const ctaDisabled =
-                    starting ||
+                    starting || !!waiting || state.connectionState !== "connected" ||
                     (state.acpNative === true && !storeAcpEnabled) ||
                     // Workspace missing: still enable CTA — doStart opens picker then auto-continues
                     pendingConfirm ||
@@ -1173,16 +1245,28 @@ export function CodingAgentPanel({
             <button
               type="button"
               style={styles.linkBtn}
-              onClick={() => setShowCopyOnly((v) => !v)}
+              onClick={() => { setCopyExtras({}); setShowCopyOnly((v) => !v) }}
             >
               {showCopyOnly ? "收起备选" : codingHandoffCopy.ctaCopy}
             </button>
             {showCopyOnly ? (
               <>
-                <p style={styles.footnote}>
-                  没有本机 Agent、或只想粘贴到外部终端时，可复制任务包。主路径仍是上方「在本面板启动」。
-                </p>
-                <button type="button" style={styles.secondary} onClick={() => void doCopyPackage()}>
+                <p style={styles.footnote}>只复制下方文字。需要哪些额外材料，由你选择。</p>
+                {([
+                  ["dir", "工作目录路径", dirKey, effectiveWorkspace],
+                  ["page", "网页标题和网址", pageKey, pageUrl || pageTitle],
+                  ["dialog", "最近对话（最多 6 条）", dialogKey, dialogDefault],
+                ] as const).map(([field, label, key, value]) => value ? (
+                  <label key={field} style={styles.check}>
+                    <input type="checkbox" checked={copyExtras[field] === key} onChange={e => {
+                      const checked = e.target.checked
+                      setCopyExtras(old => ({...old, [field]: checked ? key : undefined}))
+                    }} />{label}
+                  </label>
+                ) : null)}
+                <pre aria-label="任务包预览" style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",maxHeight:190,
+                  overflow:"auto",fontSize:12,margin:"6px 0"}}>{copyPreview}</pre>
+                <button type="button" disabled={!goal.trim()} style={styles.secondary} onClick={() => void doCopyPackage()}>
                   复制任务包 Markdown
                 </button>
               </>
@@ -1440,7 +1524,7 @@ export function CodingAgentPanel({
                   disabled={composerDisabled}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (composerDisabled) return
+                    if (composerDisabled || e.nativeEvent?.isComposing || e.keyCode === 229) return
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault()
                       onSend()
@@ -1451,10 +1535,10 @@ export function CodingAgentPanel({
                   type="button"
                   style={{
                     ...styles.primary,
-                    ...(composerDisabled || !input.trim() ? styles.primaryDisabled : null),
+                    ...(composerDisabled || waiting || !input.trim() ? styles.primaryDisabled : null),
                   }}
                   onClick={onSend}
-                  disabled={composerDisabled || !input.trim()}
+                  disabled={composerDisabled || !!waiting || state.connectionState !== "connected" || !input.trim()}
                   title={
                     composerDisabled ? codingHandoffCopy.cliComposerDisabled : undefined
                   }
@@ -1474,8 +1558,8 @@ export function CodingAgentPanel({
           </div>
         )}
 
-        {status ? <div style={styles.status}>{status}</div> : null}
-        {!status && externalStatus ? (
+        {!refusal && status ? <div style={styles.status}>{status}</div> : null}
+        {!refusal && !status && externalStatus ? (
           <div style={styles.status}>{externalStatus}</div>
         ) : null}
       </div>

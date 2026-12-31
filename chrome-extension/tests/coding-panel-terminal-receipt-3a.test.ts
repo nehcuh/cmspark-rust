@@ -108,7 +108,7 @@ function harness() {
         if (!actual) throw new Error(`missing dependency ${id} from ${path.basename(filename)}`)
         return load(actual)
       },
-      chrome: chromeValue,
+      chrome: chromeValue, TextEncoder,
       window: { setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}, requestAnimationFrame: () => 1, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), location: { pathname: "/sidepanel.html", search: "" } },
       document: { addEventListener() {}, removeEventListener() {}, hidden: false },
       navigator: { userAgent: "node", clipboard: { writeText: async () => {} } },
@@ -185,6 +185,7 @@ function harness() {
           if (id === "react") return socketReact
           if (id === "../store/agentStore") return { useAgentStore: () => ({ state, dispatch }), overlayStandbyFromError: () => null }
           if (id === "../utils/settings-draft") return load(at("utils/settings-draft.ts"))
+          if (id === "../utils/coding-operation-send") return load(at("utils/coding-operation-send.ts"))
           if (id === "../coding-handoff/workspace-hints") return load(at("coding-handoff/workspace-hints.ts"))
           const Stub = function Stub() {}
           const fn: any = new Proxy(Stub, { get: () => fn, apply: () => undefined })
@@ -232,6 +233,171 @@ test("probe: a closed settings page still confirms an accepted immediate save", 
   assert.equal(ui.state().settingsOpen, false)
   assert.equal(ui.state().immediateSave?.status, "confirmed")
   assert.equal(ui.state().config.coding_handoff.open_local_terminal, true)
+})
+
+test("ACP draft survives close, thread switch, rejection and a late response while editing another message", () => {
+  const ui = harness()
+  ui.prepare()
+  const socket = ui.errorSocket()
+  socket.send({ type: "acp.list", enabled: true, native_review: true, agents: [] })
+  const goal = () => ui.rows(ui.renderPanel()).find(n => n.type === "textarea")
+  const closeOpen = () => {
+    ui.props.open = false
+    ui.renderPanel()
+    ui.props.open = true
+    ui.renderPanel()
+  }
+  goal().props.onChange({target:{value:"保留中文任务"}})
+  closeOpen()
+  assert.equal(goal().props.value,"保留中文任务")
+  const event = { type:"acp.session.event",thread_id:"thread-a",session_id:"run",agent_id:"fixture",state:"running",transport:"acp" }
+  socket.send(event)
+  const input = () => ui.rows(ui.renderPanel()).find(n => n.type === "input" && n.props.onKeyDown)
+  const send = () => input().props.onKeyDown({key:"Enter",preventDefault(){}})
+  input().props.onChange({target:{value:"原追问"}})
+  closeOpen()
+  assert.equal(input().props.value,"原追问")
+  send()
+  const operation = ui.messages.find(m => m.type === "acp.session.prompt")
+  assert.ok(operation?.submission_id)
+  socket.send({...operation, type:"acp.session.prompt.denied", error:"已拒绝", turn_outcome:"rejected"})
+  const denied = "已拒绝本次追问，原会话仍可继续。"
+  socket.send({...event, submission_id:operation.submission_id, error:denied, turn_outcome:"rejected"})
+  assert.ok(textOf(ui.renderPanel()).includes(denied))
+  assert.equal(input().props.value,"原追问")
+  send()
+  const retry = ui.messages.filter(m => m.type === "acp.session.prompt").at(-1)
+  assert.notStrictEqual(operation.submission_id,retry.submission_id)
+  input().props.onChange({target:{value:"下一条"}})
+  socket.send({...operation, type:"acp.session.prompt.accepted"})
+  socket.send({...retry, type:"acp.session.prompt.accepted"})
+  socket.send({...event,submission_id:retry.submission_id})
+  assert.equal(textOf(ui.renderPanel()).includes(denied),false)
+  socket.send({...event, submission_id:retry.submission_id, turn_outcome:"completed"})
+  assert.equal(textOf(ui.renderPanel()).includes(denied),false)
+  assert.equal(input().props.value,"下一条")
+  ui.dispatch({type:"SET_ACTIVE_THREAD",threadId:"thread-b"})
+  ui.props.threadId="thread-b"
+  assert.notStrictEqual(goal().props.value,"保留中文任务")
+  ui.dispatch({type:"SET_ACTIVE_THREAD",threadId:"thread-a"})
+  ui.props.threadId="thread-a"
+  assert.equal(input().props.value,"下一条")
+})
+
+test("ACP draft follows recipient changes without reusing a grant, duplicate start or implicit retry", () => {
+  const ui = harness()
+  ui.prepare()
+  const socket = ui.errorSocket()
+  const agents = ["alpha","beta"].map(id => ({id,display_name:id,enabled:true,profile:"review_readonly",command:"",source:"config"}))
+  ui.props.acpAgents = agents
+  socket.send({type:"acp.list",enabled:true,native_review:true,agents})
+  const rows = () => ui.rows(ui.renderPanel())
+  const disclosure = () => ui.rows(ui.checkbox(ui.renderPanel(),codingHandoffCopy.disclosureCheckbox)).find(n => n.type === "input")
+  const start = () => rows().find(n => n.type === "button" && textOf(n) === codingHandoffCopy.ctaStartReview)
+  const text = () => rows().find(n => n.type === "textarea").props
+  text().onChange({target:{value:"  核对变更  "}})
+  disclosure().props.onChange({target:{checked:true}})
+  const stale = start().props.onClick
+  rows().find(n => n.type === "select" && n.props.value === "alpha").props.onChange({target:{value:"beta"}})
+  assert.equal(disclosure().props.checked,false)
+  assert.equal(text().value,"  核对变更  ")
+  stale()
+  assert.equal(ui.messages.some(m => m.type === "acp.ui_start"),false)
+  disclosure().props.onChange({target:{checked:true}})
+  const submit = start().props.onClick
+  submit(); submit()
+  const requests = ui.messages.filter(m => m.type === "acp.ui_start")
+  assert.equal(requests.length,1)
+  assert.equal(requests[0].agent_id,"beta")
+  assert.ok(requests[0].submission_id)
+  assert.equal(text().value,"  核对变更  ")
+  const denied = {...requests[0],type:"acp.ui_start.denied",session_id:"new",turn_outcome:"rejected",error:"user_denied"}
+  const originalStatus = ui.state().processingStatus
+  socket.send(denied)
+  assert.ok(!textOf(ui.renderPanel()).includes("user_denied"))
+  socket.send({...denied,type:"acp.session.event",state:"closed",transport:"acp"})
+  assert.ok(!textOf(ui.renderPanel()).includes("user_denied"))
+  assert.equal(ui.state().processingStatus,originalStatus)
+  assert.equal(text().value,"  核对变更  ")
+  assert.equal(disclosure().props.checked,false)
+  disclosure().props.onChange({target:{checked:true}})
+  start().props.onClick()
+  const retry = ui.messages.filter(m => m.type === "acp.ui_start").at(-1)
+  const second = {...retry,session_id:"second",state:"running",transport:"acp"}
+  socket.send({...second,type:"acp.session.event",state:"offered"})
+  socket.send({...second,type:"acp.ui_start.accepted"})
+  socket.send({...second,type:"acp.session.event",turn_outcome:"completed"})
+  assert.ok(!textOf(ui.renderPanel()).includes("已拒绝"))
+  assert.equal(ui.state().processingStatus,originalStatus)
+})
+
+test("ACP draft reconciliation uses only same-thread exact receipts, with no auto-send on reopen or unlock", () => {
+  const ui = harness()
+  ui.prepare()
+  const socket = ui.errorSocket()
+  socket.send({type:"acp.list",enabled:true,native_review:true,agents:[]})
+  socket.send({type:"acp.session.event",thread_id:"thread-a",session_id:"r",agent_id:"fixture",state:"running",transport:"acp"})
+  const input = () => ui.rows(ui.renderPanel()).find(n => n.type === "input" && n.props.onKeyDown).props
+  const send = () => input().onKeyDown({key:"Enter",preventDefault(){}})
+  const prompts = () => ui.messages.filter(m => m.type === "acp.session.prompt")
+  const status = () => ui.rows(ui.renderPanel()).find(n => n.props?.["data-acp-delivery"])?.props["data-acp-delivery"]
+  input().onChange({target:{value:"先查文件"}})
+  input().onKeyDown({key:"Enter",nativeEvent:{isComposing:true}})
+  assert.equal(prompts().length,0)
+  send()
+  const op = prompts()[0]
+  ui.callbacks[ui.messages.indexOf(op)]?.({ok:true})
+  assert.equal(input().value,"先查文件")
+  socket.send({...op,type:"acp.session.prompt.accepted"})
+  assert.equal(status(),"accepted")
+  assert.equal(input().value,"")
+  ui.dispatch({type:"SET_CONNECTION",state:"disconnected"})
+  assert.equal(input().value,"先查文件")
+  ui.dispatch({type:"SET_CONNECTION",state:"connected"})
+  assert.equal(status(),"unknown")
+  send()
+  assert.equal(prompts().length,1)
+  const history = () => ui.messages.filter(m => m.type === "acp.sessions.list").at(-1)
+  const receipt = {type:"acp.sessions.list_result",thread_id:"thread-a",request_id:history().request_id,status:"ok",
+    rows:[],submission_receipts:[{submission_id:op.submission_id,turn_outcome:"completed"}]}
+  socket.send({...receipt,thread_id:"other"})
+  socket.send({...receipt,request_id:"old"})
+  assert.equal(status(),"unknown")
+  input().onChange({target:{value:"新追问"}})
+  socket.send(receipt)
+  assert.equal(status(),undefined)
+  assert.equal(input().value,"新追问")
+  send()
+  ui.callbacks[ui.messages.indexOf(prompts()[1])]?.(undefined)
+  assert.equal(status(),"unknown")
+  socket.send({...receipt,request_id:history().request_id})
+  assert.equal(status(),"unknown")
+  ui.rows(ui.renderPanel()).find(n => n.type === "button" && textOf(n).includes("已核对原任务")).props.onClick()
+  assert.equal(prompts().length,2)
+  assert.equal(input().value,"新追问")
+  assert.equal(status(),undefined)
+})
+
+test("ACP draft reopening a new sidebar restores outstanding text without resurrecting the previous target or consent", () => {
+  const ui = harness()
+  ui.prepare()
+  ui.dispatch({type:"ACP_DRAFT_RESTORE",snapshot:[
+    {threadId:"thread-a",sessionId:"",text:"初始任务",revision:1,approved:true,agent_id:"malformed"},
+    {threadId:"thread-a",sessionId:"former",text:"",revision:1,
+      submission:{id:"lost",text:"上一轮追问",revision:1,phase:"accepted"}},
+    {threadId:"thread-b",sessionId:"",text:"其他对话内容",revision:1},
+  ]})
+  const panel = ui.renderPanel()
+  assert.ok(textOf(panel).includes("上一轮追问"))
+  assert.equal(textOf(panel).includes("其他对话内容"),false)
+  assert.equal(ui.rows(panel).find(n => n.type === "textarea").props.value,"初始任务")
+  assert.equal(ui.rows(panel).find(n => n.props?.["data-acp-delivery"]).props["data-acp-delivery"],"unknown")
+  assert.equal(JSON.stringify(ui.state().codingDrafts).includes("malformed"),false)
+  assert.equal(ui.messages.some(m => m.type === "acp.session.prompt" || m.type === "acp.ui_start"),false)
+  ui.dispatch({type:"ACP_PAIRING_CHANGED"})
+  assert.deepEqual(Object.keys(ui.state().codingDrafts),[])
+  assert.equal(ui.state().codingHistory,null)
+  assert.ok(!textOf(ui.renderPanel()).includes("上一轮追问"))
 })
 
 test("the coding panel local terminal waits for an authoritative snapshot", () => {

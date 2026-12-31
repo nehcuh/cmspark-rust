@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 pub(crate) mod panel;
 #[cfg(test)]
 mod tests;
+#[cfg(all(windows, test))]
+pub(crate) use tests::live_agent::sample as acp_sample;
 
 const KEY: &str = "native-tool-profiles-v1";
 const SERVICE: &str = "com.cmspark.native.tool.v1";

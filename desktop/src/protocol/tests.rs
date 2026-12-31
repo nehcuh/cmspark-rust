@@ -219,6 +219,55 @@ fn retained_agent_rejects_other_directories_and_foreign_session_updates() {
 }
 
 #[test]
+fn late_acp_usage_is_discarded_only_for_the_completed_session_and_has_a_budget() {
+    let usage = json!({"jsonrpc":"2.0","method":"session/update","params":{
+        "sessionId":"owned","update":{"sessionUpdate":"usage_update","used":18,"size":4096}
+    }});
+    let mut context = Context::default();
+    assert!(!context.discard_idle_usage(&usage));
+    let mut m = Mock::default();
+    m.add(1, json!({"protocolVersion":1}));
+    m.add(2, json!({"sessionId":"owned"}));
+    for (id, answer) in [(3, "first"), (4, "second")] {
+        m.incoming
+            .push_back(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"owned","update":{"sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":answer}}}}));
+        m.add(id, json!({"stopReason":"end_turn"}));
+        let prompt = Operation::AcpPrompt {
+            cwd: "/synthetic".into(),
+            prompt: "review".into(),
+        };
+        assert_eq!(context.run(prompt, &mut m).unwrap(), answer);
+        for (path, value) in [
+            ("/params/sessionId", json!("other")),
+            ("/params/update/sessionUpdate", json!("agent_message_chunk")),
+            ("/params/update/sessionUpdate", json!("tool_call")),
+            ("/params/update/used", json!(-1)),
+            ("/params/update/size", json!("bad")),
+            ("/method", json!("session/request_permission")),
+        ] {
+            let mut bad = usage.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!context.discard_idle_usage(&bad));
+        }
+        for field in ["id", "error", "result"] {
+            let mut bad = usage.clone();
+            bad[field] = json!(4);
+            assert!(!context.discard_idle_usage(&bad));
+        }
+        let mut bad = usage.clone();
+        bad["params"]["update"]["content"] = json!({"type":"text","text":"stale"});
+        assert!(!context.discard_idle_usage(&bad));
+        for _ in 0..IDLE_USAGE_LIMIT {
+            assert!(context.discard_idle_usage(&usage));
+        }
+        assert!(!context.discard_idle_usage(&usage));
+        assert_eq!(m.sent.len(), id as usize);
+    }
+}
+
+#[test]
 fn changing_a_reviewed_tool_while_keeping_its_name_cannot_dispatch_it() {
     let reviewed = tool();
     let mut changed = reviewed.clone();

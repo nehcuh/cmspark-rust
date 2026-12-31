@@ -5,6 +5,9 @@ use crate::execution::inspect_agent_path;
 use std::path::{Component, Path};
 use uuid::Uuid;
 
+mod task;
+pub(super) use task::{AgentForm, Owner};
+
 #[cfg(test)]
 mod tests;
 
@@ -241,8 +244,8 @@ impl Workspace {
         };
         let program = candidate.program.clone();
         let args = candidate.arguments();
-        // Revoke old picker tickets, connection, input and directory. Even if
-        // a directory was chosen for a different agent it must be reselected.
+        // Keep the local ACP draft. Retire the prior connection, arguments,
+        // directory and review even when both agents use the same folder.
         tools.select(None, w, cx);
         tools.program = Some(program);
         tools.arguments.update(cx, |v, cx| v.set_value(args, w, cx));
@@ -335,7 +338,7 @@ impl Workspace {
                 }
                 card = card
                     .child(muted(
-                        "仅按名称列出候选，尚未启动或验证。填入会重置临时表单，请核对路径。",
+                        "仅按名称列出候选，尚未启动或验证。填入会保留任务文字，请重新核对程序和工作目录。",
                         cx,
                     ))
                     .child(list);

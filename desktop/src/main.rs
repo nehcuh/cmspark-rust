@@ -2025,8 +2025,10 @@ impl Workspace {
             // so unmounting the composer textarea never orphans keyboard focus (`P1-05`, `P1-C`).
             w.focus(&self.focus_handle, cx);
         }
-        #[cfg(all(feature = "native-runtime", not(target_os = "macos")))]
+        #[cfg(feature = "native-runtime")]
         if p == Page::Resources && self.local.is_some() {
+            self.bind_agent_draft(w, cx);
+            #[cfg(not(target_os = "macos"))]
             self.load_profiles();
         }
         if p == Page::Resources && self.linked() {
@@ -4758,6 +4760,8 @@ impl Workspace {
         self.close_panel();
         if let Some(db) = &mut self.local {
             #[cfg(feature = "native-runtime")]
+            let prior_thread = db.selected;
+            #[cfg(feature = "native-runtime")]
             let (prior, children) = match db.public_id(db.selected).and_then(|id| {
                 self.host.ensure_desktop_removable(&id)?;
                 db.ensure_parent_removable(db.selected)
@@ -4791,6 +4795,9 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             {
                 self.host.forget_thread(&prior);
+                if delete {
+                    self.studio.tools.forget_agent_draft(prior_thread, w, cx);
+                }
                 let mode = if delete {
                     "trash"
                 } else if self.archived {

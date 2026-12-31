@@ -27,6 +27,21 @@ mod workspace_read;
 pub(super) use mcp::{McpGrant, mcp_tools};
 
 const EXPIRED: &str = "本次请求已失效，请重新提交。";
+pub(super) const DUPLICATE: &str = "本次请求已受理过，未重复发送。请先在桌面核对原任务。";
+
+fn submission_id(m: &Value) -> Result<Option<Uuid>> {
+    // Older panels sent no submission id. Never silently downgrade a malformed one.
+    m.get("submission_id")
+        .map(|v| {
+            let value = v.as_str().ok_or(EXPIRED)?;
+            let id = Uuid::parse_str(value).map_err(|_| EXPIRED)?;
+            if id.is_nil() || id.to_string() != value {
+                return Err(EXPIRED.into());
+            }
+            Ok(id)
+        })
+        .transpose()
+}
 const BUSY: &str = "请先在桌面的「程序与工具」完成当前操作。";
 const WAIT: Duration = Duration::from_millis(550);
 const TTL: Duration = Duration::from_secs(90);
@@ -59,6 +74,10 @@ enum Action {
 }
 struct Session {
     id: Uuid,
+    submission: Option<Uuid>,
+    // Only present while a follow-up on an already open process awaits
+    // approval. Declining that turn must not extend the original idle lease.
+    prior_turn: Option<(Instant, Option<Uuid>)>,
     created: chrono::DateTime<chrono::Utc>,
     peer: u64,
     thread: String,
@@ -192,6 +211,9 @@ impl Session {
     fn frame(&self, kind: &str, state: &str) -> Value {
         let mut frame = json!({"type":kind,"session_id":self.id.to_string(),"thread_id":self.thread,
                "agent_id":self.entry.name,"mode":self.mode(),"state":state,"transport":"acp"});
+        if let Some(id) = self.submission {
+            frame["submission_id"] = json!(id.to_string());
+        }
         if state == "running" {
             frame["progress_tail"] = json!("本轮已批准，等待本机程序返回。");
         }
@@ -215,10 +237,20 @@ impl Session {
             },
             "closed",
         );
+        reply["turn_outcome"] = json!(if reason == DUPLICATE {
+            "unknown"
+        } else {
+            "rejected"
+        });
         reply["error"] = json!(reason);
         reply["request_type"] = request["type"].clone();
         host.response(self.peer, request, reply);
         let mut closed = self.frame("acp.session.event", "closed");
+        closed["turn_outcome"] = json!(if reason == DUPLICATE {
+            "unknown"
+        } else {
+            "rejected"
+        });
         closed["error"] = json!(reason);
         host.send(self.peer, closed);
     }
@@ -264,7 +296,22 @@ impl Workspace {
         }
         let kind = m["type"].as_str().ok_or(EXPIRED)?;
         let thread = m["thread_id"].as_str().unwrap_or_default();
-        let action = match kind {
+        let submission = if matches!(
+            kind,
+            "acp.ui_start" | "acp.session.prompt" | "acp.session.followup"
+        ) {
+            submission_id(m)?
+        } else {
+            None
+        };
+        if let Some(id) = submission
+            && (self.host.plugins.pending.as_ref().is_some_and(
+                |p| matches!(&p.action,Action::Agent(session,_) if session.submission == Some(id)),
+            ) || db.acp_dispatched(id)?)
+        {
+            return Err(DUPLICATE.into());
+        }
+        let mut action = match kind {
             "modules.list" | "modules.set_enabled" | "modules.set_profile" | "modules.update" => {
                 match panel::modules::request(db, m)? {
                     panel::Reply::Review(change) => Action::Manage(change),
@@ -323,14 +370,16 @@ impl Workspace {
                                 .all(|b| b.is_ascii_alphanumeric() || b":-_".contains(&b))
                     })
                     .ok_or(EXPIRED)?;
-                if db.host_row(db.host_id(thread, false)?)?["agent_role"] == "worker" {
+                let row = db.host_id(thread, false)?;
+                if db.host_row(row)?["agent_role"] == "worker" {
                     return Err(EXPIRED.into());
                 }
                 self.host.browser.gate(peer, thread).map_err(|_| EXPIRED)?;
                 let rows = self.agent_receipts(peer, thread);
                 return Ok(Some(
                     json!({"type":"acp.sessions.list_result","thread_id":thread,
-                    "request_id":request,"status":"ok","rows":rows}),
+                    "request_id":request,"status":"ok","rows":rows,
+                    "submission_receipts":db.acp_receipts(row)?}),
                 ));
             }
             "acp.session.cancel" => {
@@ -382,6 +431,8 @@ impl Workspace {
                 Action::Agent(
                     Session {
                         id: Uuid::new_v4(),
+                        submission,
+                        prior_turn: None,
                         created: chrono::Utc::now(),
                         peer,
                         thread: thread.into(),
@@ -413,7 +464,8 @@ impl Workspace {
         if let Some(id) = m["id"].as_str().filter(|s| s.len() <= 256) {
             request["id"] = json!(id);
         }
-        if let Action::Agent(session, _) = &action {
+        if let Action::Agent(session, _) = &mut action {
+            session.submission = submission;
             let mut frame = session.frame("acp.session.event", "offered");
             frame["progress_tail"] = json!("请在桌面「工作资源 → 程序与工具」确认本次运行。");
             self.host.send(peer, frame);
@@ -514,6 +566,17 @@ impl Workspace {
             self.completed_agent(run.session, run.job, cx);
         } else {
             let mut event = run.session.frame("acp.session.event", "closed");
+            let outcome = if busy {
+                "unknown"
+            } else if run.cancel.0.load(Ordering::Acquire) {
+                "stopped"
+            } else {
+                "failed"
+            };
+            event["turn_outcome"] = json!(outcome);
+            if let (Some(db), Some(id)) = (self.local.as_ref(), run.session.submission) {
+                let _ = db.settle_acp(run.session.row, id, outcome);
+            }
             event["error"] = json!("已停止或执行失败，请在桌面核对。");
             self.host.send(run.session.peer, event);
         }
@@ -557,6 +620,19 @@ impl Workspace {
                     q.record_approval_wait(p.received.elapsed());
                 }
                 _ => {}
+            }
+            if !p.revoked
+                && !self.studio.quitting
+                && !self.studio.migration.busy()
+                && p.received.elapsed() < TTL
+                && matches!(&p.action,Action::Agent(session,_) if session.can_resume_after_denial(self))
+            {
+                let Action::Agent(session, _) = p.action else {
+                    unreachable!()
+                };
+                self.decline_followup(session, &p.request);
+                self.notice = "已拒绝本次追问，原会话仍可继续。".into();
+                return;
             }
             p.reject(&self.host, "user_denied");
             self.notice = if matches!(&p.action, Action::Mcp(_)) {
@@ -637,7 +713,8 @@ impl Workspace {
                     self.host.response(p.peer,&p.request,json!({"type":"error","request_type":p.request["type"],"error":self.notice}));
                 }
             },
-            Action::Agent(session, prepared) => {
+            Action::Agent(mut session, prepared) => {
+                session.prior_turn = None;
                 if !session.valid(self)
                     || db.ticket_for(session.row).is_some()
                     || self.host.parsing_for(&session.thread)
@@ -646,6 +723,20 @@ impl Workspace {
                     session.deny(&self.host, &p.request, EXPIRED);
                     self.notice = EXPIRED.into();
                     return;
+                }
+                // Reserve before crossing the side-effect boundary. If the app exits
+                // between reservation and a reply, the receipt stays unknown.
+                if let Some(id) = session.submission {
+                    let reason = match db.reserve_acp(session.row, id) {
+                        Ok(true) => None,
+                        Ok(false) => Some(DUPLICATE),
+                        Err(_) => Some("未能记录本次请求，未启动助手。请核对桌面存储后再试。"),
+                    };
+                    if let Some(reason) = reason {
+                        session.deny(&self.host, &p.request, reason);
+                        self.notice = reason.into();
+                        return;
+                    }
                 }
                 self.run_task(Request::Execute(prepared), cx);
                 if let Some(job) = self
@@ -675,6 +766,9 @@ impl Workspace {
                         cancel: Cancel(job.cancel_token()),
                     });
                 } else {
+                    if let (Some(db), Some(id)) = (self.local.as_ref(), session.submission) {
+                        let _ = db.settle_acp(session.row, id, "failed");
+                    }
                     session.deny(&self.host, &p.request, BUSY);
                 }
             }

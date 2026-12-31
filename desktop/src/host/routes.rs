@@ -263,7 +263,14 @@ impl Workspace {
                     if kind == "acp.ui_start" {
                         error["session_id"] = json!("");
                     }
-                    for field in ["session_id", "request_id"] {
+                    if m.get("submission_id").is_some() {
+                        error["turn_outcome"] = json!(if safe == super::plugins::DUPLICATE {
+                            "unknown"
+                        } else {
+                            "rejected"
+                        });
+                    }
+                    for field in ["session_id", "request_id", "submission_id"] {
                         if let Some(v) = m[field].as_str().filter(|s| {
                             !s.is_empty() && s.len() <= 128 && !s.contains(char::is_control)
                         }) {
@@ -964,7 +971,7 @@ impl Workspace {
                     let row_id = db.host_id(&id, true).ok();
                     let selected = mode != "restore" && row_id == Some(db.selected);
                     if m["only_empty"] == true
-                        && row_id.is_some_and(|row| self.pending_chat_editor(row, &id))
+                        && row_id.is_some_and(|row| self.pending_chat_editor(row, &id, cx))
                     {
                         if single {
                             return Err("not_empty".into());
@@ -1003,7 +1010,12 @@ impl Workspace {
                                 self.host.op_ledger.clear_ticket(tk);
                             }
                             deselect|=selected;
-                            if mode!="restore"{self.host.forget_thread(&id);}
+                            if mode != "restore" {
+                                self.host.forget_thread(&id);
+                                if let Some(row) = row_id {
+                                    self.studio.tools.forget_agent_draft(row, w, cx);
+                                }
+                            }
                             self.host.workers_changed(db, children,mode);
                             if mode == "hard" && let Some(row) = row_id {
                                 purged.push((id.clone(), row));
@@ -1379,6 +1391,9 @@ impl Workspace {
 
     fn clear_removed_thread(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         self.local.as_mut().ok_or("offline")?.select(0)?;
+        if self.page == crate::Page::Resources {
+            self.bind_agent_draft(w, cx);
+        }
         self.close_panel();
         self.load_draft(w, cx);
         self.sync_list(true, cx);

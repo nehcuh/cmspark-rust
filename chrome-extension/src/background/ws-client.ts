@@ -14,6 +14,8 @@
 // is automatically gated behind auth. While not yet paired, we stop reconnecting
 // (no storm) until a secret is provided.
 
+import { ACP_DRAFT_BINDING } from "../shared/acp-draft-binding"
+
 export const EXT_V2_CAPS = [
   "receipt_v2",
   "activate_link_v2",
@@ -632,7 +634,9 @@ export class WSClient {
         } else this.connect()
         saved?.(true)
       }
-      try { chrome.storage.local.set({ [WS_SECRET_KEY]: secret }, commit) }
+      // Rotate only on successful pairing. Socket reconnects never reach
+      // this write and therefore never invalidate drafts or receipts.
+      try { chrome.storage.local.set({ [WS_SECRET_KEY]: secret, [ACP_DRAFT_BINDING]: crypto.randomUUID() }, commit) }
       catch { fail("storage_error") }
     }, () => { challenged = true })
   }
@@ -665,7 +669,10 @@ export class WSClient {
     // switch back to the legacy companion, even during frame preparation.
     const cruise = typeof type === "string" && type.startsWith("native.cruise.")
     const brief = typeof type === "string" && type.startsWith("brief.")
-    if (cruise || brief || type === "security.confirmation.response") {
+    const acpAction = typeof type === "string" && type.startsWith("acp.") && type !== "acp.list"
+    if (cruise || brief || acpAction || type === "security.confirmation.response") {
+      if ((type === "acp.ui_start" || type === "acp.session.prompt" || type === "acp.session.followup") &&
+          Object.hasOwn(data,"submission_id") !== this.isNativeDesktop()) return false
       if (((cruise || brief) && !this.isNativeDesktop()) || !this.ws) return false
       if (type === "native.cruise.set" && (data as { tier?: unknown }).tier !== "off" && !this.supportsV2Cruise()) {
         return false

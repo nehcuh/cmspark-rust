@@ -3,6 +3,9 @@ use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt};
 
+#[cfg(windows)]
+pub(super) mod live_agent;
+
 const TOKEN: &str = "sdk-test-only-1095";
 fn http(url: &str) -> Target {
     Target::HttpsOrLoopback { url: url.into() }
@@ -197,7 +200,12 @@ fn live_sdks() {
         .unwrap();
         let link = crate::execution::Conversation::new(&p).unwrap();
         for turn in [0, 1, 2] {
-            let mut prepared = p.prepare(mode, "lookup", "{}").unwrap();
+            let goal = ["仅起草返还金额差异", "检查发票格式", "说明刚才的依据"][turn];
+            let mut prepared = if mode == Mode::Agent {
+                panel::agent_turn(&p, goal, turn == 0).unwrap()
+            } else {
+                p.prepare(mode, "lookup", "{}").unwrap()
+            };
             if turn > 0 {
                 link.attach(&mut prepared).unwrap();
             }
@@ -215,6 +223,14 @@ fn live_sdks() {
                 "{name} {turn}"
             );
             assert!(!text.contains(TOKEN));
+            if mode == Mode::Agent {
+                let expected = panel::agent_prompt(goal, turn == 0).unwrap();
+                let fingerprint = hex::encode(digest(&SHA256, expected.as_bytes()));
+                assert!(
+                    text.contains(&fingerprint),
+                    "different scope or extra materials at ACP receiver"
+                );
+            }
         }
     }
 }

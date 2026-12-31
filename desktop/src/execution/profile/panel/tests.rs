@@ -2,6 +2,37 @@ use super::*;
 #[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt};
 
+#[test]
+fn acp_scope_is_present_in_each_turn_and_clarifies_direct_actions() {
+    for draft in [false, true] {
+        for conflict in [
+            "直接修",
+            "请直接修改文件",
+            "帮我直接改一下",
+            "审查后直接修复",
+            "Check it and then delete test.py",
+            "Please apply the patch",
+        ] {
+            assert!(agent_prompt(conflict, draft).is_err(), "{conflict}");
+        }
+        for goal in [
+            "修改方案是否可行？",
+            "执行计划有哪些漏洞",
+            "删除按钮是否可见",
+            "修复建议有哪些",
+            "请不要直接修复",
+            "审查导出，给出修改建议。",
+            "Review this and do not fix it.",
+        ] {
+            let prompt = agent_prompt(goal, draft).unwrap();
+            assert!(prompt.ends_with(goal));
+            assert!(prompt.contains("执行命令、联网"));
+            assert_eq!(prompt.starts_with("仅审查"), !draft);
+            assert_eq!(prompt.contains("统一差异"), draft);
+        }
+    }
+}
+
 fn review(db: &Store, m: Value) -> Box<Change> {
     let Reply::Review(change) = prepare(db, &m).unwrap() else {
         panic!("must wait for desktop consent")

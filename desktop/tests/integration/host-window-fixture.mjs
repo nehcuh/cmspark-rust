@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
-import { basename, dirname, join } from "node:path"
+import { basename, dirname, join, isAbsolute } from "node:path"
 import { tmpdir } from "node:os"
 import { createInterface } from "node:readline"
 import { setTimeout as delay } from "node:timers/promises"
@@ -13,6 +13,17 @@ import { dailyDraftGuard } from "./browser-foreground.mjs"
 export async function withBrowserHost(executable, model, run, gateway) {
   assert(existsSync(executable), "expected Rust test executable")
   const live = process.argv.includes("--remote-browser")
+  const acp = process.argv.includes("--acp")
+  const agent = {}
+  if (acp) {
+    assert(!live && !gateway && process.argv.includes("--browser-window"))
+    assert(process.env.CMSPARK_TEST_REAL_ACP === "1" && process.env.CMSPARK_TEST_EXTENSION)
+    for (const key of ["CMSPARK_TEST_REAL_ACP_EXE", "CMSPARK_TEST_REAL_ACP_WORKSPACE"]) {
+      assert(isAbsolute(process.env[key]) && existsSync(process.env[key]))
+      agent[key] = process.env[key]
+    }
+    agent.CMSPARK_TEST_REAL_ACP = "1"
+  }
   if (live) {
     assert(process.env.CMSPARK_TEST_REMOTE_LIVE === "1", "live model test must be explicitly enabled")
     assert(process.env.CMSPARK_TEST_REMOTE_BASE && process.env.CMSPARK_TEST_REMOTE_KEY, "missing live test settings")
@@ -23,7 +34,7 @@ export async function withBrowserHost(executable, model, run, gateway) {
   const rust = spawn(executable, ["--exact","host::tests::paired_workspace","--ignored","--nocapture"], {
     env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
       HOME: home, LOCALAPPDATA: home, APPDATA: home, USERPROFILE: home, TMP: home, TEMP: home, TMPDIR: home,
-      XDG_DATA_HOME: home, CMSPARK_HOST_FIXTURE: "isolated",
+      XDG_DATA_HOME: home, CMSPARK_HOST_FIXTURE: "isolated", ...agent,
       ...(live ? {
         CMSPARK_TEST_REMOTE_BROWSER: "1", CMSPARK_TEST_REMOTE_LIVE: "1",
         CMSPARK_TEST_REMOTE_BASE: process.env.CMSPARK_TEST_REMOTE_BASE,
@@ -45,7 +56,7 @@ export async function withBrowserHost(executable, model, run, gateway) {
     if (!line.startsWith("NATIVE ")) return
     const event = JSON.parse(line.slice(7))
     if (event.source === "pair-button") pairing = event.key
-    if (live && event.action) results.push(event)
+    if ((live || acp) && event.action) results.push(event)
   })
   try {
     await wait("test desktop Pair button", () => !!pairing)
@@ -53,8 +64,9 @@ export async function withBrowserHost(executable, model, run, gateway) {
     assert(Number.isInteger(port) && port > 0 && port <= 65535)
     await run({
       port,
-      live, command, gateway,
-      steps: gateway ? ["paste", "authorize", "remote-window", "quit"] :
+      live, command, gateway, acp,
+      steps: acp ? ["paste", "ask", "acp", "quit"] :
+        gateway ? ["paste", "authorize", "remote-window", "quit"] :
         live ? ["paste", "authorize", "remote-read", "remote-window", "revoke", "quit"] :
         process.argv.includes("--browser-handoff") ?
         ["paste", "ask", "manual", "inline-stop", "inline-read", "task-handoff", "quit"] :

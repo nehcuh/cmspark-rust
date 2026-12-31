@@ -189,6 +189,7 @@ export function removeThreads(
   const next = {
     ...state,
     threads,
+    ...(permanent ? {codingDrafts:Object.fromEntries(Object.entries(state.codingDrafts).filter(([,d])=>!removed.has(d.threadId)))} : {}),
     messagesByThreadId,
     threadBusyById,
     ...(modelBusyByThreadId ? { modelBusyByThreadId } : {}),
