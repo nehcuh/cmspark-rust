@@ -12428,7 +12428,7 @@ fn r11_p0_02_and_p1_01_02_04_and_p2_04_06_regressions(cx: &mut TestAppContext) {
         let hits_srv = Arc::clone(&hits);
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let srv = std::thread::spawn(move || {
+        let serve = move || {
             listener.set_nonblocking(true).unwrap();
             let accept_deadline = Instant::now() + Duration::from_secs(3);
             let mut stream = loop {
@@ -12470,7 +12470,7 @@ fn r11_p0_02_and_p1_01_02_04_and_p2_04_06_regressions(cx: &mut TestAppContext) {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-        });
+        };
 
         let min_dir = crate::store::private_test_dir();
         let (rt_tx, rt_rx) = async_channel::unbounded();
@@ -12554,7 +12554,9 @@ fn r11_p0_02_and_p1_01_02_04_and_p2_04_06_regressions(cx: &mut TestAppContext) {
         })
         .unwrap();
 
-        // Wait (bounded) until section 1 is in-flight on the loopback server, then revoke while `s.busy() == false`!
+        // The listener was bound before submit, so a connection may already
+        // be queued. Start both timeouts here, after preparing the on-disk job.
+        let srv = std::thread::spawn(serve);
         let entered_ok = entered_rx.recv_timeout(Duration::from_secs(3)).is_ok();
         if !entered_ok {
             let _ = release_tx.send(());
