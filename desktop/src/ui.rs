@@ -638,7 +638,16 @@ impl Workspace {
             .when(selected, |d| d.bg(t.accent).font_weight(FontWeight::MEDIUM))
             .child(icon(name))
             .child(label)
-            .on_click(cx.listener(move |s, _, w, cx| s.page(p, w, cx)))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.page(p, w, cx);
+                // Saved ACP chats share Page::Resources with the tools list.
+                // The sidebar's 能力 action must return to the list, including
+                // when the user came back via the main chat.
+                #[cfg(feature = "native-runtime")]
+                if p == Page::Resources && s.dedicated_agent() {
+                    s.open_tool_mode(crate::execution::Mode::Agent, w, cx);
+                }
+            }))
     }
     fn history_row(
         &self,
