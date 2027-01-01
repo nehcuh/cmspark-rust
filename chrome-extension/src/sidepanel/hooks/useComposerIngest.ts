@@ -31,12 +31,14 @@ import {
 
 export type UseComposerIngestOpts = {
   ingestBlocked: boolean
+  onRead?: (files: FileAttachment[]) => void
   textRef: { current: string }
   draftRevisionRef?: { current: number }
 }
 
 export function useComposerIngest({
   ingestBlocked,
+  onRead,
   textRef,
   draftRevisionRef,
 }: UseComposerIngestOpts) {
@@ -211,6 +213,7 @@ export function useComposerIngest({
       addedImages,
     })
     if (!completed) return
+    onRead?.(incoming)
     attachmentStateRef.current = completed.state
     setAttachmentState(completed.state)
     if (activeThreadKeyRef.current === ownerKey) {

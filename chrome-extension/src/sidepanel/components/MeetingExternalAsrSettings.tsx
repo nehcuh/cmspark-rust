@@ -28,7 +28,7 @@ export function useMeetingAsrState(active: boolean) {
       setSnapshot(next)
       return true
     } catch {
-      if (channelRef.current === channel || !channel) setError("无法核对会议转写设置，请检查 Companion 连接。")
+      if (channelRef.current === channel || !channel) setError("无法核对会议转写设置，请检查桌面端连接。")
       return false
     } finally {
       channel?.destroy()
@@ -111,7 +111,7 @@ export function MeetingExternalAsrSettings({ active = true, onFooterSave }: { ac
 
   return <div data-model-center="meeting-asr" style={styles.root}>
     <p>{desktop ? "在桌面会议页核对接收方，选择一次文件导入或一次实时麦克风转写。开始前需要再次确认。本机录制不使用此服务。" : "会议麦克风与导入录音共用此转写设置。使用外部服务前，每次核对接收地址、模型和音频范围。"}</p>
-    {!connected && <p role="status">连接 Companion 后可管理导入音频的转写服务。</p>}
+    {!connected && <p role="status">连接桌面端后可管理导入音频的转写服务。</p>}
     {busy && <p role="status">正在核对转写设置…</p>}
     {error && <p role="alert">{error}</p>}
     {validationError && <p role="alert">{validationError}</p>}
@@ -152,7 +152,7 @@ export function MeetingExternalAsrSettings({ active = true, onFooterSave }: { ac
             <input type="password" required={desktop} value={fields.apiKey} onChange={event => update({ apiKey: event.target.value })}
               placeholder={!desktop && snapshot?.keyConfigured ? "使用已保存的密钥" : "请输入密钥"} autoComplete="new-password" maxLength={4096} />
           </label>
-          <p>{desktop ? "请填写明确的公网 HTTPS 地址和专用密钥。密钥仅供本次授权使用。断开连接、撤回或过期后需重新填写。" : "密钥保存在这台电脑的 Companion 配置文件中。保存设置时不会发送音频。"}</p>
+          <p>{desktop ? "请填写明确的公网 HTTPS 地址和专用密钥。密钥仅供本次授权使用。断开连接、撤回或过期后需重新填写。" : "密钥保存在这台电脑的桌面端配置文件中。保存设置时不会发送音频。"}</p>
         </>}
         <div style={styles.actions}>
           <button type="submit" disabled={!draft}>保存</button>

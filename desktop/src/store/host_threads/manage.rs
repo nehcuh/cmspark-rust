@@ -471,6 +471,13 @@ impl Store {
              WHERE t.archived=0 AND t.pinned=0 AND h.trashed IS NULL
                AND t.id NOT IN (?1,?2) AND t.updated BETWEEN ?3 AND ?4
                AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.thread=t.id AND d.body<>'')
+               AND NOT EXISTS (SELECT 1 FROM acp_history WHERE thread=t.id)
+               AND NOT EXISTS (SELECT 1 FROM mini_draft WHERE thread=h.public_id)
+               AND NOT EXISTS (SELECT 1 FROM mini_shelf WHERE thread=h.public_id)
+               AND NOT EXISTS (SELECT 1 FROM editor_reminders WHERE row_id=t.id)
+               AND NOT EXISTS (SELECT 1 FROM native_board WHERE owner=t.id)
+               AND NOT EXISTS (SELECT 1 FROM native_fleet_history WHERE owner=t.id)
+               AND NOT EXISTS (SELECT 1 FROM native_workers WHERE parent=t.id)
                AND json_extract(h.metadata,'$.loop_state.status') IS NOT 'active'
                AND (?5 OR json_extract(h.metadata,'$.agent_role') IS NOT 'worker')
                AND (NOT ?6 OR (h.metadata='{}' AND h.fork_key IS NULL AND h.fork_origin IS NULL
@@ -752,6 +759,14 @@ impl DigestSource {
 
 impl Store {
     pub(crate) fn digest_source(&self, public: &str) -> Result<DigestSource> {
+        self.digest_source_with_preview(public, None)
+    }
+
+    pub(in crate::store) fn digest_source_with_preview(
+        &self,
+        public: &str,
+        mut preview: Option<&mut Vec<String>>,
+    ) -> Result<DigestSource> {
         let row = self.host_id(public, false)?;
         let thread = self.host_row(row)?;
         if self.ticket_for(row).is_some()
@@ -764,7 +779,20 @@ impl Store {
         let mut excerpts = vec![];
         for message in self.preview_messages(row)? {
             let body = without_document_tags(message["content"].as_str().unwrap_or_default());
-            let body = compact(&redact(&body).0, 400);
+            let safe = redact(&body).0;
+            if let Some(lines) = preview.as_mut() {
+                // As in compact, redact both before and after stripping controls.
+                // Preserve line boundaries so independent claims cannot merge.
+                let clean: String = safe
+                    .chars()
+                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                    .collect();
+                let clean = redact(clean.trim()).0;
+                if !clean.is_empty() {
+                    lines.push(clean);
+                }
+            }
+            let body = compact(&safe, 400);
             if !body.is_empty() {
                 excerpts.push(json!({"role":message["role"],"text":body}));
             }

@@ -1,5 +1,8 @@
 import { QWEN_VL_DEFAULT_VARIANT, QWEN_VL_VARIANTS, type QwenVlVariant } from "../../shared/computer/qwen-vl-catalog"
-import { PairingCode } from "./PairingCode"
+import { PairingCode, ExtensionManager, usePairingRecovery } from "./PairingCode"
+import { ConnectionDiagnostics } from "./ConnectionDiagnostics"
+import { SettingsLogs } from "./LogBar"
+import { replaceExtension } from "../../background/ws-client"
 import { NativeCruiseControls } from "./NativeCruiseControls"
 import { refreshCruise } from "../utils/native-cruise"
 import { desktopPermissionView } from "./ComposerCruisePicker"
@@ -203,9 +206,11 @@ export function SettingsSlideout() {
   const [showKey, setShowKey] = useState(false)
   const [showAuditLog, setShowAuditLog] = useState(false)
   const [autoApprovedConfirm, setAutoApprovedConfirm] = useState(false)
-  const [wsPaired, setWsPaired] = useState<boolean | null>(null)
-  const [wsDesktop, setWsDesktop] = useState("")
   const [wsPairingBusy, setWsPairingBusy] = useState(false)
+  const { status: pairing, needsReload, recheck } = usePairingRecovery(state.settingsOpen, wsPairingBusy, state.connectionState)
+  const wsPaired = pairing?.paired ?? null
+  const wsDesktop = pairing?.desktop
+  const pairingCheck = needsReload ? "等待更新" : pairing ? "无法读取配对" : "正在检测连接"
   // PR-B God-mode: the typed-confirmation sub-panel + its input + feedback.
   const [godmodeConfirm, setGodmodeConfirm] = useState(false)
   const [godmodePhrase, setGodmodePhrase] = useState("")
@@ -418,8 +423,6 @@ export function SettingsSlideout() {
     ? [activeCruise && "网页巡航已开启", launchActive && "启动应用已授权"].filter(Boolean).join("、")
     : "有高权限开关已开启"
 
-  // P0-2B: check on open whether a WS pairing secret is already stored, so the
-  // status badge reflects the real pairing state (not just connection state).
   useEffect(() => {
     if (!state.settingsOpen) return
     // Reset any stale security arm confirmation panels from a previous open.
@@ -462,23 +465,6 @@ export function SettingsSlideout() {
       void chrome.runtime.lastError
     })
   }, [state.settingsOpen])
-
-  useEffect(() => {
-    if (!state.settingsOpen) return
-    let active = true
-    chrome.runtime.sendMessage({ type: "ws.getPairingStatus" }, (resp?: { paired?: boolean; desktop?: string; port?: number; unavailable?: boolean }) => {
-      const error = chrome.runtime.lastError
-      if (!active) return
-      if (error || resp?.unavailable) {
-        setWsDesktop("暂时无法读取本机配对")
-        setWsPaired(null)
-        return
-      }
-      setWsPaired(!!resp?.paired)
-      setWsDesktop(resp?.desktop === "rust" ? `Rust 独立版 · 端口 ${resp.port}` : resp?.desktop === "legacy" ? "旧版 Companion" : "")
-    })
-    return () => { active = false }
-  }, [state.settingsOpen, state.connectionState, wsPairingBusy])
 
   // #860 §7: the checkbox is bound to the stored grant, which chat dictation
   // reads before every recording. It is not a per-visit draft. The slideout
@@ -994,7 +980,7 @@ export function SettingsSlideout() {
   const handleSaveExternal = (): Promise<FooterLaneOutcome> => {
     if (externalSaveRef.current) return Promise.resolve({ status: "failed", detail: "外部转写配置正在保存中，请稍候。" })
     if (connectionStateRef.current !== "connected") {
-      const detail = "Companion 未连接，外部转写配置草稿已保留。"
+      const detail = "桌面端未连接，外部转写配置草稿已保留。"
       dispatch({ type: "SET_VOICE_MODEL_ERROR", error: detail })
       return Promise.resolve({ status: "failed", detail })
     }
@@ -1088,7 +1074,7 @@ export function SettingsSlideout() {
     setLocalSaved(false)
     try {
       if (hasCompanionSettings) {
-        if (connectionStateRef.current !== "connected") throw new Error("Companion 未连接，对话设置草稿已保留。")
+        if (connectionStateRef.current !== "connected") throw new Error("桌面端未连接，对话设置草稿已保留。")
         const revision = await new Promise<string>((resolve, reject) => {
           const id = `shortcut-config-get:${crypto.randomUUID()}`
           let done = false
@@ -1184,7 +1170,7 @@ export function SettingsSlideout() {
     if (voicePrefsRef.current) return Promise.resolve({ status: "failed", detail: "本机听写设置正在保存中，请稍候。" })
     if (!voicePrefsHasEdits) return Promise.resolve({ status: "saved" })
     if (connectionStateRef.current !== "connected") {
-      const detail = "Companion 未连接，本机听写设置草稿已保留。"
+      const detail = "桌面端未连接，本机听写设置草稿已保留。"
       dispatch({ type: "SET_VOICE_MODEL_ERROR", error: detail })
       return Promise.resolve({ status: "failed", detail })
     }
@@ -1236,7 +1222,7 @@ export function SettingsSlideout() {
     if (!engineSelection || !engineHasEdits) return Promise.resolve({ status: "saved" })
     if (connectionStateRef.current !== "connected") {
       const id = `voice-engine-save:${crypto.randomUUID()}`
-      const detail = "Companion 未连接，听写引擎切换未提交。"
+      const detail = "桌面端未连接，听写引擎切换未提交。"
       retireVoiceErrorOwner(engineLastErrorOwnerRef.current)
       engineSaveFailedRef.current = true
       engineLastErrorOwnerRef.current = id
@@ -1318,7 +1304,7 @@ export function SettingsSlideout() {
   const canSaveComputer = computerHasEdits && state.connectionState === "connected" && state.computerModel?.modelStatus !== "downloading"
   const saveComputerDraft = async (): Promise<FooterLaneOutcome> => {
     if (connectionStateRef.current !== "connected") {
-      const detail = "Companion 未连接，本机视觉模型设置草稿已保留。"
+      const detail = "桌面端未连接，本机视觉模型设置草稿已保留。"
       setLocalSaveError(detail)
       return { status: "failed", detail }
     }
@@ -1482,7 +1468,7 @@ export function SettingsSlideout() {
       updateFooterBatch(batch => skipRemainingFooterBatchItems(
         batch,
         connectionStateRef.current !== "connected"
-          ? "Companion 已断开，未提交，草稿已保留"
+          ? "桌面端已断开，未提交，草稿已保留"
           : "当前项未满足保存条件，未提交，草稿已保留",
       ))
     } finally {
@@ -1837,7 +1823,7 @@ export function SettingsSlideout() {
     }
     chrome.runtime.sendMessage({ type: "config.test", llmOverride, testVisionFallback: config.vision_enabled }, (response) => {
       if (chrome.runtime.lastError || !response?.ok) {
-        dispatch({ type: "SET_TEST_RESULT", result: `连接失败：${chrome.runtime.lastError?.message || response?.error || "Companion 未连接"}` })
+        dispatch({ type: "SET_TEST_RESULT", result: `连接失败：${chrome.runtime.lastError?.message || response?.error || "桌面端未连接"}` })
       }
     })
   }
@@ -1859,9 +1845,9 @@ export function SettingsSlideout() {
   }
 
   const chatSynced = state.connectionState === "connected" && !!state.configRevision && !state.configEpochInvalid
-  const pairingLabel = wsPaired === null ? "正在检测连接" : wsPaired === false ? "尚未配对 · 前往连接设置"
+  const pairingLabel = wsPaired === null ? pairingCheck : wsPaired === false ? "尚未配对 · 前往连接设置"
     : state.connectionState !== "connected" ? "桌面端未连接 · 前往连接设置" : null
-  const pairingControl = pairingLabel && (wsPaired === null
+  const pairingControl = pairingLabel && (!pairing
     ? <span className="cm-settings-connection-status">{pairingLabel}</span>
     : <button type="button" onClick={() => selectSettingsPage("connection-pairing")}>{pairingLabel}</button>)
 
@@ -1885,7 +1871,7 @@ export function SettingsSlideout() {
         </div>
 
         <div className="cm-settings-status">
-          <span className="cm-sr-only" role="status" aria-live="polite">{[wsPaired === null ? "正在检测连接" : wsPaired === false ? "尚未配对" : "", elevatedTrust ? permissionStatus : "", state.immediateSave?.status === "unknown" ? state.immediateSave.error : "", immediateNotice].filter(Boolean).join("；")}</span>
+          <span className="cm-sr-only" role="status" aria-live="polite">{[wsPaired === null ? pairingCheck : wsPaired === false ? "尚未配对" : "", elevatedTrust ? permissionStatus : "", state.immediateSave?.status === "unknown" ? state.immediateSave.error : "", immediateNotice].filter(Boolean).join("；")}</span>
           {(state.immediateSave?.status === "unknown" && state.immediateSave.error) || immediateNotice ? <div role="status">{state.immediateSave?.status === "unknown" && state.immediateSave.error ? state.immediateSave.error : immediateNotice}</div> : null}
           {settingsRoute.view !== "home" && activeDestination !== "connection-pairing" && pairingControl}
           {elevatedTrust && activeDestination !== "privacy-autonomy" && <button type="button" onClick={() => selectSettingsPage("privacy-autonomy")}>{permissionStatus} · 查看安全设置</button>}
@@ -1901,7 +1887,10 @@ export function SettingsSlideout() {
               <SettingsIntentBar onIntent={applySettingsIntent} onOpenSection={id => selectSettingsPage(id, undefined, "search")} onOpenDestination={openWorkspaceDestination}
                 nativeData={nativeData}
                 active={settingsRoute.view === "home" && settingsInteractive} connected={state.connectionState === "connected" && wsPaired === true}
-                knowledgeScope={state.activeThreadId ? { id: state.activeThreadId, mode: state.knowledgeSelectionMode, selected: state.activeKnowledgeIds } : undefined}
+                knowledgeScope={state.activeThreadId ? {
+                  id: state.activeThreadId, mode: state.knowledgeSelectionMode, selected: state.activeKnowledgeIds,
+                  afterRun: state.threads.find(t => t.id === state.activeThreadId)?.fleet_after_run_id ?? undefined,
+                } : undefined}
                 reasoningDisplay={state.showReasoningMode} onReasoningDisplay={mode => dispatch({ type: "SET_SHOW_REASONING_MODE", mode, persist: false })} />
               <SettingsShortcuts chat={state.nativeChat} connected={chatSynced} onOpen={id => selectSettingsPage(id, undefined, "shortcut")} />
               <h3 className="cm-settings-group">全部设置</h3>
@@ -1951,21 +1940,22 @@ export function SettingsSlideout() {
                 color: wsPaired ? tokens.success : tokens.warning,
                 background: wsPaired ? tokens.successSoft : tokens.warningSoft,
               }}>
-                {wsPaired === null ? "检测中…" : !wsPaired ? "未配对" : state.connectionState === "connected" ? "已连接" : "未连接"}
+                {wsPaired === null ? pairingCheck : !wsPaired ? "未配对" : state.connectionState === "connected" ? "已连接" : "未连接"}
               </span>
             </label>
             <div style={styles.helpText}>
-              {state.connectionState === "connected"
+              {wsPaired !== null && state.connectionState === "connected"
                 ? "切换桌面端会中断任务和录制。请先结束，再粘贴配对码并点「验证并切换」。"
-                : "在桌面端点「配对」，粘贴完整配对码后自动连接。"}
+                : pairing?.hint}
+              {needsReload ? <ExtensionManager /> : pairing?.paired === null && <button type="button" onClick={recheck}>重新检查</button>}
             </div>
-            {state.settingsOpen && activeDestination === "connection-pairing" &&
-              <PairingCode place="settings" paired={state.connectionState === "connected"} onBusy={setWsPairingBusy} />}
+            {state.settingsOpen && activeDestination === "connection-pairing" && wsPaired !== null &&
+              <PairingCode place="settings" paired={wsPaired || state.connectionState === "connected"} onBusy={setWsPairingBusy} />}
             <details style={styles.helpText}>
               <summary style={{ cursor: "pointer" }}>高级选项与旧版密钥</summary>
               <div style={{ overflowWrap: "anywhere" }}>
-                手动指定扩展时可使用本机扩展 ID <code>{chrome.runtime.id}</code>。旧版仍在运行时可选备用端口。
-                <br />切回旧版时，启动原来的 Companion，用 <code>cmspark-agent settings --ws-secret</code> 查看密钥。粘贴后按回车或点击连接按钮。
+                端口冲突时可在桌面高级设置选择备用端口。{replaceExtension}
+                <br />切回旧版时，启动原来的桌面端，用 <code>cmspark-agent settings --ws-secret</code> 查看密钥。粘贴后按回车或点击连接按钮。
               </div>
             </details>
           </div>
@@ -1974,10 +1964,12 @@ export function SettingsSlideout() {
           <SettingsPage id="connection-maintenance" active={activeDestination === "connection-maintenance"}>
             <dl className="cm-settings-connection-details">
               <dt>{wsDesktop || "桌面端连接"}</dt><dd>{connectionLabel(state.connectionState)}</dd>
-              <dt>配对状态</dt><dd>{wsPaired === null ? "检测中" : !wsPaired ? "尚未配对" : state.connectionState === "connected" ? "已配对" : "已保存，未连接"}</dd>
+              <dt>配对状态</dt><dd>{wsPaired === null ? pairingCheck : !wsPaired ? "尚未配对" : state.connectionState === "connected" ? "已配对" : "已保存，未连接"}</dd>
               <dt>配置版本</dt><dd>{state.configRevision && !state.configEpochInvalid ? "已同步" : "暂无法确认"}</dd>
             </dl>
-            <p className="cm-settings-note">升级 Companion 后重新打开应用，再核对连接和配置状态。</p>
+            {settingsInteractive && activeDestination === "connection-maintenance" && <SettingsLogs />}
+            <p className="cm-settings-note">诊断摘要仅包含扩展版本、连接和配对状态，不含日志内容。</p>
+            <ConnectionDiagnostics connection={state.connectionState} paired={pairing?.paired} />
             <button type="button" className="cm-settings-text-link" onClick={() => selectSettingsPage("connection-pairing")}>打开配对设置</button>
           </SettingsPage>
 
@@ -2065,7 +2057,7 @@ export function SettingsSlideout() {
             </div>
             {!config.api_key && state.companionConfig?.api_key_set && (
               <div style={{ fontSize: 11, color: tokens.success, marginTop: 4 }}>
-                ✓ Companion 已保存 API Key 并正常工作。如需更换，请在上方输入新值；留空保存将沿用现有密钥。
+                ✓ 桌面端已保存 API Key 并正常工作。如需更换，请在上方输入新值；留空保存将沿用现有密钥。
               </div>
             )}
           </div>
@@ -2165,7 +2157,7 @@ export function SettingsSlideout() {
             </datalist>
             {!config.model_name && state.companionConfig?.model_name && (
               <div style={{ fontSize: 10, color: tokens.textMuted, marginTop: 2 }}>
-                当前使用 Companion 全局配置： {state.companionConfig.model_name}
+                当前使用桌面端全局配置： {state.companionConfig.model_name}
               </div>
             )}
           </div>
@@ -2780,7 +2772,7 @@ export function SettingsSlideout() {
                   （停后可选；默认关）
                   <br />
                   <span style={{ color: tokens.textMuted, fontSize: 11 }}>
-                    将把<strong>转写文本</strong>发给当前 Companion 模型做极保守纠错（不润色、不自动发送）；需已配置
+                    将把<strong>转写文本</strong>发给当前桌面端模型做极保守纠错（不润色、不自动发送）；需已配置
                     LLM。首次听写前若未确认隐私 v3 将弹出说明。当前模型：
                     {state.companionConfig?.model_name || "（未连接/未配置）"}
                   </span>
@@ -3214,7 +3206,7 @@ export function SettingsSlideout() {
                             autoComplete="off"
                             value={externalKeyDraft}
                             onChange={(e) => setExternalKeyDraft(e.target.value)}
-                            placeholder={externalView?.keyConfigured ? "同一接口和地址可留空，更换时请重新填写密钥" : "只在这台电脑的 Companion 配置里保存"}
+                            placeholder={externalView?.keyConfigured ? "同一接口和地址可留空，更换时请重新填写密钥" : "只在这台电脑的桌面端配置里保存"}
                           />
                         </label>
                         <div>{externalView?.keyConfigured ? "密钥已配置，侧栏不显示原文。" : "尚未保存密钥。"}</div>
@@ -4017,7 +4009,7 @@ export function SettingsSlideout() {
                               checked={unattendedAckSession}
                               onChange={(e) => setUnattendedAckSession(e.target.checked)}
                             />
-                            确认：桌面值守为进程会话（重启 Companion 后失效）；同时会<strong>写入长期配置</strong>开启网页/企业自动批准（解除武装时一并关闭）
+                            确认：桌面值守为进程会话（重启桌面端后失效）；同时会<strong>写入长期配置</strong>开启网页/企业自动批准（解除武装时一并关闭）
                           </label>
                           <label style={{ display: "flex", gap: 6, cursor: "pointer", color: tokens.warning }}>
                             <input
@@ -4677,7 +4669,7 @@ export function SettingsSlideout() {
             <div style={styles.helpText}>
               {nativeData
                 ? "自动提取每天按浏览器本地计数，每批最多 20 条。手动和自动提取都需要在桌面授权本次连接使用本机模型。保存设置不会自动授权。"
-                : "含惰性自动批；单批仍 ≤20。点「保存」后写入 Companion 并生效。"}
+                : "含惰性自动批；单批仍 ≤20。点「保存」后写入桌面端并生效。"}
             </div>
           </div>
           </SettingsPage>
@@ -4841,11 +4833,11 @@ export function SettingsSlideout() {
                   </div>
                 )}
                 {/* 用户旅程：检测 → 选源 → 选规模 → 下载 → 启用（全部经 Companion） */}
-                <div style={{ ...styles.helpText, marginTop: 8, fontWeight: 600 }}>使用步骤（经本机 Companion）</div>
+                <div style={{ ...styles.helpText, marginTop: 8, fontWeight: 600 }}>使用步骤（经桌面端）</div>
                 <div style={{ ...styles.helpText, marginTop: 4, lineHeight: 1.5 }}>
-                  ① Companion 检测本机环境与硬件 → ② 选择下载源（大陆推荐自动/魔搭）→
+                  ① 桌面端检测本机环境与硬件 → ② 选择下载源（大陆推荐自动/魔搭）→
                   ③ 选择模型规模 → ④ 下载权重 → ⑤ 在工作中心选择本机 Qwen。
-                  模型与 Python 环境由 Companion 管理。
+                  模型与 Python 环境由桌面端管理。
                 </div>
                 {/* 环境检查：显著清单（软件 / 硬件 / 模型）——用户无需知道包名 */}
                 <div
@@ -4874,7 +4866,7 @@ export function SettingsSlideout() {
                     <strong>状态：</strong>
                     {model?.readinessSummary ||
                       model?.preflight?.readinessSummary ||
-                      "等待 Companion 回报本机环境…"}
+                      "等待桌面端回报本机环境…"}
                   </div>
                   {Array.isArray(model?.preflight?.requirements) &&
                   model!.preflight!.requirements!.length > 0 ? (
@@ -5015,7 +5007,7 @@ export function SettingsSlideout() {
                 >
                   {model?.modelRootDir ||
                     model?.preflight?.modelRootDir ||
-                    "（Companion 数据目录 / models — 打开设置后由服务端回填绝对路径）"}
+                    "（桌面端数据目录 / models — 打开设置后由服务端回填绝对路径）"}
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
                   <button
@@ -5212,7 +5204,7 @@ export function SettingsSlideout() {
                           model.modelStatus === "downloading" ||
                           mode === "system"
                         }
-                        title="创建或修复 Companion 数据目录下的独立 python-env；优先 uv"
+                        title="创建或修复桌面端数据目录下的独立 python-env；优先 uv"
                         onClick={() => {
                           dispatch({ type: "SET_COMPUTER_MODEL_ERROR", error: null })
                           send({ type: "computer.model.ensure_python_env", source: "settings" })
@@ -5311,7 +5303,7 @@ export function SettingsSlideout() {
                   {model?.resourceTip || variantResourceTip(model?.variant)}
                 </div>
                 <div style={{ ...styles.helpText, marginTop: 2, fontSize: 11, color: tokens.textMuted }}>
-                  切换规模后请重新「下载模型」。能否流畅运行由 Companion 按本机内存/显存估算；不足仍可下载，但可能很慢或 OOM。
+                  切换规模后请重新「下载模型」。能否流畅运行由桌面端按本机内存/显存估算；不足仍可下载，但可能很慢或 OOM。
                 </div>
                 {/* 状态行 */}
                 <div
@@ -5348,7 +5340,7 @@ export function SettingsSlideout() {
                         ? model?.downloadBlockReason ||
                           model?.preflight?.downloadBlockReason ||
                           "环境未就绪：请先完成上方「环境检查」中的软件/磁盘项"
-                        : "从当前下载源拉取权重到本机 Companion 数据目录"
+                        : "从当前下载源拉取权重到桌面端数据目录"
                     }
                     onClick={() => {
                       dispatch({ type: "SET_COMPUTER_MODEL_ERROR", error: null })
@@ -5490,7 +5482,7 @@ export function SettingsSlideout() {
             {enginePending && <span role="status">正在等待听写引擎切换回执…</span>}
             {externalSaved && !externalHasEdits && <span role="status">{committedEngine === "external" ? "外部转写配置已保存并启用" : "外部转写配置已保存，尚未启用"}</span>}
             {(() => { const notice = settingsRevisionNotice(state); return notice ? <span role={notice.tone}>{notice.text}</span> : null })()}
-            {state.settingsSave.status === "pending" && <span role="status">正在等待 Companion 保存回执…</span>}
+            {state.settingsSave.status === "pending" && <span role="status">正在等待桌面端保存回执…</span>}
             {state.settingsSave.status === "saved" && <span role="status">对话设置已保存</span>}
             {state.settingsSave.status === "unknown" && <span role="alert">保存结果未知，草稿已保留。请先核对当前配置，再选择重新保存。 <button type="button" onClick={() => { chrome.runtime.sendMessage({ type: "config.get" }); dispatch({ type: "SETTINGS_SAVE_RETRY" }) }}>我已核对，允许重新保存</button></span>}
             {state.settingsSave.status === "conflict" && <span role="alert">配置已在别处更改，请核对草稿后再保存。</span>}
@@ -5532,7 +5524,7 @@ export function SettingsSlideout() {
             borderTop: `1px solid ${tokens.border}`,
             textAlign: "center",
           }}>
-            Companion 全局配置已同步{state.companionConfig.model_name ? ` (${state.companionConfig.model_name})` : ""}
+            桌面端全局配置已同步{state.companionConfig.model_name ? ` (${state.companionConfig.model_name})` : ""}
           </div>
         )}
         </div>

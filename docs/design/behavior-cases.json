@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "status": "partial",
+  "description": "CMspark 产品验收样例。事件和预期仅供测试使用，线上协议单独定义。scope 下四例已由扩展和 Rust 分别读取，其余仍为验收设计。tiers 中的档位逐一独立执行。",
+  "cases": [
+    {
+      "id": "scope.all",
+      "issue": "01",
+      "given": {"current":"ask","scope":"all_supported","tiers":["browser","full","full_protocol"]},
+      "events": ["request","approve","read_supported_page","submit_form"],
+      "expect": {"siteInputs":0,"read":"automatic","submit":"confirm"}
+    },
+    {
+      "id": "scope.empty",
+      "issue": "01",
+      "given": {"current":"ask","scope":"sites","sites":[]},
+      "events": ["request"],
+      "expect": {"submitted":false,"current":"ask","show":"add_site"}
+    },
+    {
+      "id": "scope.legacy",
+      "issue": "01",
+      "given": {"current":"ask","legacy":{"sites":[]}},
+      "events": ["restore"],
+      "expect": {"current":"ask","allSupported":false}
+    },
+    {
+      "id": "scope.reject",
+      "issue": "01",
+      "given": {"current":"sites","sites":["https://example.org"]},
+      "events": ["choose_all_supported","request","reject"],
+      "expect": {"current":"sites","sites":["https://example.org"]}
+    },
+    {
+      "id": "pair.fresh",
+      "issue": "02",
+      "given": {"binding":"none","tools":false},
+      "events": ["desktop_pair","extension_paste_complete_code"],
+      "expect": {"connected":true,"manualIdTransfers":0,"pastes":1,"tools":false,"turnedOnCruise":false}
+    },
+    {
+      "id": "pair.reconnect",
+      "issue": "02",
+      "given": {"binding":"saved","listener":"running","panel":"offline"},
+      "events": ["open_extension","reconnect"],
+      "expect": {"connected":true,"listenerStarts":0,"clipboardWrites":0}
+    },
+    {
+      "id": "pair.conflict",
+      "issue": "02",
+      "given": {"binding":"saved","authenticatedPanels":2,"model":"configured"},
+      "events": ["ask_about_current_page"],
+      "expect": {"action":"resolve_panel_conflict","newPairing":false,"readCount":0,"draft":"preserved"}
+    },
+    {
+      "id": "chat.no_extension",
+      "issue": "03",
+      "given": {"extension":"absent","research":"granted","model":"tool_capable","source":"test_fixture"},
+      "events": ["require_public_check","send","receive_verified_source"],
+      "expect": {"pairPrompts":0,"personalTabReads":0,"verifiedSources":1}
+    },
+    {
+      "id": "chat.late_receipt",
+      "issue": "03",
+      "given": {"draftVersion":1,"activeWindow":"main"},
+      "events": ["request_page_reference","edit_to_version_2","receive_reference_for_version_1"],
+      "expect": {"draftVersion":2,"attachedPages":0,"automaticSends":0,"action":"review_target"}
+    },
+    {
+      "id": "assistant.trial",
+      "issue": "04",
+      "given": {"training":["A"],"trialOnly":["B"],"futureInputs":["A"]},
+      "events": ["trial","save","reopen","preview_next_run"],
+      "expect": {"futureInputs":["A"],"containsTrialOnly":false}
+    },
+    {
+      "id": "assistant.cleanup",
+      "issue": "05",
+      "given": {"recordCount":1,"assistantCount":1,"futureScheduleCount":1},
+      "events": ["clear_history_only","reopen"],
+      "expect": {"recordCount":0,"assistantCount":1,"futureScheduleCount":1}
+    },
+    {
+      "id": "proof.cancel",
+      "issue": "06",
+      "given": {"storedEvidence":"原证据","finished":true,"revision":7},
+      "events": ["edit_proof","type_new_text","cancel","reopen"],
+      "expect": {"storedEvidence":"原证据","finished":true,"revision":7}
+    },
+    {
+      "id": "assistant.copy_failed",
+      "issue": "07",
+      "given": {"editing":"A","unsaved":true,"materials":["M"]},
+      "events": ["copy_B","fail_loading_B"],
+      "expect": {"editing":"A","unsaved":true,"materials":["M"]}
+    },
+    {
+      "id": "task.stop_one",
+      "issue": "08",
+      "given": {"running":["A1","B1"],"irreversibleActions":0},
+      "events": ["task_page_stop_A1","send_A2","late_reply_A1","reply_A2"],
+      "expect": {"stopped":["A1"],"running":["B1"],"visibleReply":"A2","staleWrites":0}
+    },
+    {
+      "id": "settings.cancel",
+      "issue": "09",
+      "given": {"active":"A","running":["A1"]},
+      "events": ["edit_service_B","test_fails","cancel"],
+      "expect": {"active":"A","running":["A1"],"oldKeyUsedForB":false,"activeGrantChanged":false}
+    },
+    {
+      "id": "composer.ime",
+      "issue": "23",
+      "given": {"draft":"你好 ","composition":"nihao","focused":true},
+      "events": ["disconnect","reconnect","disconnect","reconnect","commit_composition_with_enter"],
+      "expect": {"draftPrefix":"你好 ","compositionCommitted":true,"focused":true,"sendCount":0}
+    }
+  ]
+}

@@ -22,6 +22,7 @@ const here = fileURLToPath(import.meta.url)
 const req = createRequire(import.meta.url)
 const ID = "abcdefghijklmnopabcdefghijklmnop"
 const bin = process.argv[2] ? resolve(process.argv[2]) : buildTestHost()
+const materials = process.argv.includes("--materials") ? await import("./host-materials.mjs") : undefined
 const dir = realpathSync(mkdtempSync(join(tmpdir(),"native-session-")))
 const sockets = []
 const messages = []
@@ -36,6 +37,7 @@ const model = createServer(async(req,res)=>{
   const r=JSON.parse(body), input=r.messages.at(-1)
   assert.equal(req.url,"/v1/chat/completions")
   calls.push(r)
+  if(materials)return materials.answer(r,res)
   if(r.stream){
     res.writeHead(200,{"Content-Type":"text/event-stream"})
     const send = (content,finish_reason=null) => res.write("data: "+JSON.stringify({choices:[{delta:{content},finish_reason}]})+"\n\n")
@@ -188,7 +190,7 @@ const env = {PATH:process.env.PATH, SystemRoot:process.env.SystemRoot,HOME:dir,T
 // Vision compiles its recognition graph on first use in a clean macOS
 // home. Verify that cold path separately, in this same disposable home,
 // before measuring the ordinary paired RPC with the unchanged deadline.
-if(process.platform==="darwin"){
+if(!materials&&process.platform==="darwin"){
   const cold=execFileSync(bin,["--exact","store::host_activity::tests::synthetic_vision","--ignored","--nocapture"],{env,cwd:dir,encoding:"utf8"})
   assert.match(cold,/1 passed; 0 failed/)
   console.log("PASS cold Vision recognition in fresh home",cold.match(/finished in [0-9.]+s/)?.[0])
@@ -242,6 +244,9 @@ try{
     return {queue,c,send,next,rpc}
   }
   const a=await client()
+  if(materials){
+    await materials.exerciseMaterials({a,calls,command})
+  }else{
   for(const [click,type,field,value] of [["open-todos","ui.open_sidepanel","destination","screenshot_todo"],["open-confirm","ui.command","action","open_confirm_center"]]){
     assert((await command(click)).opening_view)
     const view=await a.next(type)
@@ -725,6 +730,11 @@ try{
     a.send({type:"knowledge.get",id:snapshot})
     assert.equal((await a.next("knowledge.doc",null,m=>m.doc.id===snapshot)).doc.description,"")
     const preview={id:"kp-"+crypto.randomUUID(),user_gesture:true,content:"pause-extract"}
+    const beforePreview=calls.length
+    assert.notEqual((await a.rpc("knowledge.preview",{...preview,id:"kp-"+crypto.randomUUID()},"knowledge.preview")).extract_pending,true)
+    await a.rpc("thread.list",{},"thread.list")
+    assert.equal(calls.length,beforePreview,"a file selection alone must not start metadata extraction")
+    preview.suggest_metadata=true
     assert.equal((await a.rpc("knowledge.preview",preview,"knowledge.preview")).extract_pending,true)
     for(let i=0;i<150&&!pending.has("pause-extract");i++)await new Promise(r=>setTimeout(r,10))
     assert(pending.has("pause-extract"))
@@ -954,6 +964,7 @@ try{
   assert(!snapshot.overlay&&!snapshot.busy)
   pending.get("hold-overlay")()
   console.log("PASS last socket loss cancels a local paired overlay and closes the window")
+  }
   child.stdin.end("quit\n")
   assert.equal((await exit)[0],0)
 }finally{

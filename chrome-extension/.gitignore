@@ -2,6 +2,7 @@ node_modules/
 .plasmo/
 .test-dist/
 build/
+.chrome-builds/
 *.tsbuildinfo
 .env
 .env.*

@@ -28,16 +28,18 @@ struct Target {
     limits: UploadLimits,
 }
 
-fn prepare(
+pub(crate) fn prepare(
     paths: &[PathBuf],
     directory: &std::path::Path,
     limits: UploadLimits,
     stop: &AtomicBool,
 ) -> Result<Files> {
-    let parsed = uploads::read_quick_files(paths, directory, limits, stop)?;
+    let mut parsed = uploads::read_quick_files(paths, directory, limits, stop)?;
+    let parts = std::mem::take(&mut parsed.parts);
     let digest = parsed.digest.clone();
     let (names, background, pictures) = parsed.into_content();
     Ok(Files {
+        parts,
         names,
         background,
         pictures,
@@ -82,6 +84,23 @@ impl Overlay {
         })
     }
 
+    pub(super) fn remove_file(&mut self, version: Uuid, index: usize, cx: &mut Context<Self>) {
+        if self.input_busy() {
+            return;
+        }
+        let Some(owner) = self.files_owner(cx) else {
+            return;
+        };
+        owner.update(cx, |app, cx| {
+            if Files::remove(&mut app.studio.quick.files, version, index) {
+                app.checkpoint_mini_later(cx);
+                cx.notify();
+            }
+        });
+        self.error.clear();
+        cx.notify();
+    }
+
     pub(super) fn clear_files(&mut self, cx: &mut Context<Self>) {
         if self.input_busy() {
             return;
@@ -91,6 +110,7 @@ impl Overlay {
         };
         owner.update(cx, |app, cx| {
             app.studio.quick.files = None;
+            app.checkpoint_mini_later(cx);
             cx.notify();
         });
         self.error.clear();
@@ -167,7 +187,8 @@ impl Overlay {
                             && let Some(owner) = view.workspace.upgrade()
                         {
                             owner.update(cx, |app, cx| {
-                                app.studio.quick.files = Some(files);
+                                app.studio.quick.attach(files);
+                                app.checkpoint_mini_later(cx);
                                 cx.notify();
                             });
                             view.error.clear();
@@ -253,6 +274,9 @@ mod tests {
         cx.update(|cx| app.update(cx, |s, _| s.studio.quick.thread = "different".into()));
         select(cx, Some(vec![second]));
         assert!(app.read_with(cx, |s, _| s.studio.quick.files.is_none()));
+        // GPUI holds the window past TempDir's lifetime. Release the SQLite
+        // handle before Windows tries to remove the fixture directory.
+        cx.update(|cx| app.update(cx, |s, _| s.local = None));
     }
 
     #[gpui_kit::test]
@@ -385,5 +409,6 @@ mod tests {
             assert!(!history.to_string().contains("只在本次请求可见"));
             assert!(chat.files.is_none() && chat.project.is_none() && s.quick_scope(cx).is_ok());
         });
+        cx.update(|cx| app.update(cx, |s, _| s.local = None));
     }
 }

@@ -31,8 +31,14 @@ pub(in crate::store) fn dialogue<'a>(
     thread: i64,
     lines: &'a [Line],
 ) -> Result<Vec<&'a Line>> {
+    // Keep the full transcript in the UI. Old deliveries must not become
+    // implicit inputs to a new task, even in a preview or regeneration.
+    let floor = crate::store::fleet::line_floor(db, thread)?;
     let mut turns = Vec::with_capacity(lines.len());
     for (index, line) in lines.iter().enumerate() {
+        if line.id <= floor {
+            continue;
+        }
         if turns.len().is_multiple_of(2) && is_notice(db, thread, index, line)? {
             continue;
         }
@@ -65,6 +71,16 @@ fn is_notice(db: &Connection, thread: i64, index: usize, line: &Line) -> Result<
 // Forked lines receive fresh IDs. Do not copy a receipt or its notification
 // into an unrelated thread, and never treat the notification as an answer.
 pub(super) fn fork_exclusions(db: &Connection, thread: i64, last: i64) -> Result<String> {
+    // A fork is based on the selected task, including when its last message
+    // is an old delivery. Never move a preceding task into the new prompt.
+    let floor: i64 = db
+        .query_row(
+            "SELECT COALESCE(MAX(through_line),0) FROM native_fleet_history
+         WHERE owner=? AND through_line<?",
+            params![thread, last],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
     let mut stmt = db
         .prepare("SELECT id,user,body,state FROM lines WHERE thread=? AND id<=? ORDER BY id")
         .map_err(db_error)?;
@@ -72,14 +88,21 @@ pub(super) fn fork_exclusions(db: &Connection, thread: i64, last: i64) -> Result
     let mut skipped = Vec::new();
     let mut index = 0usize;
     while let Some(row) = rows.next().map_err(db_error)? {
+        let id: i64 = row.get(0).map_err(db_error)?;
+        if id <= floor {
+            skipped.push(id);
+            index += 1;
+            continue;
+        }
         let user: bool = row.get(1).map_err(db_error)?;
         if user != (index - skipped.len()).is_multiple_of(2) {
-            let id: i64 = row.get(0).map_err(db_error)?;
             let line = Line {
                 id,
                 user,
                 desktop_web: false,
+                task_window: false,
                 desktop_app: false,
+                public_query: false,
                 body: row.get(2).map_err(db_error)?,
                 state: row.get(3).map_err(db_error)?,
                 taints: crate::store::taints::TaintSet::public(),

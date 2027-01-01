@@ -1,6 +1,7 @@
 use super::*;
 mod outbound;
-use crate::host::wire::PORT;
+use crate::host::wire::{PAIRING_PORTS, PORT};
+use crate::store::taints::{DataCategory, Receiver};
 #[cfg(test)]
 mod tests;
 
@@ -23,15 +24,100 @@ pub(crate) struct GrantSwitchModel {
 }
 
 impl Workspace {
+    pub(crate) fn has_extension_binding(&self) -> bool {
+        self.host
+            .server
+            .as_ref()
+            .map_or(!self.host.extension.is_empty(), |s| {
+                s.extension_id().is_some()
+            })
+    }
+
+    pub(crate) fn connection_action_label(&self) -> &'static str {
+        if !self.host.peers.is_empty() {
+            "管理连接"
+        } else if self.has_extension_binding() {
+            "重连扩展"
+        } else if self.host.server.is_some() {
+            "重新复制配对码"
+        } else {
+            "配对并复制"
+        }
+    }
+
+    pub(crate) fn connect_extension(&mut self, cx: &mut Context<Self>) {
+        if !self.has_extension_binding() {
+            self.quick_pair(cx);
+            return;
+        }
+        let note = if self.host.server.is_none()
+            && let Err(error) = self.reopen_host(cx)
+        {
+            error
+        } else {
+            "已开启连接。请打开 Chrome 的 CMspark 侧栏，等待自动重连。".into()
+        };
+        self.host.status = note.clone();
+        self.announce_pairing(note);
+        cx.notify();
+    }
+
+    pub(super) fn begin_extension_change(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // Preparing an invitation while idle doesn't change the saved pairing.
+        // Ask only when interrupting a connection or its startup preference.
+        if self.host.peers.is_empty() && !self.host.resume {
+            if let Err(reason) = self.replace_extension(cx) {
+                self.host.status = reason.clone();
+                self.announce_pairing(reason);
+            } else {
+                self.quick_pair(cx);
+            }
+            cx.notify();
+            return;
+        }
+        let generation = self.host.server_generation;
+        let choice = w.prompt(
+            PromptLevel::Warning,
+            "更换已配对的 Chrome 扩展？",
+            Some("将断开当前扩展，停止相关任务并关闭自动连接。把新码粘贴到新侧栏并验证成功后，原配对码才会失效。"),
+            &[PromptButton::cancel("取消"), PromptButton::new("更换并复制配对码")],
+            cx,
+        );
+        cx.spawn_in(w, async move |this, cx| {
+            if choice.await != Ok(1) {
+                return;
+            }
+            let _ = crate::update_origin(&this, cx, |s, _, cx| {
+                if s.host.server_generation != generation {
+                    s.notice = "连接状态已变化，请重新核对。".into();
+                } else if let Err(err) = s.replace_extension(cx) {
+                    s.notice = err;
+                } else {
+                    s.quick_pair(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn quick_pair(&mut self, cx: &mut Context<Self>) {
+        self.host.pair_visible_until = None;
         let note = match self.pair_extension(cx) {
             Err(e) => e,
             Ok(()) => {
                 let Some(server) = &self.host.server else {
                     return;
                 };
-                cx.write_to_clipboard(ClipboardItem::new_string(server.pairing_key().to_owned()));
-                if let Some(left) = server.expires_in() {
+                self.host.pair_copy_pending = !clipboard::copy_text(server.pairing_key(), cx);
+                if self.host.pair_copy_pending {
+                    "无法确认配对码是否写入剪贴板。请先不要粘贴，稍后点「重新复制配对码」。".into()
+                } else if server.moving_port() {
+                    format!(
+                        "新端口 {} 的配对码已复制。请粘贴到原扩展的连接设置并验证。未验证前仍保留原配对。",
+                        server.port()
+                    )
+                } else if let Some(left) = server.expires_in() {
                     let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
                     if seconds >= 299 {
                         "配对码已复制。请在 5 分钟内粘贴到 CMspark 扩展侧栏。".into()
@@ -47,14 +133,78 @@ impl Workspace {
         cx.notify()
     }
 
+    fn manual_pairing_available(&self) -> bool {
+        self.host.pair_copy_pending
+            && self.host.peers.is_empty()
+            && (self.page == Page::Chat || (self.page == Page::Settings && self.host.pair_settings))
+            && self
+                .host
+                .server
+                .as_ref()
+                .and_then(|s| s.expires_in())
+                .is_some_and(|left| !left.is_zero())
+    }
+
+    // A failed automatic copy need not block enrollment. Never render an
+    // existing binding's key, or put the invitation in a persistent banner.
+    pub(super) fn manual_pairing(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.manual_pairing_available() {
+            return None;
+        }
+        let server = self.host.server.as_ref()?;
+        let generation = self.host.server_generation;
+        let visible = self
+            .host
+            .pair_visible_until
+            .is_some_and(|end| end > std::time::Instant::now());
+        let control = Button::new("pair-manual")
+            .small()
+            .ghost()
+            .label(if visible {
+                "隐藏配对码"
+            } else {
+                "手动复制（显示 30 秒）"
+            })
+            .on_click(cx.listener(move |s, _, _, cx| {
+                if s.host.server_generation == generation && s.manual_pairing_available() {
+                    s.host.pair_visible_until =
+                        (!visible).then(|| std::time::Instant::now() + Duration::from_secs(30));
+                    cx.notify();
+                }
+            }));
+        Some(
+            v_flex()
+                .mx_5()
+                .gap_1()
+                .child(h_flex().gap_2().flex_wrap().child(control).child(muted(
+                    "配对码仅供本人使用，请勿分享或在共享屏幕时显示。",
+                    cx,
+                )))
+                .when(visible, |card| {
+                    card.child(
+                        div().id("pair-manual-value").test_support().w_full().child(
+                            TextView::markdown(
+                                ("pair-code", generation as usize),
+                                server.pairing_key().to_owned(),
+                            )
+                            .selectable(true)
+                            .scrollable(false),
+                        ),
+                    )
+                }),
+        )
+    }
+
     fn extension_permissions(&self, bound: bool, cx: &Context<Self>) -> Div {
         let host = &self.host;
         let local = self.local_host_tools();
         let connected = bound && !host.peers.is_empty();
-        let hint = if !bound {
-            "先在下方配对 Chrome 扩展，再启用浏览器工具。"
+        let hint = if !bound && self.has_extension_binding() {
+            "重连原扩展后，即可配置网页读取和操作权限。"
+        } else if !bound {
+            "配对完成后，可以设置网页读取和操作权限。"
         } else if !local {
-            "远程模型可在下方单独开启逐次确认的网页阅读。自动操作仅限本机模型。"
+            "允许扩展本次使用远程模型后，可分别选择网页阅读或逐次确认操作浏览器。远程模型不继承巡航权限。"
         } else if !connected {
             "尚无扩展在线。请打开已配对的 Chrome 侧栏，等待连接。"
         } else if self.chosen.is_empty() {
@@ -112,9 +262,7 @@ impl Workspace {
                     .gap_2()
                     .flex_wrap()
                     .child(format!("{} · 仅本次连接", state.tier().label()))
-                    .when(!state.active_sites().is_empty(), |p| {
-                        p.child(muted(state.active_sites().join("、"), cx))
-                    })
+                    .child(muted(state.active_scope(), cx))
                     .child(
                         Button::new("cruise-revoke")
                             .small()
@@ -123,21 +271,196 @@ impl Workspace {
                     ),
             );
         }
-        if let Some((id, tier)) = state.review() {
-            panel=panel.child(div().font_weight(FontWeight::SEMIBOLD)
-                .child(format!("Chrome 申请「{}」",tier.label())))
-                .child(muted(format!("本机模型 · {} · {}",self.chosen,self.endpoint),cx))
-                .child(muted(format!("申请范围 · {}",state.review_scope()),cx))
-                .child(muted("仅在所选站点内自动允许读取网页正文与结构、观察控件、滚动、翻页、等待和同源链接跳转（单站点时可自动打开该站点首页）。列出全部标签页、悬停、双击、拖放、关闭标签仍逐次确认。",cx))
-                .when(tier>=Tier::Full,|p|p.child(muted("点击、输入、表单填写、下拉选择、聚焦回车与跨源提交仍逐次确认；敏感表单强制人工接管。",cx)))
-                .when(tier==Tier::Protocol,|p|p.child(muted("另允许在获批站点内经逐次确认后，使用页面可见的纯收件人链接打开空白邮件草稿（不发送），以及打开经过核验的跨站公开文档。不会授予任意脚本或系统命令权限。",cx)))
-                .child(muted("请在申请后 90 秒内确认。仅适用于本次连接中新发起的普通本机模型对话，最长 8 小时或 300 次。切换模型、关闭工具、断开或新增连接即撤销。网页内容可能诱导误操作。",cx))
-                .child(h_flex().gap_2().flex_wrap()
-                    .child(Button::new("cruise-deny").label("拒绝").on_click(cx.listener(move|s,_,_,cx|s.review_cruise(id,false,cx))))
-                    .child(Button::new("cruise-approve").primary().label(format!("批准{}",tier.label()))
-                        .on_click(cx.listener(move|s,_,_,cx|s.review_cruise(id,true,cx)))));
-        }
         panel
+    }
+
+    fn missing_page_grants(&self, receiver: &Receiver) -> Option<Vec<DataCategory>> {
+        let GrantReadState::Loaded(grants) = self.grant_read_state(Some(receiver)) else {
+            return None;
+        };
+        Some(
+            [
+                DataCategory::TabMetadataDisclosure,
+                DataCategory::LoggedInChromeRead,
+            ]
+            .into_iter()
+            .filter(|cat| !grants.permits_category(receiver, *cat))
+            .collect(),
+        )
+    }
+
+    fn review_page_grants(&mut self, id: uuid::Uuid, w: &mut Window, cx: &mut Context<Self>) {
+        if self.has_active_model_work()
+            || self.host.research_prompt.is_some()
+            || self.host.cruise.review().map(|r| r.0) != Some(id)
+        {
+            return;
+        }
+        let Some(receiver) = self.current_receiver() else {
+            return;
+        };
+        let Some(missing) = self.missing_page_grants(&receiver) else {
+            return;
+        };
+        if missing.is_empty() {
+            return;
+        }
+        let data = missing
+            .iter()
+            .map(|cat| cat.label())
+            .collect::<Vec<_>>()
+            .join("、");
+        let detail = format!(
+            "接收方为 {} · {}。将允许{}。本机网关也可能转发给上游模型。\n\n此数据授权适用于该接收方的其他对话，连接结束后仍保留。更换接收方后失效，可在「设置 → 浏览器扩展」逐项撤销。\n\n本次申请的范围为{}。取消后仍可单独审批本次申请。",
+            receiver.model,
+            receiver.normalized_base,
+            data,
+            self.host.cruise.review_scope()
+        );
+        let key = uuid::Uuid::new_v4();
+        self.host.research_prompt = Some(key);
+        let prompt = w.prompt(
+            PromptLevel::Warning,
+            "保存模型的数据授权并批准本次申请？",
+            Some(&detail),
+            &[
+                PromptButton::cancel("取消"),
+                PromptButton::new("保存授权并批准"),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let approved = prompt.await == Ok(1);
+            let _ = this.update(cx, |s, cx| {
+                if s.host.research_prompt != Some(key) {
+                    return;
+                }
+                s.host.research_prompt = None;
+                if approved {
+                    if s.has_active_model_work()
+                        || s.studio.migration.busy()
+                        || !s.cruise_review_is_current(id)
+                        || s.current_receiver().map(|r| r.fingerprint())
+                            != Some(receiver.fingerprint())
+                        || s.missing_page_grants(&receiver).as_ref() != Some(&missing)
+                    {
+                        s.notice = "申请或模型权限已变化，请重新核对。未新增授权。".into();
+                    } else if let Some(db) = s.local.as_ref() {
+                        match db.with_nonblocking_busy_timeout_ref(|db| {
+                            db.grant_receiver_categories(&receiver, &missing)
+                        }) {
+                            Ok(()) => {
+                                s.host.pending_category_revocations.retain(|(r, c)| {
+                                    !missing.contains(c)
+                                        || r.fingerprint() != receiver.fingerprint()
+                                });
+                                s.review_cruise(id, true, cx);
+                                s.notice =
+                                    "已保存模型读取网页的权限。可在「设置 → 浏览器扩展」分别撤销。"
+                                        .into();
+                            }
+                            Err(e) => s.notice = format!("未能保存模型授权，本次申请未批准。{e}"),
+                        }
+                    }
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn cruise_review_card(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        use crate::host::cruise::Tier;
+        let state = &self.host.cruise;
+        let (id, tier) = self.current_cruise_review()?;
+        let manual = tier == Tier::Off;
+        let missing = self
+            .current_receiver()
+            .and_then(|r| self.missing_page_grants(&r));
+        let needs_read = missing.as_ref().is_some_and(|v| !v.is_empty());
+        let details = v_flex()
+            .id("cruise-review-details")
+            .max_h(px(138.))
+            .overflow_y_scroll()
+            .gap_1()
+            .child(muted(format!("本机模型 · {} · {}", self.chosen, self.endpoint),cx))
+            .when(manual, |p| p.child(muted("开启浏览器工具，每次读取或操作都需要确认。不会开启巡航，也不会自动发送问题。请回到侧栏核对当前页后发送。",cx)))
+            .when(!manual, |p|p.child(muted(format!("申请范围 · {}",state.review_scope()),cx))
+            .child(muted("可自动阅读、滚动、翻页、等待和同源跳转。仅指定单站时可自动打开该站首页。列出标签、打开跨站文档、点击、填写、提交、关闭标签仍需逐次确认。",cx))
+            .when(tier == Tier::Full, |p|p.child(muted("交互巡航与网页巡航的网页操作范围相同。无需为自动阅读升档。",cx)))
+            .when(tier == Tier::Protocol, |p|p.child(muted("另可逐次确认打开空白邮件草稿，仅限网页中可见的纯收件人链接，不会发送。",cx)))
+            .child(muted("仅对本次连接中新发起的普通对话生效，最长 8 小时或 300 次。断开、增加连接或切换模型即撤销。",cx)));
+        Some(
+            v_flex()
+                .px_4()
+                .py_2()
+                .gap_1()
+                .flex_none()
+                .bg(cx.theme().accent)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("Chrome 申请「{}」", tier.label())),
+                )
+                .child(details)
+                .when_some(missing.as_ref().filter(|v| !v.is_empty()), |card, cats| {
+                    let labels = cats
+                        .iter()
+                        .map(|cat| cat.label())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    card.child(div().text_sm().child(format!(
+                        "模型尚不能读页，缺少「{labels}」。单独批准操作不会开启数据授权。"
+                    )))
+                })
+                .when(missing.is_none(), |card| {
+                    card.child(muted("暂时无法核对模型的数据授权，请稍后再试。", cx))
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(muted("请在申请后 90 秒内处理", cx))
+                        .child(div().flex_1())
+                        .child(Button::new("cruise-deny").small().label("拒绝").on_click(
+                            cx.listener(move |s, _, _, cx| s.review_cruise(id, false, cx)),
+                        ))
+                        .child(
+                            Button::new("cruise-approve")
+                                .small()
+                                .when(!needs_read, |b| b.primary())
+                                .label(if needs_read {
+                                    if manual {
+                                        "仅开启逐次确认"
+                                    } else {
+                                        "仅批准巡航"
+                                    }
+                                    .to_owned()
+                                } else {
+                                    format!("批准{}", tier.label())
+                                })
+                                .on_click(
+                                    cx.listener(move |s, _, _, cx| s.review_cruise(id, true, cx)),
+                                ),
+                        )
+                        .when(needs_read, |row| {
+                            row.child(
+                                Button::new("cruise-approve-with-reading")
+                                    .small()
+                                    .primary()
+                                    .label("授权模型读取并批准…")
+                                    .disabled(
+                                        self.has_active_model_work()
+                                            || self.host.research_prompt.is_some(),
+                                    )
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.review_page_grants(id, w, cx)
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -409,6 +732,11 @@ impl Workspace {
                             )
                         },
                     )
+            })
+            .when(same_receiver, |panel| {
+                panel.when_some(self.search_provider_impact(), |panel, note| {
+                    panel.child(muted(note, cx))
+                })
             })
             .child({
                 let provider_locked = |provider: SearchProvider| {
@@ -741,48 +1069,255 @@ impl Workspace {
             })
     }
 
+    fn connection_card(&self, cx: &Context<Self>) -> Div {
+        let host = &self.host;
+        let running = host.server.is_some();
+        let remembered = self.has_extension_binding();
+        let bound = running && remembered;
+        let paired = host.peers.len();
+        let moving = host
+            .server
+            .as_ref()
+            .is_some_and(crate::host::wire::Server::moving_port);
+        let enrolling = running && !bound;
+        let changing = enrolling && !host.extension.is_empty() && !moving;
+        let (state, hint) = if enrolling && host.pair_copy_pending {
+            ("等待复制", "剪贴板暂不可用。请重新复制，或使用手动复制。")
+        } else if moving {
+            ("切换端口", "把新码粘贴到原扩展。验证前保留原配对。")
+        } else if changing {
+            (
+                "等待新扩展",
+                "请在 5 分钟内粘贴到新侧栏。验证成功后将替换原配对。",
+            )
+        } else if enrolling {
+            ("等待粘贴", "请在 5 分钟内打开 Chrome 侧栏，粘贴配对码。")
+        } else if paired > 0 {
+            (
+                "已连接",
+                "可以直接在 Chrome 侧栏对话。换浏览器或重装扩展后，可配对新扩展。",
+            )
+        } else if remembered && running {
+            (
+                "等待侧栏",
+                "本机连接已开启。打开原来的 Chrome 侧栏，或在侧栏点「重新连接」。",
+            )
+        } else if remembered {
+            (
+                "已配对",
+                "原扩展直接重连，无需粘贴。换浏览器或重装后，请配对新扩展。",
+            )
+        } else {
+            (
+                "未配对",
+                "点击配对后，在 Chrome 侧栏粘贴一次。配对的扩展可读写对话、切换模型和提交任务。",
+            )
+        };
+        let mut card = super::studio::box_view(cx)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(icon("link").text_color(cx.theme().primary))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Chrome 扩展"))
+                            .child(muted(state, cx)),
+                    )
+                    .child(
+                        Button::new("host-advanced")
+                            .small()
+                            .label(if host.pair_advanced {
+                                "收起高级设置"
+                            } else {
+                                "高级设置"
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.host.pair_advanced = !s.host.pair_advanced;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(muted(hint, cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .when(!running, |r| {
+                        r.child(
+                            Button::new(if remembered {
+                                "host-reopen"
+                            } else {
+                                "host-pair"
+                            })
+                            .primary()
+                            .label(if remembered {
+                                "重连扩展"
+                            } else {
+                                "配对并复制"
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| s.connect_extension(cx))),
+                        )
+                    })
+                    .when(remembered, |r| {
+                        r.child(
+                            Button::new("host-change-extension")
+                                .label("配对新扩展")
+                                .on_click(
+                                    cx.listener(|s, _, w, cx| s.begin_extension_change(w, cx)),
+                                ),
+                        )
+                    })
+                    .when(enrolling, |r| {
+                        r.child(
+                            Button::new("host-copy")
+                                .primary()
+                                .label("重新复制配对码")
+                                .on_click(cx.listener(|s, _, _, cx| s.quick_pair(cx))),
+                        )
+                    })
+                    .when(running, |r| {
+                        r.child(
+                            Button::new("host-stop")
+                                .ghost()
+                                .label(if moving {
+                                    "取消端口切换"
+                                } else if changing {
+                                    "取消更换"
+                                } else if bound {
+                                    "关闭连接"
+                                } else {
+                                    "取消配对"
+                                })
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Err(e) = s.close_host(false) {
+                                        s.host.status = e;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(!host.status.is_empty(), |f| {
+                f.child(muted(host.status.clone(), cx))
+            });
+        if bound || host.resume {
+            let help = if running {
+                "启动时只恢复连接，联网权限和浏览器工具仍需重新开启。"
+            } else {
+                "本次未恢复连接，下次启动会再试。"
+            };
+            card = card.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .child(muted(help, cx))
+                    .child(
+                        Button::new("host-resume")
+                            .label(if host.resume {
+                                "取消启动时连接"
+                            } else {
+                                "启动时自动连接"
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if let Err(e) = s.set_host_resume(!s.host.resume) {
+                                    s.host.status = e;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if host.pair_advanced {
+            card = card.child(
+                div()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .pt_3()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("本机连接"),
+            );
+            if let Some(server) = &host.server {
+                card = card
+                    .child(muted(
+                        format!("仅本机 · 端口 {} · 已连接 {paired} 个扩展", server.port()),
+                        cx,
+                    ))
+                    .child(muted(
+                        if bound {
+                            "切换端口前请先关闭连接。撤销并换码会立即断开原扩展。"
+                        } else {
+                            "如需指定端口，请先取消当前配对。"
+                        },
+                        cx,
+                    ));
+            }
+            if remembered {
+                card = card.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("host-copy")
+                                .label("复制原扩展配对码")
+                                .on_click(cx.listener(|s, _, _, cx| s.quick_pair(cx))),
+                        )
+                        .when(bound, |r| {
+                            r.child(Button::new("host-rotate").label("撤销并换码").on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    if let Err(e) = s.close_host(true) {
+                                        s.host.status = e;
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                );
+            }
+            if !running {
+                let mut choices = h_flex().gap_2().flex_wrap();
+                for (index, &port) in PAIRING_PORTS.iter().enumerate() {
+                    let button = if port == PORT {
+                        Button::new("host-start").label(format!("用主端口 {port} 配对"))
+                    } else {
+                        Button::new(("host-parallel", index))
+                            .ghost()
+                            .label(format!("用备用端口 {port} 配对"))
+                    };
+                    choices = choices.child(button.on_click(cx.listener(move |s, _, _, cx| {
+                        match s.enable_host(port, cx) {
+                            Err(e) => s.host.status = e,
+                            Ok(()) => s.quick_pair(cx),
+                        }
+                        cx.notify();
+                    })));
+                }
+                card = card
+                    .child(muted(
+                        if remembered {
+                            "端口被占用时才需要切换。把新码粘贴到原扩展，验证后旧码失效。"
+                        } else {
+                            "默认自动选择可用端口。也可以在这里指定端口。"
+                        },
+                        cx,
+                    ))
+                    .child(choices);
+            }
+        }
+        card
+    }
+
     pub(super) fn host_view(&self, cx: &Context<Self>) -> Div {
         let host = &self.host;
         let running = host.server.is_some();
-        let bound_ext_id = host
-            .server
-            .as_ref()
-            .and_then(|s| s.extension_id())
-            .map(str::to_owned);
-        let bound = bound_ext_id.is_some();
+        let bound = running && self.has_extension_binding();
         let paired = host.peers.len();
-        let description = if running && !bound {
-            "等待粘贴 · 首次配对限时 5 分钟".into()
-        } else if let Some(server) = &host.server {
-            format!("仅本机 · 端口 {} · {} 个扩展已连接", server.port(), paired)
-        } else {
-            "未连接 · 仅限这台电脑".into()
-        };
         let mut form = v_flex()
             .gap_3()
-            .when(!host.pair_settings, |f| {
-                f.pt_5().border_t_1().border_color(cx.theme().border)
-            })
-            .child(
-                h_flex().gap_2().child(badge("link", 0x258d80, cx)).child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("浏览器扩展"))
-                        .child(muted(description, cx)),
-                ),
-            )
-            .when_some(bound_ext_id, |form, ext_id| {
-                form.child(
-                    muted(
-                        format!(
-                            "已绑定扩展 ID：{ext_id}。如重装或重载过扩展导致扩展 ID 变化，请先点「撤销并换码」生成新配对码，再在扩展侧栏粘贴配对。"
-                        ),
-                        cx,
-                    )
-                    .text_size(px(12.))
-                    .line_height(px(18.)),
-                )
-            })
+            .child(self.connection_card(cx))
             .when(host.outbound.task().is_some(), |form| {
                 form.child(self.outbound_panel(cx))
             })
@@ -794,7 +1329,7 @@ impl Workspace {
         if bound && self.host_remote() {
             form = form.child(muted("可单独允许远程模型申请读取标签标题、来源站点、可见正文和控件。每次发送都要在侧栏核对接收方并确认。限当前连接的新对话轮次，不含截图、点击或本机文件。",cx))
                 .child(Button::new("host-remote-read").label(if self.remote_read_enabled() {"撤销远程网页阅读并停止相关任务"} else {"允许申请远程网页阅读"}).on_click(cx.listener(|s,_,_,cx|s.toggle_remote_read(cx))))
-                .child(muted("或开启远程模型完整浏览器交互（点击、输入、链接激活、带参导航、聚焦回车等），每次操作前均须在桌面端或确认中心逐次确认并核对接收方，不继承巡航权限。",cx))
+                .child(muted("或开启远程模型完整浏览器交互（点击、输入、链接激活、带参导航、聚焦回车等），请核对接收方。可仅为本次任务连续读取同一页，点击、输入等操作仍须逐次确认。远程模型不继承巡航权限。",cx))
                 .child(Button::new("host-remote-browser").label(if self.remote_browser_enabled() {"撤销远程浏览器交互并停止相关任务"} else {"允许远程模型逐次确认操作浏览器"}).on_click(cx.listener(|s,_,_,cx|s.toggle_remote_browser(cx))));
         }
         if running && paired > 0 && self.connection_state.remote.is_none() {
@@ -824,151 +1359,41 @@ impl Workspace {
                     ),
             );
         }
-        if running {
-            if paired > 0 {
-                let granted = host.peers.iter().any(|p| host.env.enabled(*p));
-                form = form.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .justify_between()
-                        .child(muted(
-                            "仅允许指定扩展增删和更新本机变量。不会向它回传密钥。",
-                            cx,
-                        ))
-                        .child(
-                            Button::new("host-edit-vars")
-                                .label(if granted {
-                                    "关闭变量编辑"
-                                } else {
-                                    "允许编辑 5 分钟"
-                                })
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.toggle_variable_edits();
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            }
-            form = form.child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("host-copy")
-                            .primary()
-                            .label("复制配对码")
-                            .on_click(cx.listener(|s, _, _, cx| s.quick_pair(cx))),
-                    )
-                    .when(bound, |r| {
-                        r.child(Button::new("host-rotate").label("撤销并换码").on_click(
-                            cx.listener(|s, _, _, cx| {
-                                if let Err(e) = s.close_host(true) {
-                                    s.host.status = e;
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(
-                        Button::new("host-stop")
-                            .ghost()
-                            .label(if bound {
-                                "关闭连接"
-                            } else {
-                                "取消配对"
-                            })
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                if let Err(e) = s.close_host(false) {
-                                    s.host.status = e;
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
-        } else {
-            form=form.child(muted("点「配对」复制配对码，在 CMspark 扩展侧栏粘贴即可。配对后扩展可读写对话、切换模型和提交任务。请勿分享配对码。",cx))
-                .child(h_flex().gap_2().flex_wrap()
-                    .child(Button::new("host-pair").primary().label("配对").on_click(cx.listener(|s,_,_,cx|s.quick_pair(cx))))
-                    .when(!host.extension.read(cx).value().is_empty(),|r|r.child(Button::new("host-reopen").label("连接已配对扩展").on_click(cx.listener(|s,_,_,cx|{
-                        match s.reopen_host(cx){
-                            Ok(())=>s.host.status="已开启，等待扩展自动重连。".into(),
-                            Err(e)=>s.host.status=e
-                        }
-                        cx.notify();
-                    }))))
-                    .child(Button::new("host-advanced").ghost().label(if host.pair_advanced{"收起高级设置"}else{"高级设置"}).on_click(cx.listener(|s,_,_,cx|{
-                        s.host.pair_advanced = !s.host.pair_advanced;
-                        cx.notify();
-                    }))));
-            if host.pair_advanced {
-                form = form
-                    .child(muted(
-                        "首次指定端口时可以留空。更换已绑定的扩展或端口时需填写 ID，原码将失效。",
-                        cx,
-                    ))
-                    .child(Input::new(&host.extension).large())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(Button::new("host-start").label("用主端口配对").on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    match s.enable_host(PORT, cx) {
-                                        Err(e) => s.host.status = e,
-                                        Ok(()) => s.quick_pair(cx),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                Button::new("host-parallel")
-                                    .ghost()
-                                    .label("用备用端口配对")
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        match s.enable_host(PORT + 1, cx) {
-                                            Err(e) => s.host.status = e,
-                                            Ok(()) => s.quick_pair(cx),
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
-            }
-        }
-        if (bound && paired > 0) || host.resume {
-            let help = if running {
-                "启动时只恢复连接，联网权限和浏览器工具仍需重新开启。"
-            } else {
-                "本次未恢复连接，下次启动会再试。"
-            };
+        if running && paired > 0 {
+            let granted = host.peers.iter().any(|p| host.env.enabled(*p));
             form = form.child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
                     .justify_between()
-                    .child(muted(help, cx))
+                    .child(muted(
+                        "仅允许指定扩展增删和更新本机变量。不会向它回传密钥。",
+                        cx,
+                    ))
                     .child(
-                        Button::new("host-resume")
-                            .label(if host.resume {
-                                "取消启动时连接"
+                        Button::new("host-edit-vars")
+                            .label(if granted {
+                                "关闭变量编辑"
                             } else {
-                                "启动时自动连接"
+                                "允许编辑 5 分钟"
                             })
                             .on_click(cx.listener(|s, _, _, cx| {
-                                if let Err(e) = s.set_host_resume(!s.host.resume) {
-                                    s.host.status = e;
-                                }
+                                s.toggle_variable_edits();
                                 cx.notify();
                             })),
                     ),
             );
         }
-        let form = form.when(host.outbound.task().is_none(), |f| {
-            f.child(self.outbound_panel(cx))
-        });
-        form.when(!host.status.is_empty(), |f| {
-            f.child(muted(host.status.clone(), cx))
-        })
+        form.child(self.chrome_handoff_card(cx))
+            .child(
+                div()
+                    .pt_3()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("其他连接与授权"),
+            )
+            .child(self.tabs_card(cx))
+            .when(host.outbound.task().is_none(), |f| {
+                f.child(self.outbound_panel(cx))
+            })
     }
 }

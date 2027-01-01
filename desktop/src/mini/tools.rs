@@ -1,5 +1,6 @@
 //! Private one-shot tools. The same search cursor, model checks and validators
 //! serve the paired panel and these local windows. No browser peer is created.
+use crate::ui::clipboard::Clipboard;
 use crate::{Workspace, host::mini, runtime::LANGUAGES};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::{
@@ -7,7 +8,6 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
-        clipboard::Clipboard,
         h_flex,
         input::{InputEvent, Textarea, TextareaState},
         v_flex,
@@ -22,6 +22,8 @@ use std::sync::{
 };
 use std::time::Duration;
 use zeroize::Zeroizing;
+mod preview;
+pub(crate) use preview::choose_screenshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MiniTerminalCause {
@@ -108,6 +110,8 @@ enum Intent {
 }
 
 struct Tool {
+    original: Option<Arc<Image>>,
+    resizing: bool,
     page: usize,
     anchors: Vec<String>,
     focus: FocusHandle,
@@ -235,6 +239,8 @@ impl Tool {
             .detach();
         }
         let mut tool = Self {
+            original: None,
+            resizing: false,
             page: 0,
             anchors: vec![],
             focus,
@@ -295,12 +301,15 @@ impl Tool {
                     self.target = Some(target);
                     info
                 }
+                None if self.image.is_some() => {
+                    "需支持图片输入的本机模型。设置时保留选区，返回后再确认发送。".into()
+                }
                 None => "请先在主窗口选择本机模型。".into(),
             },
         };
     }
     fn submit(&mut self, intent: Intent, cx: &mut Context<Self>) {
-        if self.stop.is_some() || !self.available(cx) {
+        if self.stop.is_some() || self.resizing || self.oversized() || !self.available(cx) {
             return;
         }
         self.error.clear();
@@ -436,7 +445,7 @@ impl Tool {
             let source = self.recognized.as_ref().ok_or("请先在本机识别文字。")?;
             m["text"] = json!(source.as_str());
         } else if let Some(image) = &self.image {
-            if mode != "ocr" && image.bytes.len() > 4 * 1024 * 1024 {
+            if mode != "ocr" && image.bytes.len() > preview::LIMIT {
                 return Err("请缩小选区，图片模型上限为 4 MiB。".into());
             }
             m["image_base64"] = json!(STANDARD.encode(&image.bytes));
@@ -655,13 +664,20 @@ impl Render for Tool {
         let action = match mode {
             "search" => "搜索",
             "ask" => "发送图片和问题",
+            "ocr" if self.output.is_empty() && self.error.is_empty() => "识别文字",
             "ocr" => "重新识别",
             "quick" => "只发文字并翻译",
             "read-image" => "发送图片并识字",
             "layout" => "发送图片并翻译",
             _ => "翻译",
         };
-        let disabled = !matches!(mode, "search" | "ocr") && self.target.is_none();
+        let missing = !matches!(mode, "search" | "ocr") && self.target.is_none();
+        let disabled = missing || self.resizing || self.oversized();
+        let description = match mode {
+            "ocr" if self.quick => "先用 Mac 识别文字。翻译时只发送核对后的文字。".to_owned(),
+            "quick" if missing => "文字已在本机识别。请配置本机模型后再确认翻译。".to_owned(),
+            _ => self.description.clone(),
+        };
         let mut root = v_flex()
             .size_full()
             .bg(t.background)
@@ -673,7 +689,7 @@ impl Render for Tool {
                 div()
                     .text_size(px(12.))
                     .text_color(t.secondary_foreground)
-                    .child(self.description.clone()),
+                    .child(description),
             );
         root = root.track_focus(&self.focus);
         #[cfg(target_os = "macos")]
@@ -728,10 +744,42 @@ impl Render for Tool {
             root = root.child(
                 img(image.clone())
                     .w_full()
-                    .h(px(120.))
+                    .h(px(if self.oversized() || self.original.is_some() {
+                        86.
+                    } else {
+                        120.
+                    }))
                     .object_fit(ObjectFit::Contain)
                     .rounded_lg(),
             );
+            if self.oversized() || self.original.is_some() {
+                let size = image.bytes.len() as f64 / 1_048_576.;
+                let reduced = self.original.is_some();
+                root = root.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().text_size(px(12.)).child(if reduced {
+                            format!("压缩副本 {size:.2} MiB")
+                        } else if mode == "ocr" {
+                            format!("预览图 {size:.2} MiB · 上限 6 MiB")
+                        } else {
+                            format!("预览图 {size:.2} MiB · 上限 4 MiB")
+                        }))
+                        .child(
+                            Button::new("mini-resize")
+                                .small()
+                                .disabled(busy || self.resizing)
+                                .label(if reduced {
+                                    "还原原图"
+                                } else if self.resizing {
+                                    "正在压缩…"
+                                } else {
+                                    "压缩并预览"
+                                })
+                                .on_click(cx.listener(|s, _, _, cx| s.resize_preview(cx))),
+                        ),
+                );
+            }
         }
         if matches!(mode, "search" | "ask" | "text") {
             root = root.child(Textarea::new(&self.input).disabled(busy));
@@ -760,6 +808,17 @@ impl Render for Tool {
         root.child(
             h_flex()
                 .gap_2()
+                .when(
+                    self.image.is_some() && (missing || !self.error.is_empty()) && mode != "ocr",
+                    |v| {
+                        v.child(
+                            Button::new("mini-settings")
+                                .primary()
+                                .label("配置本机模型")
+                                .on_click(cx.listener(|s, _, _, cx| s.settings(cx))),
+                        )
+                    },
+                )
                 .child(
                     Button::new("mini-run")
                         .primary()
@@ -1018,6 +1077,41 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     mod quick;
+
+    #[gpui_kit::test]
+    fn oversized_ocr_waits_for_consent_and_resize_discards_old_text(cx: &mut TestAppContext) {
+        let (main, app) = crate::tests::fixture(cx, false);
+        let noisy = zeroize::Zeroizing::new(super::preview::noisy_region());
+        app.update(cx, |_, cx| open(Kind::ImageTranslation, Some(noisy), cx));
+        let (window, tool) = current(cx, main);
+        window
+            .update(cx, |_, w, cx| {
+                tool.update(cx, |s, cx| {
+                    // Exercise the local OCR path on every platform without
+                    // invoking Vision or granting permission to a model.
+                    s.quick = true;
+                    assert!(s.oversized());
+                    s.submit(super::Intent::Submit, cx);
+                    assert!(s.stop.is_none() && s.error.is_empty());
+                    s.quick = false;
+                    s.recognized = Some(zeroize::Zeroizing::new("old original".into()));
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                w.click("mini-resize", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        tool.update(cx, |s, cx| {
+            assert!(s.stop.is_none() && !s.resizing && s.error.is_empty());
+            assert!(!s.oversized() && s.original.is_some() && s.recognized.is_none());
+            s.recognized = Some(zeroize::Zeroizing::new("old copy".into()));
+            s.resize_preview(cx);
+            s.quick = true;
+            assert!(s.oversized() && s.original.is_none() && s.recognized.is_none());
+            assert!(s.stop.is_none() && s.output.is_empty());
+        });
+    }
 
     fn open_translation(
         cx: &mut TestAppContext,

@@ -4,5 +4,5 @@ export function forwardConfigGet(message: { id?: unknown }, client?: { send(fram
     return { ok: false, error: "INVALID_CONFIG_REQUEST_ID" }
   }
   const sent = client?.send({ type: "config.get", ...(message.id !== undefined ? { id: message.id } : {}) })
-  return sent ? { ok: true } : { ok: false, error: "Companion 未连接" }
+  return sent ? { ok: true } : { ok: false, error: "桌面端未连接" }
 }

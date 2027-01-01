@@ -248,11 +248,14 @@ export class BrowserBridge {
           ? await taskWindows.bind(tabId,name,taskOwner,connection)
           : connection
         if (connection && !scope) return {success:false,error:"TASK_WINDOW_STOPPED"}
-        return withToolConnection(scope, name, p,
+        const safe = async () => !scope?.background || !!tabId && await taskWindows.checkPage(tabId,scope.current)
+        if (!await safe()) return {success:false,error:"TASK_WINDOW_STOPPED"}
+        const result = await withToolConnection(scope, name, p,
           () => this.executeInner(name, p, owner, observation, taskOwner, scope),
           () => this.ensureAttached(p.tabId),
           (url, windowId, review) => this.createTab({url,active:false,wait_for_load:true},
             taskOwner, scope, {windowId,review}))
+        return await safe() ? result : {success:false,error:"TASK_WINDOW_STOPPED"}
       },
     }) } finally { if (observation?.state === "capturing") await this.snapshots.cache.finish(observation) }
   }

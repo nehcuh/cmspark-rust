@@ -3,12 +3,39 @@
 use super::{Store, db_error, params};
 use crate::{Result, planner::Plan};
 use rusqlite::{Connection, OptionalExtension};
+mod proofs;
+pub(crate) use proofs::{ProofDraft, ProofDrafts};
 
 pub struct Saved {
     pub id: u64,
     pub revision: u64,
     pub plan: Plan,
     pub drafts: std::collections::BTreeMap<usize, String>,
+}
+
+/// The plan revision alone does not cover appointments or generated records.
+/// Compare the lease and job identities as well, even when counts match.
+#[derive(PartialEq, Eq)]
+pub(crate) struct PlanImpact {
+    pub id: u64,
+    pub revision: u64,
+    pub name: String,
+    pub assistant: bool,
+    pub has_comparison: bool,
+    pub sources: usize,
+    pub proofs: usize,
+    // Re-check the identities, not just the count, of edits being discarded.
+    pub proof_edits: Vec<String>,
+    pub drafts: usize,
+    pub outputs: usize,
+    pub schedule: Option<super::schedules::Schedule>,
+    pub(super) runs: Vec<u64>,
+}
+
+impl PlanImpact {
+    pub fn run_count(&self) -> usize {
+        self.runs.len()
+    }
 }
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -18,6 +45,11 @@ pub fn init(db: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS native_plan_drafts(
         plan INTEGER NOT NULL REFERENCES native_plans(job) ON DELETE CASCADE,
         step INTEGER NOT NULL, draft TEXT NOT NULL, PRIMARY KEY(plan,step)
+    );
+    CREATE TABLE IF NOT EXISTS native_proof_drafts(
+        plan INTEGER NOT NULL REFERENCES native_plans(job) ON DELETE CASCADE,
+        step INTEGER NOT NULL, basis INTEGER NOT NULL,
+        token TEXT NOT NULL, draft TEXT NOT NULL, PRIMARY KEY(plan,step)
     )",
     )
     .map_err(db_error)
@@ -101,6 +133,15 @@ impl Store {
         Ok(())
     }
     pub fn update_plan(&self, id: u64, revision: u64, plan: &Plan) -> Result<()> {
+        self.commit_plan(id, revision, plan, None)
+    }
+    pub(crate) fn commit_plan(
+        &self,
+        id: u64,
+        revision: u64,
+        plan: &Plan,
+        consume: Option<(usize, Option<&ProofDraft>)>,
+    ) -> Result<()> {
         let raw = encode(plan)?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         if tx
@@ -112,6 +153,9 @@ impl Store {
             != 1
         {
             return Err("计划已有新版本，请重新打开".into());
+        }
+        if let Some((step, draft)) = consume {
+            self.remove_proof_draft(id, step, draft)?;
         }
         let detail = if plan.finished() {
             "已逐项核对并由用户确认完成"
@@ -125,9 +169,81 @@ impl Store {
         .map_err(db_error)?;
         tx.commit().map_err(db_error)
     }
+    pub(crate) fn plan_deletion(&self, id: u64, revision: u64) -> Result<PlanImpact> {
+        let saved = self
+            .plan(Some(id))?
+            .filter(|p| p.revision == revision)
+            .ok_or("计划已变化，请重新打开")?;
+        self.plan_impact(&saved)
+    }
+    pub(super) fn plan_impact(&self, saved: &Saved) -> Result<PlanImpact> {
+        let (id, revision) = (saved.id, saved.revision);
+        let method = self.delivery_method(id)?;
+        let schedule = self.schedules()?.into_iter().find(|row| row.plan == id);
+        let mut runs = Vec::new();
+        let mut query = self
+            .db
+            .prepare("SELECT id,state FROM native_jobs WHERE parent=? AND kind='Draft' ORDER BY id")
+            .map_err(db_error)?;
+        for row in query
+            .query_map([id], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_error)?
+        {
+            let (run, state) = row.map_err(db_error)?;
+            if state == "running" {
+                return Err("请先停止正在处理的任务".into());
+            }
+            runs.push(run);
+        }
+        let outputs: usize = self
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM native_schedule_outputs o
+             JOIN native_schedule_runs r ON o.job=r.job WHERE r.plan=?",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        Ok(PlanImpact {
+            id,
+            revision,
+            name: method
+                .as_ref()
+                .map_or_else(|| saved.plan.goal().to_owned(), |m| m.name.clone()),
+            assistant: method.is_some(),
+            has_comparison: self.has_comparison(id)?,
+            sources: method.as_ref().map_or(0, |m| m.links.len()),
+            proof_edits: self.proof_tokens(id)?,
+            proofs: saved
+                .plan
+                .steps()
+                .iter()
+                .filter(|(_, p)| p.is_some())
+                .count(),
+            drafts: saved.drafts.len(),
+            outputs,
+            runs,
+            schedule,
+        })
+    }
+    #[cfg(test)]
     pub fn delete_plan(&self, id: u64, revision: u64) -> Result<()> {
+        self.delete_reviewed_plan(&self.plan_deletion(id, revision)?)
+    }
+    pub(crate) fn delete_reviewed_plan(&self, reviewed: &PlanImpact) -> Result<()> {
+        let (id, revision) = (reviewed.id, reviewed.revision);
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM native_jobs WHERE parent=? AND kind='Draft' AND state='running')",[id],|r|r.get::<_,bool>(0)).map_err(db_error)?{return Err("请先停止正在处理的任务".into())}
+        if &self.plan_deletion(id, revision)? != reviewed {
+            return Err("预约或记录已变化，未删除。请重新核对。".into());
+        }
+        // job_taints predates the cascading receipt tables. Remove only the
+        // classifications attached to the exact jobs being deleted.
+        tx.execute(
+            "DELETE FROM job_taints WHERE job=?1 OR job IN (
+                SELECT id FROM native_jobs WHERE parent=?1 AND kind='Draft')",
+            [id],
+        )
+        .map_err(db_error)?;
         tx.execute(
             "DELETE FROM native_jobs WHERE parent=? AND kind='Draft'",
             [id],
@@ -145,11 +261,16 @@ impl Store {
         {
             return Err("计划已变化，请重新打开".into());
         }
-        tx.execute(
-            "DELETE FROM native_jobs WHERE kind='Plan' AND id=? AND state='done'",
-            [id],
-        )
-        .map_err(db_error)?;
+        if tx
+            .execute(
+                "DELETE FROM native_jobs WHERE kind='Plan' AND id=? AND state='done'",
+                [id],
+            )
+            .map_err(db_error)?
+            != 1
+        {
+            return Err("计划已变化，请重新打开".into());
+        }
         tx.commit().map_err(db_error)
     }
 }

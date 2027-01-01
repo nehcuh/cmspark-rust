@@ -84,7 +84,7 @@ export function SiteCounterSettingsSection({ visible }: { visible: boolean }) {
       <p style={{fontSize:12,overflowWrap:"anywhere"}}>当前对话 · {counter.origin}</p>
       <p>失败计数：{counter.fails} / {counter.threshold}</p><p>最后错误码：{counter.last_code}</p>
       <p style={{fontSize:12,color:tokens.textMuted}}>站点可用性未确认恢复。{counter.locator_ban ? "已有定位失败规则继续生效。" : "未记录定位限制。"}{counter.attach_frozen ? "当前标签连接限制仍保留。" : "未记录标签连接限制。"}</p>
-    </> : <p style={{fontSize:12}}>{!threadId ? "请先选择对话。" : !connected ? "Companion 未连接。" : "尚未确认当前站点。"}</p>}
+    </> : <p style={{fontSize:12}}>{!threadId ? "请先选择对话。" : !connected ? "桌面端未连接。" : "尚未确认当前站点。"}</p>}
     <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
       <button type="button" disabled={!connected || !threadId || waiting} onClick={() => request(false)}>刷新站点状态</button>
       <button type="button" disabled={!connected || !threadId || !counter || counter.busy || waiting} onClick={() => request(true)}>重置当前对话此站点的失败计数</button>

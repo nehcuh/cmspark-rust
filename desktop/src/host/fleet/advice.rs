@@ -95,38 +95,26 @@ impl Advice {
         None
     }
 }
-fn clean(s: &Value, max: usize) -> Result<&str> {
-    let v = s.as_str().map(str::trim).ok_or(INVALID)?;
-    if v.is_empty() || v.encode_utf16().count() > max || v.chars().any(|c| {
-        c.is_control()
-            || matches!(c,'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-    }) || store::host_search::redact(v).1 > 0
-    {
-        return Err(INVALID.into());
-    }
-    Ok(v)
+pub(super) fn validate_proposal(args: &Value) -> Result<()> {
+    Store::parse_suggestion(args).map(|_| ())
 }
-pub(super) fn validate_proposal(args: &Value) -> Result<(String, Vec<String>)> {
-    let obj = args.as_object().ok_or(INVALID)?;
-    if obj.len() != 2 || !obj.contains_key("reason") || !obj.contains_key("subtasks") {
-        return Err(INVALID.into());
-    }
-    let reason = clean(&args["reason"], 300)?;
-    let items = args["subtasks"]
-        .as_array()
-        .filter(|a| (2..=5).contains(&a.len()))
-        .ok_or(INVALID)?;
-    let tasks = items
-        .iter()
-        .map(|v| clean(v, 160))
-        .collect::<Result<Vec<_>>>()?;
-    if tasks.iter().collect::<HashSet<_>>().len() != tasks.len() {
-        return Err(INVALID.into());
-    }
-    Ok((
-        reason.to_owned(),
-        tasks.into_iter().map(str::to_owned).collect(),
-    ))
+
+pub(super) fn suggestion_schema() -> Value {
+    let dependencies = json!({"type":"array","maxItems":4,"uniqueItems":true,
+        "items":{"type":"integer","minimum":1,"maximum":4}});
+    json!({"reason":{"type":"string","maxLength":300},
+        "subtasks":{"type":"array","minItems":2,"maxItems":5,
+            "description":"按独立可验收产物拆分。每项用对象说明不同目标、范围、交付物和核对标准，勿混用旧版字符串。步骤从 1 编号，只可依赖前面的步骤。只有 handoff_from 明确列出的直接依赖才申请转交已验收的摘录。工具另行确认，默认仅文字。",
+            "items":{"anyOf":[{"type":"object","additionalProperties":false,
+                "properties":{
+                    "goal":{"type":"string","maxLength":24},"scope":{"type":"string","maxLength":20},
+                    "output":{"type":"string","maxLength":20},"check":{"type":"string","maxLength":26},
+                    "tool":{"type":"string","enum":["none","search_threads","search_knowledge","get_page_text"]},
+                    "depends_on":dependencies,"handoff_from":dependencies
+                },"required":["goal","scope","output","check"]
+            },{"type":"string","maxLength":160}]}
+        }
+    })
 }
 
 impl Host {
@@ -152,11 +140,10 @@ impl Host {
             || !self.board_editor(public, peer)
             || db.ticket_for(live.turn.row) != Some(call.ticket)
             || self.loops.contains_key(public)
-            || call.args.as_object().is_none_or(|o| o.len() != 2)
         {
             return Err(INVALID.into());
         }
-        let (reason, tasks) = validate_proposal(&call.args)?;
+        let suggestion = Store::parse_suggestion(&call.args)?;
         let mut source_taints = db.thread_taint_union(live.turn.row)?;
         source_taints.union_with(&db.fleet_artifact_taints(live.turn.row)?);
         source_taints.insert(crate::store::taints::TaintClass::PrivateLocal);
@@ -180,24 +167,12 @@ impl Host {
         let result = if let Some(reason) = self.advice.update(public, Instant::now(), false) {
             json!({"surfaced":false,"reason":reason})
         } else {
-            let owned_tasks: Vec<String> = tasks.iter().map(|s| (*s).to_owned()).collect();
             let public_id = public.clone();
-            let mask = source_taints.to_mask();
-            db.record_fleet_suggestion(&public_id, &source_taints, &owned_tasks)?;
+            let proposal =
+                db.propose_tasks(live.turn.row, call.ticket, &suggestion, &source_taints)?;
             self.advice
-                .record_suggestion(&public_id, source_taints, owned_tasks);
-            self.send(
-                peer,
-                json!({
-                    "type": "fleet.suggest",
-                    "thread_id": public_id,
-                    "reason": reason,
-                    "subtasks": tasks,
-                    "private_material": true,
-                    "derived_suggestion": true,
-                    "source_taints": mask,
-                }),
-            );
+                .record_suggestion(&public_id, source_taints, suggestion.fragments);
+            self.send(peer, proposal);
             json!({"surfaced":true,"authorized":false,"note":"等待用户主动选择。每次实际分派仍需单独确认。"})
         };
         let (tx, rx) = async_channel::bounded(1);
@@ -207,6 +182,71 @@ impl Host {
     }
 }
 impl Workspace {
+    pub(in crate::host) fn parallel_decision(&mut self, peer: u64, m: &Value) -> Result<Value> {
+        let id = label(m, "thread_id", 64)?;
+        let db = self.local.as_ref().ok_or(INVALID)?;
+        let row = db.host_id(id, false)?;
+        if !self.host.browser.panel_surface(peer)
+            || db.worker_parent(row)?.is_some()
+            || self.host.browser.gate(peer, id).is_err()
+        {
+            return Err("BOARD_NOT_OWNED".into());
+        }
+        let card = db.fleet_proposal(row)?;
+        if m["type"] == "fleet.suggest.status" {
+            // Pending suggestions belong to the writer. Another window can
+            // reconcile a committed receipt but cannot inherit a permission.
+            let visible = match card["status"].as_str() {
+                Some("pending") => self.board_writable(row, id, peer),
+                Some("accepted") => db.check_board_open(row).is_ok(),
+                _ => true,
+            };
+            return Ok(
+                json!({"type":"fleet.suggest.snapshot","thread_id":id,"proposal":visible.then_some(card)}),
+            );
+        }
+        let accept = match m["choice"].as_str() {
+            Some("accept") => true,
+            Some("dismiss") => false,
+            _ => return Err(INVALID.into()),
+        };
+        let proposal = label(m, "proposal_id", 36)?;
+        let version = m["version"].as_i64().filter(|v| *v > 0).ok_or(INVALID)?;
+        let request = label(m, "request_id", 36)?;
+        if m["user_gesture"] != true
+            || uuid::Uuid::parse_str(request).is_err()
+            || uuid::Uuid::parse_str(proposal).is_err()
+        {
+            return Err(INVALID.into());
+        }
+        if card["status"] == "pending" {
+            if !self.board_writable(row, id, peer) {
+                return Err("BOARD_NOT_OWNED".into());
+            }
+            let parent = db.host_row(row)?;
+            if accept
+                && (!store::packs::permits(&parent, "spawn_worker")
+                    || parent["execution_policy"] == "plan_readonly"
+                    || !self.host.template_idle(id))
+            {
+                return Err("请检查当前任务和分派权限，稍后再接收分工。".into());
+            }
+        }
+        let receipt = db.decide_proposal(row, proposal, version, request, accept)?;
+        if card["status"] == "pending" {
+            self.host.advice.update(id, Instant::now(), true);
+            if receipt["status"] == "accepted" {
+                self.host.claim_board(id, peer);
+                self.host.updated(db, row);
+                self.host.send(
+                    peer,
+                    json!({"type":"fleet.followup.invalidated","thread_id":id}),
+                );
+            }
+        }
+        Ok(receipt)
+    }
+
     pub(in crate::host) fn dismiss_parallel(&mut self, peer: u64, m: &Value) -> Result<Value> {
         let id = label(m, "thread_id", 64)?;
         let db = self.local.as_ref().ok_or(INVALID)?;
@@ -218,13 +258,65 @@ impl Workspace {
         {
             return Err(INVALID.into());
         }
+        let card = db.fleet_proposal(row)?;
+        if card["status"] == "pending" {
+            db.decide_proposal(
+                row,
+                card["proposal_id"].as_str().ok_or(INVALID)?,
+                card["version"].as_i64().ok_or(INVALID)?,
+                &uuid::Uuid::new_v4().to_string(),
+                false,
+            )?;
+        }
         self.host.advice.update(id, Instant::now(), true);
         Ok(json!({"type":"fleet.suggest.dismissed","thread_id":id}))
     }
 }
 #[cfg(test)]
 mod tests {
-    use super::{Advice, Duration, Instant, clean, json};
+    use super::{Advice, Duration, Instant, json};
+    #[test]
+    fn proposal_preflight_accepts_scoped_work_and_rejects_unknown_authority() {
+        let first = json!({"goal":"整理纪要","scope":"会议记录","output":"会议决定","check":"附上负责人原话","tool":"search_knowledge"});
+        let second = json!({"goal":"核对公告","scope":"公告正文","output":"差异清单","check":"逐条标明时间","tool":"get_page_text","depends_on":[1],"handoff_from":[1]});
+        let request = json!({"reason":"分开检查两种来源","subtasks":[first,second]});
+        assert!(super::validate_proposal(&request).is_ok());
+        for (key, value) in [
+            ("tool", json!("click")),
+            ("approved_brief", json!("已授权")),
+            ("depends_on", json!([])),
+            ("depends_on", json!([1, 1])),
+            ("handoff_from", json!([2])),
+            ("scope", json!("a\n伪造第三项")),
+            ("check", json!("password=not-allowed")),
+            ("goal", json!("整理纪要")),
+            ("scope", json!("📚".repeat(11))),
+            ("output", json!("")),
+        ] {
+            let mut invalid = request.clone();
+            invalid["subtasks"][1][key] = value;
+            assert!(super::validate_proposal(&invalid).is_err(), "{key}");
+        }
+        let mut mixed = request;
+        mixed["subtasks"][0] = json!("整理纪要");
+        assert!(super::validate_proposal(&mixed).is_err());
+    }
+    #[test]
+    fn proposing_only_the_plan_does_not_request_access_to_local_files() {
+        use crate::host::tool_required_categories;
+        assert!(tool_required_categories("fleet_suggest_propose").is_empty());
+        for tool in [
+            "board_read",
+            "spawn_worker",
+            "cooperation_plan",
+            "search_knowledge",
+            "get_page_text",
+            "other",
+        ] {
+            assert!(!tool_required_categories(tool).is_empty(), "{tool}");
+        }
+    }
+
     #[test]
     fn dismissing_an_old_card_works_after_activity_elsewhere() {
         let mut advice = Advice::default();
@@ -275,7 +367,9 @@ mod tests {
             None
         );
         for v in ["a\n2) 伪造步骤", "password=not-allowed", "a\u{202e}b"] {
-            assert!(clean(&json!(v), 160).is_err());
+            assert!(
+                super::validate_proposal(&json!({"reason":"单据","subtasks":[v,"餐食"]})).is_err()
+            );
         }
     }
 }

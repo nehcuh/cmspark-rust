@@ -23,6 +23,40 @@ fn meeting(db: &Store) -> u64 {
 }
 
 #[gpui_kit::test]
+fn meeting_setup_reveals_the_editor_from_the_bottom_of_a_short_window(cx: &mut TestAppContext) {
+    let folder = crate::store::private_test_dir();
+    let db = Store::open(folder.path()).unwrap();
+    let first = meeting(&db);
+    for _ in 0..4 {
+        meeting(&db);
+    }
+    let (window, app) = fixture(cx, false);
+    cx.simulate_window_resize(window, size(px(1113.), px(761.)));
+    cx.update_window(window, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.local = Some(db);
+            s.page(Page::Meetings, w, cx);
+            s.reload_jobs(cx);
+        });
+        w.render_frame(cx);
+        app.read(cx).studio.meeting_scroll.scroll_to_bottom();
+        w.render_frame(cx);
+        w.click(("minutes-edit", first as usize), cx);
+        w.render_frame(cx);
+        assert!(w.find("minutes-save").visible());
+        w.click("minutes-cancel", cx);
+        w.render_frame(cx);
+        app.read(cx).studio.meeting_scroll.scroll_to_bottom();
+        w.render_frame(cx);
+        w.click("minutes-prepare", cx);
+        w.render_frame(cx);
+        assert!(w.find("minutes-keep").visible());
+        assert_eq!(app.read(cx).studio.meeting_scroll.offset().y, px(0.));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn minutes_picker_carries_only_explicitly_attached_material_to_consent(cx: &mut TestAppContext) {
     let folder = crate::store::private_test_dir();
     let db = Store::open(folder.path()).unwrap();
@@ -68,6 +102,10 @@ fn minutes_picker_carries_only_explicitly_attached_material_to_consent(cx: &mut 
             );
         }
         w.click("minutes-save", cx);
+        w.render_frame(cx);
+        assert!(app.read(cx).studio.minutes_setup.prepared.is_none());
+        assert!(app.read(cx).studio.minutes_setup.editing());
+        w.click("minutes-keep", cx);
         let s = app.read(cx);
         assert!(s.studio.minutes_setup.prepared.is_some(), "{}", s.notice);
         let untouched = s.local.as_ref().unwrap().minutes_context(first).unwrap();
@@ -167,7 +205,7 @@ fn minutes_refuse_credentials_before_persisting_and_cancellation_preserves_prepa
             e.template.update(cx, |v, cx| {
                 v.set_value("## fixture-connection-value", w, cx)
             });
-            s.save_minutes_setup(false, false, w, cx);
+            s.save_preparation(false, cx);
             assert_eq!(
                 s.local
                     .as_ref()
@@ -182,7 +220,18 @@ fn minutes_refuse_credentials_before_persisting_and_cancellation_preserves_prepa
             e.template.update(cx, |v, cx| v.set_value("## 结论", w, cx));
             e.reference
                 .update(cx, |v, cx| v.set_value("会前资料", w, cx));
-            s.save_minutes_setup(false, false, w, cx);
+            s.save_preparation(true, cx);
+            assert_eq!(
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .minutes_default()
+                    .unwrap()
+                    .template,
+                ""
+            );
+            assert!(s.studio.minutes_setup.editing());
+            s.save_preparation(false, cx);
             s.edit_minutes(Some(id), w, cx);
             s.apply_prepared(w, cx);
             s.studio

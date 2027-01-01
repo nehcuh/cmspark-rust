@@ -37,7 +37,9 @@ impl Assistant {
         if kind == MATERIAL && m["action"] == "list" {
             return Ok(Some(s.notes.materials()));
         }
-        if self.model.is_none() && !(local_edits && transcript::handles(kind)) {
+        let local_write = local_edits
+            && (transcript::handles(kind) || (kind == SET_REFERENCE && s.source().is_some()));
+        if self.model.is_none() && !local_write {
             return Err(DENY);
         }
         if kind == "meeting.translation.cancel" || (kind == LIVE && m["action"] == "cancel") {
@@ -93,7 +95,7 @@ impl Assistant {
                     })
                 })
             }
-            "meeting.set_reference" => {
+            SET_REFERENCE => {
                 only(
                     m,
                     &["reference_name", "reference_notes", "expected_revision"],
@@ -126,7 +128,7 @@ impl Assistant {
                     }
                     return Ok(Some(s.updated()));
                 }
-                self.launch("meeting.set_reference", &s.id, m, db, move |_, dir, _| {
+                self.launch_local(transcript::LANE, &s.id, m, db, move |dir, _| {
                     let file = stage(
                         dir,
                         Kind::Transcribe,

@@ -125,8 +125,20 @@ impl Mini {
         // Reading it never depends on deferred window cleanup or re-enters Mini.
         let presence = std::rc::Rc::new(std::cell::Cell::new(Presence::Open));
         self.palette.presence = presence.clone();
+        // Only expose readiness here. The preview independently verifies the
+        // selected destination again before each explicit send.
+        let has_local_model = !toast
+            && self
+                .workspace
+                .as_ref()
+                .and_then(|app| app.upgrade())
+                .is_some_and(|app| app.read(cx).local_mini_model("read-image").is_ok());
         let opened = cx.open_window(opts, move |w, cx| {
-            cx.new(|cx| Palette::new(owner, generation, presence, message, w, cx))
+            cx.new(|cx| {
+                let mut palette = Palette::new(owner, generation, presence, message, w, cx);
+                palette.has_local_model = has_local_model;
+                palette
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = opened.await;
@@ -194,6 +206,7 @@ enum Choice {
     Shot(Shot),
 }
 pub(super) struct Palette {
+    has_local_model: bool,
     owner: WindowHandle<Mini>,
     generation: u64,
     focus: FocusHandle,
@@ -215,6 +228,10 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> Self {
         w.set_window_title("CMspark Actions");
+        #[cfg(windows)]
+        if message.is_none() {
+            crate::menu::interactive_panel(w);
+        }
         #[cfg(target_os = "macos")]
         if !cfg!(any(test, feature = "snapshot"))
             && let Some(panel) = super::native_panel(w)
@@ -284,6 +301,7 @@ impl Palette {
         })
         .detach();
         Self {
+            has_local_model: false,
             owner,
             generation,
             focus,
@@ -300,7 +318,13 @@ impl Palette {
     fn normal_head(&self, head: gpui_kit::Div, cx: &Context<Self>) -> gpui_kit::Div {
         let t = cx.theme();
         head.child(div().flex_1().child(if self.screen {
-            "截图工具"
+            if cfg!(target_os = "macos") {
+                "截图工具"
+            } else if self.has_local_model {
+                "识字 · 已选本机模型"
+            } else {
+                "识字 · 缺本机模型"
+            }
         } else {
             "CMspark"
         }))
@@ -410,6 +434,16 @@ impl Render for Palette {
             )
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 s.interacted = true;
+                if s.message.is_none() && e.keystroke.modifiers == Default::default() {
+                    match e.keystroke.key.as_str() {
+                        "s" if !s.screen => {
+                            s.screen = true;
+                            cx.notify();
+                        }
+                        "o" if s.screen => s.choose(Choice::Shot(Shot::Ocr), w, cx),
+                        _ => {}
+                    }
+                }
                 if e.keystroke.key == "escape" {
                     if s.screen {
                         s.screen = false;
@@ -494,7 +528,11 @@ impl Render for Palette {
                 row()
                     .child(tile(
                         "mini-ocr",
-                        "识别文字",
+                        if cfg!(target_os = "macos") {
+                            "系统识字"
+                        } else {
+                            "识字需图片模型"
+                        },
                         "scan-text",
                         0x287c9d,
                         Choice::Shot(Shot::Ocr),

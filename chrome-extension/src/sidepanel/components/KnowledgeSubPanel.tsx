@@ -3,6 +3,9 @@
 import { DOCUMENT_ACCEPT } from "../../shared/file-formats"
 import { useState, useRef, useEffect, useMemo } from "react"
 import { useSiteGroups } from "../hooks/useSiteGroups"
+import { taskSelection } from "../utils/task-scope"
+import { compareMaterialCopy, type Source } from "../utils/material-check"
+import { openMaterialPanel } from "./MaterialCheckCard"
 import { useAgentStore } from "../store/agentStore"
 import { tokens } from "../ui/tokens"
 import { SectionHeader } from "../ui/SectionHeader"
@@ -17,6 +20,7 @@ import {
   newKnowledgePreviewRequestId,
 } from "../utils/knowledge-preview"
 import { knowledgeImportSelectionCopy } from "../utils/knowledge-import-copy"
+import { filePreview } from "./knowledge-file-batch"
 import {
   buildKnowledgeFolderTree,
   filterKnowledgeDocs,
@@ -46,6 +50,7 @@ export function KnowledgeSubPanel() {
   const [manageMode, setManageMode] = useState(false)
   const [selectedForDelete, setSelectedForDelete] = useState<Set<string>>(new Set())
   const [focusId, setFocusId] = useState<string | null>(null)
+  const [evidence, setEvidence] = useState<Source>()
   /** #274: 视图切换 站点|文件夹（默认文件夹 — 用户要的组织维度）。 */
   const [viewMode, setViewMode] = useState<"folder" | "site">("folder")
   /** #274: 手风琴展开状态（文件夹路径集合）。 */
@@ -76,8 +81,9 @@ export function KnowledgeSubPanel() {
 
   useEffect(() => {
     const onFocus = (e: Event) => {
-      const id = (e as CustomEvent<{ id?: string }>).detail?.id
+      const { id, evidence } = (e as CustomEvent<{ id?: string; evidence?: Source }>).detail || {}
       if (!id) return
+      setEvidence(evidence?.id === id ? evidence : undefined)
       setQuery("")
       setFocusId(id)
       chrome.runtime.sendMessage({ type: "knowledge.get", id })
@@ -200,8 +206,7 @@ export function KnowledgeSubPanel() {
     dispatch({ type: "SET_KNOWLEDGE_SELECTION_MODE", mode })
     if (state.activeThreadId) {
       chrome.runtime.sendMessage({
-        type: "thread.update",
-        threadId: state.activeThreadId,
+        ...taskSelection(state),
         updates: { knowledge_selection_mode: mode },
       })
     }
@@ -243,6 +248,7 @@ export function KnowledgeSubPanel() {
   }
 
   const openDoc = (id: string) => {
+    setEvidence(undefined)
     setFocusId(id)
     chrome.runtime.sendMessage({ type: "knowledge.get", id })
   }
@@ -319,7 +325,7 @@ export function KnowledgeSubPanel() {
       if (total > HARD_REFUSE_LIMIT) {
         showStatus(
           `⚠ 选中 ${total} 个文件，超过 ${HARD_REFUSE_LIMIT} 上限。` +
-          ` 导入整个文件夹请改用「导入文件夹」按钮——那套走 Companion 原生 picker，可处理 200 篇笔记。`
+          " 请分批选择，或用「导入文件夹」一次导入最多 200 篇。"
         )
         return
       }
@@ -345,95 +351,21 @@ export function KnowledgeSubPanel() {
       })
 
       // #285: all-oversized must not say "已选 0 个请确认第一篇".
-      showStatus(state.nativeDocuments && oversized.length
+      const unsupported = total - candidates.length
+      const selection = state.nativeDocuments && oversized.length
         ? `跳过 ${oversized.length} 个超过 512 KiB 的文本文件，剩余 ${list.length} 个。`
-        : knowledgeImportSelectionCopy(list.length, oversized))
+        : knowledgeImportSelectionCopy(list.length, oversized)
+      showStatus(unsupported ? `${selection} 跳过 ${unsupported} 个隐藏或不支持的文件。` : selection)
       if (list.length === 0) return
 
-      // Sequential import (not concurrent) — concurrent FileReader on many
-      // files spikes MV3 service-worker memory. Sequential keeps peak memory
-      // flat. Each read starts only after the previous base64 was handed off.
-      const queue = [...list]
-      let imported = 0
-      let failed = 0
-      const processNext = (): void => {
-        const file = queue.shift()
-        if (!file) {
-          const done: string[] = [`完成：导入 ${imported}`]
-          if (failed > 0) done.push(`失败 ${failed}`)
-          if (oversized.length > 0) done.push(`跳过 ${oversized.length}`)
-          showStatus(done.join(" · "))
-          return
-        }
-        const reader = new FileReader()
-        reader.onload = () => {
-          try {
-            // Same encoding as composer attachments (App.tsx readFileAsBase64):
-            // FileReader.readAsDataURL of the whole file. Do NOT concatenate
-            // per-chunk btoa — CHUNK=0x8000 is not a multiple of 3, so each
-            // chunk is padded and the joined string is not valid PDF bytes
-            // (companion pdf-parse: "Invalid PDF structure").
-            const dataUrl = typeof reader.result === "string" ? reader.result : ""
-            const base64 = dataUrl.split(",")[1] || ""
-            // #270: correlate the preview request with a unique id so the
-            // companion reply/error routes back to THIS modal, and surface a
-            // background send failure ({ok:false}) instead of spinning forever.
-            const requestId = newKnowledgePreviewRequestId()
-            dispatch({
-              type: "SET_KNOWLEDGE_PREVIEW",
-              pendingId: requestId,
-              preview: {
-                title: file.name.replace(/\.[^.]+$/, ""),
-                description: "",
-                preview: "正在解析…",
-                char_count: 0,
-                payload: { file: { name: file.name, content: base64 } },
-              },
-            })
-            chrome.runtime.sendMessage({
-              type: "knowledge.preview",
-              user_gesture: true,
-              id: requestId,
-              file: { name: file.name, content: base64 },
-            }).then((resp: unknown) => {
-              const failure = knowledgePreviewSendFailureText(resp)
-              if (failure) {
-                dispatch({
-                  type: "SET_KNOWLEDGE_PREVIEW",
-                  replyId: requestId,
-                  preview: { preview: `预览失败：${failure}` },
-                })
-              }
-            }).catch(() => {
-              dispatch({
-                type: "SET_KNOWLEDGE_PREVIEW",
-                replyId: requestId,
-                preview: { preview: "预览失败：扩展后台未响应，请重载扩展后重试" },
-              })
-            })
-            imported += 1
-            queue.length = 0
-          } catch (err) {
-            console.error("[KnowledgeSubPanel] import failed for", file.name, err)
-            failed += 1
-          }
-          processNext()
-        }
-        reader.onerror = () => {
-          console.error("[KnowledgeSubPanel] FileReader error for", file.name, reader.error)
-          failed += 1
-          processNext()
-        }
-        reader.readAsDataURL(file)
-      }
-      processNext()
+      dispatch(filePreview(list))
     } catch (err) {
       // Last-resort safety net — any unexpected throw above must not crash the
       // panel. Surface a short status and redirect to the safe folder-import path.
       console.error("[KnowledgeSubPanel] handleImportFiles top-level error:", err)
       showStatus(state.nativeDocuments
         ? "请使用 512 KiB 以内的 TXT 或 Markdown。PDF 或 Office 文档请在桌面选择。"
-        : "导入失败：文件可能过大或格式不支持。超过 6MB 请改用「导入大文件」（Companion 原生选择，最大 10MB）。")
+        : "导入失败：文件可能过大或格式不支持。超过 6MB 请改用「导入大文件」（桌面端原生选择，最大 10MB）。")
     }
   }
 
@@ -637,8 +569,7 @@ export function KnowledgeSubPanel() {
               dispatch({ type: "TOGGLE_KNOWLEDGE", knowledgeId: pin })
               if (state.activeThreadId) {
                 chrome.runtime.sendMessage({
-                  type: "thread.update",
-                  threadId: state.activeThreadId,
+                  ...taskSelection(state),
                   updates: { active_knowledge_ids: activeKnowledgeIds },
                 })
               }
@@ -1026,14 +957,14 @@ export function KnowledgeSubPanel() {
         <button
           style={styles.toolbarBtn}
           onClick={handleLargeFilePick}
-          title={state.nativeDocuments ? "使用桌面选择器解析单个 PDF、DOCX、XLSX、PPTX、OpenDocument 或文本文件，文件最大 10 MiB，正文最大 128 KiB" : "通过 Companion 原生选择器导入单个大文件（不经浏览器，最大 10MB）"}
+          title={state.nativeDocuments ? "使用桌面选择器解析单个 PDF、DOCX、XLSX、PPTX、OpenDocument 或文本文件，文件最大 10 MiB，正文最大 128 KiB" : "通过桌面端原生选择器导入单个大文件（不经浏览器，最大 10MB）"}
         >
           {state.nativeDocuments ? "PDF / Office" : "导入大文件"}
         </button>
         <button
           style={styles.toolbarBtn}
           onClick={handleFolderPick}
-          title={state.nativeDocuments ? "从本机目录扫描最多 200 篇文档，原文件合计 32 MiB，解析正文每篇 128 KiB。扫描后在桌面确认。" : "通过 Companion 原生选择器导入整个文件夹（支持 Obsidian / iCloud vault，最多 200 篇笔记，每篇 ≤10MB）"}
+          title={state.nativeDocuments ? "从本机目录扫描最多 200 篇文档，原文件合计 32 MiB，解析正文每篇 128 KiB。扫描后在桌面确认。" : "通过桌面端原生选择器导入整个文件夹（支持 Obsidian / iCloud vault，最多 200 篇笔记，每篇 ≤10MB）"}
         >
           导入文件夹
         </button>
@@ -1237,12 +1168,12 @@ export function KnowledgeSubPanel() {
       {state.knowledgeDocs.length > 0 && filteredDocs.length === 0 && (
         <div style={styles.emptyText}>无匹配「{query}」的知识</div>
       )}
-      <KnowledgeReaderSheet />
+      <KnowledgeReaderSheet evidence={evidence} />
     </div>
   )
 }
 
-function KnowledgeReaderSheet() {
+function KnowledgeReaderSheet({ evidence }: { evidence?: Source }) {
   const { state, dispatch } = useAgentStore()
   const doc = state.knowledgeViewer
   const suggest = state.knowledgeSuggest
@@ -1250,6 +1181,16 @@ function KnowledgeReaderSheet() {
   const [description, setDescription] = useState("")
   const [tags, setTags] = useState("")
   const [body, setBody] = useState("")
+  const source = evidence && evidence.id === (doc?.id || doc?.name) ? evidence : undefined
+  const [comparison, setComparison] = useState<{ source: Source; body: string; matches: boolean }>()
+  useEffect(() => {
+    if (!source || !doc || doc.truncated) return
+    let active = true
+    compareMaterialCopy(source, body).catch(() => false).then(matches => {
+      if (active) setComparison({ source, body, matches })
+    })
+    return () => { active = false }
+  }, [source, doc, body])
   // #272 user-dirty: 建议说明/标签 fills only fields the user hasn't edited.
   const dirtyRef = useRef<{ description: boolean; tags: boolean }>({ description: false, tags: false })
   // N5/F1: 「AI 建议」 badge lights only for fields the suggestion actually wrote.
@@ -1302,7 +1243,7 @@ function KnowledgeReaderSheet() {
   }, [suggestPending, dispatch])
   if (!doc) return null
   const tooBigToExport = doc.truncated || doc.char_count > 512 * 1024
-  const readOnly = !!doc.builtin
+  const readOnly = !!doc.builtin || !!source
   return (
     <div
       role="dialog"
@@ -1330,6 +1271,16 @@ function KnowledgeReaderSheet() {
         }}
         onClick={(e) => e.stopPropagation()}
       >
+        {source && <div style={{ padding: 10, fontSize: 13, background: tokens.bgMuted, overflowWrap: "anywhere" }}>
+          <strong>核对时的原件版本 {source.revision}{source.tested && " · 测试构建 " + source.tested}</strong>
+          <div role="status">{doc.truncated ? "原件显示不全，无法比对。" :
+            comparison?.source !== source || comparison.body !== body ? "正在核对原件…" :
+            comparison.matches ? "读取时正文与核对记录一致。" : "当前正文与核对记录不一致或无法比对，请重新核对。"}</div>
+          <button type="button" onClick={() => {
+            dispatch({ type: "SET_KNOWLEDGE_VIEWER", doc: null })
+            openMaterialPanel("board")
+          }}>返回任务板</button>
+        </div>}
         <strong style={{ fontSize: 13 }}>正文</strong>
         <label style={{ display: "block", fontSize: 11, marginTop: 8 }}>标题</label>
         <input value={title} disabled={readOnly} onChange={(e) => setTitle(e.target.value)} style={{ width: "100%", fontSize: 12, padding: 6 }} />

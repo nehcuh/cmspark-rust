@@ -33,7 +33,7 @@ export function saveThreadMetadata(threadId: string, updates: { user_tags: strin
         const actualTags = threadTags({ user_tags: message.thread.user_tags }).sort()
         const wantedTags = threadTags({ user_tags: updates.user_tags }).sort()
         if (JSON.stringify(actualTags) !== JSON.stringify(wantedTags) || (message.thread.topic_folder || null) !== updates.topic_folder) {
-          finish(new Error("服务端未确认所提交的分类，请确认 Companion 已更新后重试"))
+          finish(new Error("服务端未确认所提交的分类，请确认桌面端已更新后重试"))
         } else finish(undefined, message.thread)
       }
       else if (message.type === "error") finish(new Error(message.error || "保存失败"))

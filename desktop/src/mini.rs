@@ -1,5 +1,5 @@
 //! Mini owns only its gesture and transient palette. Workspace owns user actions.
-use crate::Event;
+use crate::{Event, Workspace};
 use std::time::Duration;
 mod actions;
 #[cfg(feature = "snapshot")]
@@ -133,6 +133,7 @@ fn present(window: &mut Window) -> Option<()> {
 pub fn open(
     cat: Arc<RenderImage>,
     tx: Sender<Event>,
+    workspace: Option<gpui_kit::WeakEntity<Workspace>>,
     cx: &mut App,
 ) -> Task<Result<AnyWindowHandle, String>> {
     let Some(display) = cx.primary_display() else {
@@ -140,7 +141,13 @@ pub fn open(
     };
     let opened = cx.open_window(
         options(display.visible_bounds(), display.id()),
-        move |w, cx| cx.new(|cx| Mini::new(cat, tx, w, cx)),
+        move |w, cx| {
+            cx.new(|cx| {
+                let mut mini = Mini::new(cat, tx, w, cx);
+                mini.workspace = workspace;
+                mini
+            })
+        },
     );
     cx.spawn(async move |cx| {
         let handle: AnyWindowHandle = opened.await.map_err(|_| OPEN_ERROR)?.into();
@@ -202,6 +209,8 @@ impl Press {
 }
 
 struct Mini {
+    #[cfg(windows)]
+    keyboard: Option<gpui_kit::FocusHandle>,
     cat: Arc<RenderImage>,
     tx: Sender<Event>,
     press: Press,
@@ -210,6 +219,7 @@ struct Mini {
     closing: bool,
     window: AnyWindowHandle,
     palette: actions::State,
+    workspace: Option<gpui_kit::WeakEntity<Workspace>>,
     hold: Option<Task<()>>,
     dismiss_on_release: bool,
 }
@@ -221,11 +231,22 @@ impl Mini {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        w.set_window_title("CMspark Mini");
+        #[cfg(windows)]
+        cx.observe_window_activation(w, |s, w, cx| {
+            if !w.is_window_active() && s.keyboard.take().is_some() {
+                crate::menu::nonactivating(w);
+                cx.notify();
+            }
+        })
+        .detach();
         cx.on_release(|s, cx| {
             s.palette.close(cx);
         })
         .detach();
         Self {
+            #[cfg(windows)]
+            keyboard: None,
             cat,
             tx,
             press: Press::default(),
@@ -234,6 +255,7 @@ impl Mini {
             drag: None,
             closing: false,
             palette: Default::default(),
+            workspace: None,
             hold: None,
             dismiss_on_release: false,
         }
@@ -344,8 +366,24 @@ impl Mini {
 
 impl Render for Mini {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("mini")
+        let cat = div();
+        #[cfg(windows)]
+        let cat = if let Some(focus) = &self.keyboard {
+            cat.track_focus(focus)
+                .rounded_full()
+                .bg(gpui_kit::rgb(0xddeaff))
+                .on_key_down(cx.listener(|s, event: &gpui_kit::KeyDownEvent, w, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" | "space" if !s.closing => s.toggle_palette(w, cx),
+                        "escape" => s.send(Action::Workspace, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+        } else {
+            cat
+        };
+        cat.id("mini")
             .test_support()
             .size_full()
             .cursor_pointer()
@@ -384,6 +422,26 @@ impl Render for Mini {
 }
 
 impl crate::Workspace {
+    #[cfg(windows)]
+    pub(crate) fn focus_mini(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self.studio.mini.and_then(|h| h.downcast::<Mini>()) else {
+            return;
+        };
+        // Opening the palette reads the workspace. Release our mutable borrow
+        // before activating the floating window.
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |s, w, cx| {
+                if s.closing || crate::menu::interactive_panel(w).is_none() {
+                    return;
+                }
+                let focus = cx.focus_handle();
+                focus.focus(w, cx);
+                s.keyboard = Some(focus);
+                w.activate_window();
+                cx.notify();
+            });
+        });
+    }
     pub(crate) fn remember_mini(&mut self, visible: bool) {
         let value = if visible { "1" } else { "0" };
         if let Some(db) = &self.local

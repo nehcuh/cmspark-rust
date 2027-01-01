@@ -328,6 +328,7 @@ export function PacksPanel() {
   }
 
   const activeThread = state.threads?.find(t => t.id === state.activeThreadId)
+  const packScope = activeThread?.fleet_after_run_id ? { fleet_after_run_id: activeThread.fleet_after_run_id } : {}
   const workspaceRoot = activeThread?.workspace_root
   const activePackId = activeThread?.mission_pack_id || null
   const activePack = packs.find(p => p.id === activePackId)
@@ -916,6 +917,7 @@ export function PacksPanel() {
     }
     sendAction({
       type: "pack.apply",
+      ...packScope,
       pack_id: confirmPack.id,
       ...(confirmPack.pack_revision ? { pack_revision: confirmPack.pack_revision } : {}),
       thread_id: state.activeThreadId,
@@ -952,6 +954,7 @@ export function PacksPanel() {
     }
     sendAction({
       type: "pack.apply",
+      ...packScope,
       pack_id: trustConflict.packId,
       thread_id: trustConflict.threadId,
       user_gesture: true,
@@ -970,6 +973,7 @@ export function PacksPanel() {
     setBusy("unapply")
     sendAction({
       type: "pack.unapply",
+      ...packScope,
       thread_id: state.activeThreadId,
       user_gesture: true,
     })
@@ -1472,6 +1476,7 @@ export function PacksPanel() {
         ? { source_thread_ids: editor.source_thread_ids }
         : {}),
       apply_thread_id: andApply ? state.activeThreadId || undefined : undefined,
+      ...(andApply ? packScope : {}),
       ...(phraseForApply ? { confirmation_phrase: phraseForApply } : {}),
     })
     setEditorTrustPhrase("")
@@ -2312,7 +2317,7 @@ export function PacksPanel() {
             )}
             <label style={{ ...styles.fieldLabel, color: tokens.warning }}>Trust（应用场景时写全局配置 · 选项 B）</label>
             <div style={{ ...styles.hint, marginBottom: 4 }}>
-              仅「我的」场景。应用时<strong>持久写入</strong> Companion 配置（auto_approve_*）；
+              仅「我的」场景。应用时<strong>持久写入</strong> 桌面端配置（auto_approve_*）；
               退出场景会尝试恢复。
               <strong> Trust skip_l2 / 三旗 ≠ 无人值守武装</strong>——不能替代设置里的值守短语与双勾选。
             </div>

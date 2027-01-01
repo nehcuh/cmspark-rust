@@ -33,6 +33,29 @@ test("a stale claim does not present an active worker as completed or ready for 
   assert.ok(items.every(item => !item.done))
 })
 
+test("only the failed step with fresh dispatch permission gets a retry hint", () => {
+  const step = { status: "open", description: "核对", runtime_status: "interrupted", next_action: "spawn_worker_after_confirmation" }
+  const intents = [
+    { ...step, id: "A", status: "done" },
+    { ...step, id: "B", next_action: "add_test_records" },
+    { ...step, id: "C", next_action: "recheck_materials" },
+    { ...step, id: "D", depends_on_intent_ids: ["B"] },
+    { ...step, id: "E", next_action: "resolve_blocker_or_wait" },
+    { ...step, id: "F", runtime_status: "running" },
+    { ...step, id: "G", runtime_status: "awaiting_collection" },
+    { ...step, id: "H", runtime_status: "failed" },
+    { ...step, id: "I" },
+  ]
+  const tasks = readBoardView({ status: "open", intents })!.tasks
+  assert.deepEqual(tasks.filter(t => t.retryable).map(t => t.id), ["H", "I"])
+  assert.deepEqual(tasks.map(t => t.label), ["已完成", "待补测试记录", "需重新核对材料", "等待第 2 步",
+    "已中断", "进行中", "待读取结果", "执行失败", "已中断"])
+  for (const board of [{ status: "abandoned" }, { status: "completed" }, { status: "open", material_check: {} },
+    { status: "open", material_check: { status: "stale_input", target: "r2", stale_tasks: ["A"], release_approved: false } }]) {
+    assert.ok(readBoardView({ ...board, intents })!.tasks.every(t => !t.ready && !t.retryable))
+  }
+})
+
 test("empty and corrupt board replies cannot be confused with a writable snapshot", () => {
   assert.equal(readBoardView(null), null)
   for (const raw of [{}, { status: "wrong" }, { status: "open", facts: {} },

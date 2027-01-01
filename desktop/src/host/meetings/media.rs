@@ -463,6 +463,9 @@ impl Workspace {
         {
             self.host.meetings.media.allowed = !wave;
             self.host.meetings.media.wave_allowed = wave;
+            if let Some(peer) = self.meeting_peer() {
+                self.send_asr_state(peer);
+            }
             self.notice.clear();
         } else {
             self.notice = "请在本次转写授权就绪后、开始录制前选择允许保留的录制类型。".into();

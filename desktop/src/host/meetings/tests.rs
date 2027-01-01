@@ -328,3 +328,63 @@ fn a_text_grant_cannot_start_a_capture_or_rebind_to_another_connection() {
     state.disconnect(1);
     assert!(!state.granted());
 }
+
+#[gpui_kit::test]
+fn preparation_navigation_never_grants_capture_and_status_is_scoped(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::{host::wire::fixture::paired, store::private_test_dir};
+    use gpui_kit::AppContext;
+    let dir = private_test_dir();
+    let (server, _socket, peer, _rx) = paired(dir.path(), false);
+    let (window, app) = crate::tests::fixture(cx, false);
+    cx.update_window(window, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.host.server = Some(server);
+            s.host.peers.insert(peer);
+            s.host.browser.connect(peer, "panel", "test");
+            let open =
+                json!({"type":"meeting.preparation.open","id":"prep","v":1,"user_gesture":true});
+            for (field, value) in [
+                ("user_gesture", json!(false)),
+                ("save_recording", json!(true)),
+                ("grouping", json!(true)),
+            ] {
+                let mut bad = open.clone();
+                bad[field] = value;
+                assert!(s.host_route(peer, &bad, w, cx).is_err());
+                assert!(s.page == crate::Page::Chat);
+            }
+            s.host_route(peer, &open, w, cx).unwrap();
+            assert!(s.page == crate::Page::Meetings);
+            assert!(!s.host.meetings.granted());
+            assert_eq!(s.meeting_preparation(peer)["stage"], "missing");
+            let mut state = armed();
+            state.grant.as_mut().unwrap().peer = peer;
+            let session = state
+                .request(
+                    peer,
+                    &json!({"v":1,"type":"meeting.create","title":"private title"}),
+                    s.local.as_ref().unwrap(),
+                )
+                .unwrap();
+            s.host.meetings = state;
+            let ready = s.meeting_preparation(peer);
+            assert_eq!(ready["stage"], "live");
+            assert_eq!(ready["media"], "none");
+            assert_eq!(ready["grouping"], "off");
+            assert_eq!(ready["edits"], "after");
+            assert_eq!(ready["meeting_id"], session["meeting"]["id"]);
+            assert!(!ready.to_string().contains("private title"));
+            assert_eq!(s.meeting_preparation(peer + 1), json!({"stage":"busy"}));
+            s.approve_meeting_wave(cx);
+            let audio = s.meeting_preparation(peer);
+            assert_eq!(audio["media"], "wave");
+            assert_eq!(audio["grouping"], "off");
+            assert_eq!(audio["edits"], "after");
+            s.revoke_meeting(cx);
+            assert_eq!(s.meeting_preparation(peer)["stage"], "missing");
+        })
+    })
+    .unwrap();
+}

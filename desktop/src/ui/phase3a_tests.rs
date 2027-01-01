@@ -408,6 +408,243 @@ fn open_sized_workspace(
 }
 
 #[gpui_kit::test]
+fn collaboration_steps_and_receipts_use_the_actual_actions_in_both_views(cx: &mut TestAppContext) {
+    let (win, app) = open_sized_workspace(cx, px(1120.), px(780.));
+    cx.update_window(win, |_, w, cx| {
+        // A side panel may offer Chrome tools even when no page was touched.
+        let (task_id, steps, receipts) = app.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            let req = db.begin("核对协作材料", false).unwrap();
+            db.delta(req.ticket, "本轮已核对指定资料。");
+            db.finish(req.ticket, Ok(())).unwrap();
+            let thread = db.selected_public_id_cached().unwrap().to_owned();
+            let message = db.lines.last().unwrap().id;
+            let task = s.host.coordinator.start_task(
+                &thread,
+                ResearchSurface::Main,
+                TaskMode::Auto,
+                TrustDomain::LoggedInChrome,
+                &TaintSet::public(),
+                None,
+            );
+            s.host.bind_coordinator_task_for_message(
+                req.ticket,
+                &thread,
+                Some(message),
+                task.task_id.clone(),
+            );
+            let mut steps = vec![];
+            let mut receipts = vec![];
+            for tool in [
+                "fleet_suggest_propose",
+                "cooperation_plan",
+                "board_claim_intent",
+            ] {
+                let step = s
+                    .host
+                    .coordinator
+                    .begin_step(&task.task_id, tool, tool, None)
+                    .unwrap();
+                s.host.coordinator.complete_step(
+                    &task.task_id,
+                    step,
+                    VerificationState::Verified,
+                    330,
+                    None,
+                );
+                let receipt = s
+                    .host
+                    .coordinator
+                    .record_evidence(
+                        &task.task_id,
+                        TrustDomain::LocalTools,
+                        tool,
+                        &format!("local-tool/{tool}"),
+                        tool,
+                        &format!("工具 {tool} 执行已核验"),
+                        VerificationState::Verified,
+                        None,
+                        TaintSet::public(),
+                    )
+                    .unwrap();
+                steps.push(step);
+                receipts.push(receipt.id);
+            }
+            s.refresh(cx);
+            s.sync_list(true, cx);
+            cx.notify();
+            (task.task_id, steps, receipts)
+        });
+        w.render_frame(cx);
+        assert_eq!(
+            w.find("inline-timeline-open-drawer").label(),
+            Some("协作记录")
+        );
+        assert_eq!(w.find("evidence-drawer-heading").label(), Some("协作记录"));
+        for (idx, caption) in ["建议任务分工", "核对协作计划", "领取并启动子任务"]
+            .into_iter()
+            .enumerate()
+        {
+            for place in ["inline", "drawer"] {
+                assert_eq!(
+                    w.find(gpui_kit::SharedString::from(format!(
+                        "{place}-step-{}",
+                        steps[idx]
+                    )))
+                    .label(),
+                    Some(caption)
+                );
+            }
+            assert_eq!(
+                w.find(gpui_kit::SharedString::from(format!(
+                    "receipt-title-{}",
+                    receipts[idx]
+                )))
+                .label(),
+                Some(caption)
+            );
+        }
+        w.click("evidence-drawer-close", cx);
+        w.render_frame(cx);
+        w.click("inline-timeline-open-drawer", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("evidence-drawer-heading").label(), Some("协作记录"));
+        // The same turn can later acquire a real browser source.
+        app.update(cx, |s, cx| {
+            s.host
+                .coordinator
+                .begin_step(&task_id, "get_page_text", "get_page_text", None);
+            s.host.coordinator.record_evidence(
+                &task_id,
+                TrustDomain::LoggedInChrome,
+                "get_page_text",
+                "https://example.org/reference",
+                "公告",
+                "已读取的摘录",
+                VerificationState::Verified,
+                None,
+                TaintSet::public(),
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(w.find("evidence-drawer-heading").label(), Some("任务记录"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn public_query_status_matches_the_read_receipt_and_links(cx: &mut TestAppContext) {
+    use crate::host::coordinator::TaskStatus;
+
+    for (prompt, read, receipt, expected) in [
+        ("你好", false, None, None),
+        (
+            "请联网查公开资料",
+            false,
+            Some("本轮没有已核实的网页正文"),
+            Some("未核实网页正文"),
+        ),
+        (
+            "请联网查公开资料",
+            true,
+            Some("本轮已读 2 个公开来源"),
+            Some("已完成"),
+        ),
+    ] {
+        let (win, app) = open_sized_workspace(cx, px(1120.), px(780.));
+        cx.update_window(win, |_, w, cx| {
+            let ids = app.update(cx, |s, cx| {
+                let db = s.local.as_mut().unwrap();
+                s.host.task_mode = TaskMode::Auto;
+                let req = db.begin_public_research(prompt).unwrap();
+                s.host
+                    .remember_public_route(db, req.ticket, ResearchSurface::Main, None);
+                db.delta(req.ticket, "同一条模型回复");
+                db.finish(req.ticket, Ok(())).unwrap();
+                let thread = db.selected_public_id_cached().unwrap().to_owned();
+                let message = db.lines.last().unwrap().id;
+                let task = s.host.coordinator.start_task(
+                    &thread,
+                    ResearchSurface::Main,
+                    TaskMode::Auto,
+                    TrustDomain::PublicResearch,
+                    &TaintSet::public(),
+                    None,
+                );
+                s.host.bind_coordinator_task_for_message(
+                    req.ticket,
+                    &thread,
+                    Some(message),
+                    task.task_id.clone(),
+                );
+                let coord = &s.host.coordinator;
+                if expected.is_some() {
+                    let step = coord
+                        .begin_step(&task.task_id, "web_search", "搜索公开资料", None)
+                        .unwrap();
+                    coord.complete_step(&task.task_id, step, VerificationState::Observed, 5, None);
+                }
+                let mut ids = vec![];
+                if read {
+                    for url in [
+                        "https://example.org/news",
+                        "https://example.org/[redacted]/index",
+                    ] {
+                        let entry = coord
+                            .record_evidence(
+                                &task.task_id,
+                                TrustDomain::PublicResearch,
+                                "web_read",
+                                url,
+                                "来源",
+                                "合成正文",
+                                VerificationState::Verified,
+                                None,
+                                TaintSet::public(),
+                            )
+                            .unwrap();
+                        ids.push(entry.id as usize);
+                    }
+                }
+                coord.finish_task(&task.task_id, TaskStatus::Completed, "同一条模型回复");
+                assert_eq!(
+                    s.host
+                        .public_receipt(&thread, Some(message), None)
+                        .as_deref(),
+                    receipt
+                );
+                s.refresh(cx);
+                s.sync_list(true, cx);
+                cx.notify();
+                ids
+            });
+            w.render_frame(cx);
+            let Some(label) = expected else {
+                assert!(w.try_find("inline-tool-timeline").is_none());
+                return;
+            };
+            assert!(
+                w.find("inline-tool-timeline")
+                    .label()
+                    .unwrap()
+                    .contains(label)
+            );
+            if w.try_find("evidence-drawer-status").is_none() {
+                w.click("inline-timeline-open-drawer", cx);
+                w.render_frame(cx);
+            }
+            assert_eq!(w.find("evidence-drawer-status").label(), Some(label));
+            if read {
+                assert!(w.try_find(("open-evidence-url", ids[0])).is_some());
+                assert!(w.try_find(("open-evidence-url", ids[1])).is_none());
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn phase3a_responsive_evidence_drawer_inline_timeline_and_focus_return(cx: &mut TestAppContext) {
     // 1. Medium viewport (960x700): opening 320px Evidence Drawer auto-collapses left sidebar
     // so reading width stays >= 460px (`DESIGN.md:128`).
@@ -479,6 +716,10 @@ fn phase3a_responsive_evidence_drawer_inline_timeline_and_focus_return(cx: &mut 
         assert!(w.find("inline-outcome-unknown-notice").visible());
         // Right Evidence Drawer auto-opened + displays OutcomeUnknown warning!
         let drawer_bounds = w.find("browser-evidence-drawer").bounds();
+        assert_eq!(
+            w.find("evidence-drawer-heading").label(),
+            Some("网页任务证据")
+        );
         assert!(drawer_bounds.size.width >= px(318.) && drawer_bounds.size.width <= px(322.));
         assert!(w.find("drawer-outcome-unknown-banner").visible());
         // Medium breakpoint auto-collapsed left sidebar so reading width >= 460px!
@@ -620,7 +861,9 @@ fn phase3a_responsive_evidence_drawer_inline_timeline_and_focus_return(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn phase3a_mini_quick_chat_mode_sync_and_unified_inline_approval_card(cx: &mut TestAppContext) {
+fn phase3a_mini_quick_chat_independent_mode_and_unified_inline_approval_card(
+    cx: &mut TestAppContext,
+) {
     let dir = crate::store::private_test_dir();
     let (server, mut socket, peer, _events) = paired(dir.path(), false);
     let (main_win, app) = fixture(cx, false);
@@ -646,6 +889,8 @@ fn phase3a_mini_quick_chat_mode_sync_and_unified_inline_approval_card(cx: &mut T
             db.host_create(&serde_json::json!({"id": "t-mini-card"}))
                 .unwrap();
             let row = db.host_id("t-mini-card", false).unwrap();
+            db.select(row).unwrap();
+            s.studio.quick.thread = "t-mini-card".into();
             let req = db.host_begin(row, "列出标签页", None, None).unwrap();
             let _ = db.start_operation(req.ticket, "list_tabs").unwrap();
             s.host.track(db, req.ticket, Some(peer), false);
@@ -675,16 +920,22 @@ fn phase3a_mini_quick_chat_mode_sync_and_unified_inline_approval_card(cx: &mut T
     let quick_win = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
     cx.update_window(quick_win, |_, w, cx| {
         w.render_frame(cx);
-        // Mini Quick Chat mirrors the exact same inline approval card and 4-mode bar!
+        // Approval decisions are shared across both windows, draft intent is local.
         assert!(w.find("mini-approval-card").visible());
         assert!(w.find("mini-confirm-allow").visible());
         assert!(w.find("mini-confirm-deny").visible());
         assert!(w.find("mini-confirm-stop").visible());
 
-        // Switching mode in Mini syncs directly to Workspace shared TaskMode!
+        let previous_main = app.read(cx).host.task_mode;
         w.click("quick-mode-public", cx);
         w.render_frame(cx);
-        assert_eq!(app.read(cx).host.task_mode, TaskMode::PublicBrowse);
+        assert_eq!(
+            app.read(cx).host.task_mode,
+            previous_main,
+            "Mini 不应改变主窗口的发送范围"
+        );
+        assert!(w.try_find("quick-mode-chrome").is_none());
+        assert_eq!(app.read(cx).host.quick_task_mode, TaskMode::PublicBrowse);
 
         // Clicking allow in Mini settles the single-winner confirmation for BOTH Mini and Main!
         w.click("mini-confirm-allow", cx);
@@ -718,6 +969,125 @@ fn phase3a_mini_quick_chat_mode_sync_and_unified_inline_approval_card(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn phase3a_approval_inbox_routes_two_requests_and_rejects_stale_or_missing_origins(
+    cx: &mut TestAppContext,
+) {
+    let dir = crate::store::private_test_dir();
+    let (server, _socket, peer, _events) = paired(dir.path(), false);
+    let (win, app) = fixture(cx, false);
+    let mut replies = Vec::new();
+    let mut ids = Vec::new();
+    let a = "shared-prefix-a";
+    let b = "shared-prefix-b";
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.chosen = "local-model".into();
+            s.models = vec![s.chosen.clone()];
+            s.host.server = Some(server);
+            s.host_event(
+                crate::host::wire::Update::Connect {
+                    peer,
+                    surface: "panel",
+                    client_instance_id: "paired".into(),
+                },
+                w,
+                cx,
+            );
+            s.toggle_host_tools();
+            let db = s.local.as_mut().unwrap();
+            for (thread, title) in [(a, "核对订单"), (b, "查看日程")] {
+                db.host_create(&serde_json::json!({"id":thread,"alias":title}))
+                    .unwrap();
+                let row = db.host_id(thread, false).unwrap();
+                let req = db.host_begin(row, title, None, None).unwrap();
+                db.start_operation(req.ticket, "list_tabs").unwrap();
+                s.host.track(db, req.ticket, Some(peer), false);
+                let (frames, rx) = s
+                    .host
+                    .browser_dispatch_for_test(peer, thread, "list_tabs", serde_json::json!({}))
+                    .unwrap();
+                ids.push(frames[0].1["confirmation_id"].as_str().unwrap().to_owned());
+                replies.push(rx);
+            }
+            db.select(db.host_id(a, false).unwrap()).unwrap();
+            s.refresh(cx);
+            s.set_input("订单草稿保留".into(), w, cx);
+            let inbox = s
+                .confirmation_inbox(s.desktop_confirmation_thread())
+                .unwrap();
+            assert_eq!(inbox.current.unwrap().thread, a);
+            assert_eq!(inbox.others.len(), 1);
+            assert_eq!(inbox.others[0].thread, b);
+            assert!(inbox.others[0].effect().contains("标签页标题和网站"));
+            assert!(s.confirmation_title(b).contains("查看日程"));
+            // The original row can be absent from a filtered sidebar.
+            s.rows.retain(|r| r.public_id != b);
+            assert!(s.confirmation_title(b).contains("查看日程"));
+            crate::mini::chat::open(s, cx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("desktop-confirm-allow").visible());
+        assert!(w.find("desktop-confirm-open-shared-prefix-b").visible());
+        assert!(w.try_find("desktop-confirm-open-shared-prefix-a").is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let quick = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+    cx.update_window(quick, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("mini-confirm-allow").is_none());
+        assert!(w.try_find("mini-confirm-deny").is_none());
+        assert!(w.try_find("mini-confirm-stop").is_none());
+        w.click("mini-confirm-open-shared-prefix-b", cx);
+    })
+    .unwrap();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).desktop_confirmation_thread(), Some(b));
+        assert!(w.find("desktop-confirm-open-shared-prefix-a").visible());
+        app.update(cx, |s, cx| {
+            // A queued callback from the previous card must not settle either request.
+            s.resolve_selected_confirmation(&ids[0], true, false, cx);
+            assert_eq!(s.host.pending_confirmations(None).len(), 2);
+        });
+        w.render_frame(cx);
+        w.click("desktop-confirm-deny", cx);
+        w.render_frame(cx);
+        assert!(app.read(cx).host.pending_confirmations(Some(b)).is_empty());
+        assert_eq!(app.read(cx).host.pending_confirmations(Some(a)).len(), 1);
+        assert!(w.try_find("desktop-confirm-allow").is_none());
+        w.click("desktop-confirm-open-shared-prefix-a", cx);
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).desktop_confirmation_thread(), Some(a));
+        assert_eq!(app.read(cx).input.read(cx).value().as_ref(), "订单草稿保留");
+        app.update(cx, |s, cx| {
+            s.open_confirmation_origin(&ids[1], w, cx);
+            assert_eq!(s.desktop_confirmation_thread(), Some(a));
+            assert!(s.notice.contains("已处理或已过期"));
+            let (_, rx) = s
+                .host
+                .browser_dispatch_for_test(
+                    peer,
+                    "missing-origin",
+                    "list_tabs",
+                    serde_json::json!({}),
+                )
+                .unwrap();
+            replies.push(rx);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("desktop-confirm-open-missing-origin", cx);
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).desktop_confirmation_thread(), Some(a));
+        assert!(app.read(cx).notice.contains("无法打开原对话"));
+        assert_eq!(app.read(cx).host.pending_confirmations(None).len(), 2);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn phase3a_narrow_drawer_approval_bounds_escape_focus_and_persisted_hide_meetings(
     cx: &mut TestAppContext,
 ) {
@@ -745,6 +1115,7 @@ fn phase3a_narrow_drawer_approval_bounds_escape_focus_and_persisted_hide_meeting
             db.host_create(&serde_json::json!({"id": "t-narrow-card"}))
                 .unwrap();
             let row = db.host_id("t-narrow-card", false).unwrap();
+            db.select(row).unwrap();
             let req = db.host_begin(row, "列出标签页", None, None).unwrap();
             let _ = db.start_operation(req.ticket, "list_tabs").unwrap();
             s.host.track(db, req.ticket, Some(peer), false);
@@ -762,7 +1133,8 @@ fn phase3a_narrow_drawer_approval_bounds_escape_focus_and_persisted_hide_meeting
         });
         w.render_frame(cx);
 
-        // 1. Narrow 440x460: approval card AND all composer controls stay visible within viewport!
+        // 1. The owning conversation is running. It must show Stop rather
+        // than a second Send while approval and the composer share 440x460.
         let card = w.find("desktop-approval-card").bounds();
         assert!(
             card.left() >= px(0.)
@@ -771,12 +1143,16 @@ fn phase3a_narrow_drawer_approval_bounds_escape_focus_and_persisted_hide_meeting
                 && card.bottom() <= px(460.),
             "narrow approval card clipped: {card:?}"
         );
+        assert!(w.try_find("submit").is_none());
         for id in [
             "choose",
             "web-turn",
             "use-prompt",
             "research-toggle",
-            "submit",
+            "stop",
+            "desktop-confirm-allow",
+            "desktop-confirm-deny",
+            "desktop-confirm-stop",
         ] {
             let b = w.find(id).bounds();
             assert!(
@@ -785,6 +1161,23 @@ fn phase3a_narrow_drawer_approval_bounds_escape_focus_and_persisted_hide_meeting
                     && b.top() >= px(0.)
                     && b.bottom() <= px(460.),
                 "narrow composer control {id} clipped: {b:?}"
+            );
+        }
+
+        // A fresh chat can send. Only a link back to the other chat remains.
+        app.update(cx, |s, cx| s.choose("", w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("desktop-confirm-allow").is_none());
+        for id in ["submit", "desktop-confirm-open-t-narrow-card"] {
+            let button = w.find(id);
+            let b = button.bounds();
+            assert!(
+                button.visible()
+                    && b.left() >= px(0.)
+                    && b.right() <= px(440.)
+                    && b.top() >= px(0.)
+                    && b.bottom() <= px(460.),
+                "narrow inactive conversation control {id} clipped: {b:?}"
             );
         }
 
@@ -1087,19 +1480,22 @@ fn phase3a_p1_approval_priority_over_secondary_panels_and_mini_resize(cx: &mut T
         });
         w.render_frame(cx);
         assert!(w.find("desktop-approval-card").visible());
-        assert!(w.find("desktop-confirm-allow").visible());
+        assert!(w.try_find("desktop-confirm-allow").is_none());
+        assert!(w.find("desktop-confirm-open-t-priority-card").visible());
 
         // Clicking `sidebar-live-status` while in archives exits archives cleanly (`P1-03`)!
         w.click("sidebar-live-status", cx);
         w.render_frame(cx);
         assert!(!app.read(cx).archived);
         assert!(w.find("desktop-approval-card").visible());
+        assert!(w.find("desktop-confirm-allow").visible());
 
         // 2. Main on `Page::Settings`: approval card STILL visible above Settings (`P1-03`)!
         w.click("preferences", cx);
         w.render_frame(cx);
         assert!(app.read(cx).page == Page::Settings);
         assert!(w.find("desktop-approval-card").visible());
+        assert!(w.try_find("desktop-confirm-allow").is_none());
         assert_eq!(
             app.read(cx).input.read(cx).value().as_ref(),
             "不能被二级面板冲掉的草稿"
@@ -1163,53 +1559,31 @@ fn phase3a_p1_keyboard_focus_rings_short_starters_and_opt_in_readonly_preview(
         w.render_frame(cx);
         assert!(w.find("composer-focus-ring").visible());
         // Real keyboard Tab / Shift+Tab focus traversal + Enter activation across sidebar nav (`P1-05`)!
-        // Focus the workspace root frame, then Tab cleanly into sidebar primary destinations:
-        // collapse -> new -> search -> nav-chat -> meetings -> resources.
-        let root_focus = app.read(cx).focus_handle.clone();
-        w.focus(&root_focus, cx);
+        // Locate search by keyboard. The controls before it include Quick Chat and
+        // the window controls. Probing them with Enter can open a new window or quit.
+        w.focus(&app.read(cx).focus_handle.clone(), cx);
         w.render_frame(cx);
-        let mut reached_meetings_focus = None;
+        let search = app.read(cx).search.focus_handle(cx);
         for _ in 0..10 {
             w.press("tab", cx);
             w.render_frame(cx);
-            let cur = w.focused(cx);
-            // Skip `collapse` (index 1) so we don't hide the sidebar while locating `meetings`.
-            if cur.is_some() && cur != Some(root_focus.clone()) {
-                let prev_page = app.read(cx).page;
-                // Only probe Enter once sidebar is still visible (collapse is tab stop #1, new #2, search #3, nav-chat #4, meetings #5).
-                if w.try_find("workspace-sidebar").is_some() {
-                    let before_collapsed = app.read(cx).collapsed;
-                    w.press("enter", cx);
-                    w.render_frame(cx);
-                    if app.read(cx).collapsed != before_collapsed {
-                        app.update(cx, |s, cx| {
-                            s.collapsed = false;
-                            cx.notify();
-                        });
-                        w.focus(&root_focus, cx);
-                        w.render_frame(cx);
-                        // Re-step directly past collapse: 1=collapse, 2=new, 3=search, 4=nav-chat, 5=meetings
-                        for _ in 0..5 {
-                            w.press("tab", cx);
-                            w.render_frame(cx);
-                        }
-                        reached_meetings_focus = w.focused(cx);
-                        w.press("enter", cx);
-                        w.render_frame(cx);
-                        break;
-                    }
-                    if app.read(cx).page == Page::Meetings && prev_page != Page::Meetings {
-                        reached_meetings_focus = cur;
-                        break;
-                    }
-                }
+            if search.is_focused(w) {
+                break;
             }
         }
+        assert!(search.is_focused(w), "Tab must reach sidebar search");
+        // Search -> Chat -> Meetings
+        for _ in 0..2 {
+            w.press("tab", cx);
+            w.render_frame(cx);
+        }
+        let focus_meetings = w.focused(cx).expect("meetings must be focused");
+        w.press("enter", cx);
+        w.render_frame(cx);
         assert!(
             app.read(cx).page == Page::Meetings,
-            "Tab + Enter traversal must reach and activate `meetings` -> Page::Meetings"
+            "Tab + Enter traversal must reach and activate meetings"
         );
-        let focus_meetings = reached_meetings_focus.expect("meetings must be focused");
 
         // Tab from `meetings` -> `resources`, then Enter opens `Page::Resources`!
         w.press("tab", cx);
@@ -1428,6 +1802,8 @@ fn phase3a_r3_receiver_provenance_live_capture_archived_focus_and_mini_kbd(
             db.host_create(&serde_json::json!({"id": "t-r3-receiver"}))
                 .unwrap();
             let row = db.host_id("t-r3-receiver", false).unwrap();
+            db.select(row).unwrap();
+            s.studio.quick.thread = "t-r3-receiver".into();
             let req = db.host_begin(row, "打开超长网址", None, None).unwrap();
             let _ = db.start_operation(req.ticket, "list_tabs").unwrap();
             s.host.track(db, req.ticket, Some(peer), false);
@@ -2044,11 +2420,17 @@ fn phase3a_r3_live_nav_priority_exact_counts_atomic_stop_and_per_task_collapse(
         let toggle_a1 = gpui_kit::SharedString::from(format!("inline-timeline-toggle-{task_a1}"));
         let steps_a1 = gpui_kit::SharedString::from(format!("inline-timeline-steps-{task_a1}"));
         let steps_a2 = gpui_kit::SharedString::from(format!("inline-timeline-steps-{task_a2}"));
-        assert!(w.find(steps_a1.clone()).visible());
+        // Message actions add a row below each turn. Bring the first
+        // timeline header into view, then check the other turn independently.
         assert!(w.find(steps_a2.clone()).visible());
+        app.read(cx).list.clone().update(cx, |list, cx| list.scroll_to_item(1, cx));
+        w.render_frame(cx);
+        assert!(w.find(steps_a1.clone()).visible());
         w.click(toggle_a1, cx);
         w.render_frame(cx);
         assert!(w.try_find(steps_a1).is_none());
+        app.read(cx).list.clone().update(cx, |list, cx| list.scroll_to_item(3, cx));
+        w.render_frame(cx);
         assert!(
             w.find(steps_a2).visible(),
             "P2-F: collapsing Turn 1 timeline must NOT collapse Turn 2 timeline"
@@ -2288,7 +2670,8 @@ fn phase3b_linux_lifecycle_button_bounds(cx: &mut TestAppContext) {
             );
         };
         assert_hit("personal-todos", 365.0, 199.0);
-        assert_hit("toggle-mini", 455.0, 199.0);
+        assert_hit("open-screenshot", 438.0, 199.0);
+        assert_hit("toggle-mini", 535.0, 199.0);
         #[cfg(not(target_os = "macos"))]
         assert_hit("hide-workspace", 455.0, 239.0);
         assert_hit("sidebar-live-status", 120.0, sidebar_h - 97.0);

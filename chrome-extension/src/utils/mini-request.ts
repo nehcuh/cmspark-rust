@@ -38,6 +38,6 @@ export function privateMiniRequest<T>(frame: Record<string, unknown>, signal?: A
 
 export async function requestMini(op: 'claim' | 'target' | 'ocr' | 'ask' | 'search' | 'read' | 'translation_target' | 'translation_run', payload: Record<string, unknown>, signal?: AbortSignal): Promise<MiniReply> {
   const result = await privateMiniRequest<MiniReply>({ ...payload, type: 'mini.request', op }, signal)
-  if (!result) throw new Error('未收到快速操作响应，请检查 Companion 连接')
+  if (!result) throw new Error('未收到快速操作响应，请检查桌面端连接')
   return result
 }

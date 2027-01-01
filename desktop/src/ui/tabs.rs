@@ -2,13 +2,29 @@ use super::*;
 
 impl Workspace {
     fn pair_tab(&mut self, cx: &mut Context<Self>) {
-        let id = cx
-            .read_from_clipboard()
-            .and_then(|c| c.text())
-            .unwrap_or_default();
-        match self.tabs.start(id.trim()) {
+        let saved = match self
+            .local
+            .as_ref()
+            .map(|db| db.get("paired_extension"))
+            .transpose()
+        {
+            Ok(value) => value.flatten().filter(|s| !s.is_empty()),
+            Err(_) => {
+                self.tabs.notice = "无法读取现有扩展绑定，请稍后重试。";
+                cx.notify();
+                return;
+            }
+        };
+        let pinned = self
+            .host
+            .server
+            .as_ref()
+            .and_then(|s| s.extension_id())
+            .or(saved.as_deref());
+        match self.tabs.start(pinned) {
             Err(note) => self.tabs.notice = note,
             Ok((owner, updates)) => {
+                self.copy_tab_invitation(cx);
                 cx.spawn(async move |this, cx| {
                     while let Ok(update) = updates.recv().await {
                         if this
@@ -32,6 +48,16 @@ impl Workspace {
             }
         }
         cx.notify()
+    }
+
+    fn copy_tab_invitation(&mut self, cx: &mut Context<Self>) {
+        if let Some(code) = self.tabs.code() {
+            self.tabs.notice = if clipboard::copy_text(code, cx) {
+                "单页连接码已复制。请在 90 秒内粘贴到侧栏的「仅连接当前页」。"
+            } else {
+                "无法确认单页连接码已写入剪贴板。请先不要粘贴，稍后点「重新复制」。"
+            };
+        }
     }
 
     pub(super) fn tabs_card(&self, cx: &Context<Self>) -> Div {
@@ -64,32 +90,47 @@ impl Workspace {
                                 cx,
                             )),
                     )
-                    .when(tabs.owner().is_none() || tabs.extension().is_none(), |r| {
+                    .when(tabs.owner().is_none(), |r| {
                         r.child(
                             Button::new("tab-pair")
                                 .small()
-                                .label("粘贴扩展 ID")
+                                .label("复制单页连接码")
                                 .on_click(cx.listener(|s, _, _, cx| s.pair_tab(cx))),
                         )
                     }),
             );
-        if let (Some(owner), Some(id)) = (tabs.owner(), tabs.extension()) {
-            card=card.child(h_flex().gap_2().flex_wrap()
-                .child(muted(format!("本次扩展  {id}"),cx))
-                .when(tabs.code().is_some(),|row|row.child(
-                    Button::new("tab-copy").small().primary().label("复制连接码")
-                        .on_click(cx.listener(move|s,_,_,cx|{
-                            let tabs=&mut s.tabs;
-                            if tabs.owner()==Some(owner) && let Some(code)=tabs.code(){
-                                cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
-                                tabs.notice="已复制，请粘贴到 Chrome 的 CMspark 侧栏。连接码只能用一次。";
-                                cx.notify();
-                            }
-                        }))))
-                .child(Button::new("tab-cancel").small().ghost().label("断开并清除")
-                    .on_click(cx.listener(move|s,_,_,cx|{
-                        if s.tabs.owner()==Some(owner){s.tabs.clear();cx.notify()}
-                    }))));
+        if let Some(owner) = tabs.owner() {
+            card = card.child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .when(tabs.code().is_some(), |row| {
+                        row.child(
+                            Button::new("tab-copy")
+                                .small()
+                                .primary()
+                                .label("重新复制")
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if s.tabs.owner() == Some(owner) {
+                                        s.copy_tab_invitation(cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("tab-cancel")
+                            .small()
+                            .ghost()
+                            .label("断开并清除")
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if s.tabs.owner() == Some(owner) {
+                                    s.tabs.clear();
+                                    cx.notify()
+                                }
+                            })),
+                    ),
+            );
             if let Some(page) = tabs.page() {
                 card = card
                     .child(muted(page.origin().to_owned(), cx))

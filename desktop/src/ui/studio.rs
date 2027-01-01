@@ -6,6 +6,8 @@ use crate::store::jobs::{Job, Kind, Service};
 use crate::studio::MinutesPhase;
 
 mod captions;
+#[cfg(test)]
+mod generation_tests;
 #[cfg(not(target_os = "macos"))]
 mod microphone;
 mod voice;
@@ -22,7 +24,7 @@ pub(super) fn box_view(cx: &App) -> Div {
 pub(super) fn heading(
     name: &'static str,
     color: u32,
-    title: &'static str,
+    title: impl Into<SharedString>,
     sub: impl Into<SharedString>,
     cx: &App,
 ) -> Div {
@@ -35,13 +37,182 @@ pub(super) fn heading(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(16.))
-                    .child(title),
+                    .child(title.into()),
             )
             .child(muted(sub, cx)),
     )
 }
 
 impl Workspace {
+    // Keep the clicked file and its newly expanded controls in view.
+    // GPUI clamps the offset to the next frame's content bounds.
+    fn reveal_meeting_row(&self, event: &gpui_kit::ClickEvent) {
+        let scroll = &self.studio.meeting_scroll;
+        let mut offset = scroll.offset();
+        offset.y -= (event.position().y - scroll.bounds().origin.y - px(80.)).max(px(0.));
+        scroll.set_offset(offset);
+    }
+
+    pub(super) fn stop_generation(&mut self, ticket: u64, row: i64, cx: &mut Context<Self>) {
+        self.stop_listed_chats(&[(ticket, row)], cx);
+    }
+
+    fn stop_listed_chats(&mut self, runs: &[(u64, i64)], cx: &mut Context<Self>) {
+        let Some(db) = self.local.as_ref() else {
+            return;
+        };
+        let current = match runs {
+            [] => return,
+            [(ticket, row)] => db.ticket_for(*row) == Some(*ticket),
+            _ => db.active_ticket_threads() == runs,
+        };
+        if !current {
+            self.notice = "运行中的对话已变化，请核对后再停止。".into();
+            cx.notify();
+            return;
+        }
+        // Signal the entire visible batch before the first SQLite write. The
+        // application-wide shutdown path also retires unrelated uploads and queues.
+        for &(ticket, _) in runs {
+            self.signal_generation_stop(ticket);
+        }
+        let show_result = self.page == Page::Tasks;
+        let review = show_result
+            && runs.iter().any(|&(ticket, _)| {
+                self.host
+                    .op_ledger
+                    .has_unresolved_or_uncertain_for_ticket(ticket)
+                    || db
+                        .line_for_ticket(ticket)
+                        .is_some_and(|line| db.has_dispatched_or_uncertain_in_memory(line))
+                    || db
+                        .run_public_id(ticket)
+                        .is_some_and(|id| self.host.in_flight_side_effect(id).is_some())
+            });
+        if show_result {
+            self.notice.clear();
+        }
+        for &(ticket, row) in runs {
+            // A parent can already have retired its children.
+            if self.local.as_ref().and_then(|db| db.ticket_for(row)) == Some(ticket) {
+                self.finish_thread_stop(row, cx);
+            }
+        }
+        if show_result && self.notice.is_empty() {
+            self.notice = match runs {
+                [(_, row)] => format!("已请求停止对话 #{row} 的生成。"),
+                _ => format!("已请求停止 {} 段对话的生成。", runs.len()),
+            };
+            if review {
+                self.notice.push_str("外部操作可能已执行，请回原对话核对。");
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn running_chat_source(&self, ticket: u64) -> &'static str {
+        use crate::store::diagnostics::EntrySurface;
+        let host = self.host.generation_origin(ticket);
+        if matches!(host, Some((_, true))) {
+            return "协作子任务";
+        }
+        // Host::track defaults peerless streams to Main even when Mini sent
+        // the message. Use the surface bound by the editor at dispatch time.
+        match self
+            .local
+            .as_ref()
+            .and_then(|db| db.desktop_surface(ticket))
+            .or_else(|| host.map(|(surface, _)| surface))
+        {
+            Some(EntrySurface::Main) => "主窗口",
+            Some(EntrySurface::Mini) => "Mini",
+            Some(EntrySurface::Sidepanel) => "Chrome 侧栏",
+            Some(EntrySurface::Outbound) => "外部工具",
+            None => "对话",
+        }
+    }
+
+    fn running_chats(&self, cx: &Context<Self>) -> Option<Div> {
+        let db = self.local.as_ref()?;
+        let runs = db.active_ticket_threads();
+        if runs.is_empty() {
+            return None;
+        }
+
+        let mut list = v_flex().gap_2();
+        for &(ticket, row) in &runs {
+            let source = self.running_chat_source(ticket);
+            let title = self
+                .rows
+                .iter()
+                .find(|r| r.id == row)
+                .map(|r| r.title.clone())
+                .or_else(|| db.with_nonblocking_busy_timeout_ref(|db| db.draft_title(row).ok()))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("对话 #{row}"));
+            let status = if db.is_ticket_cancelled(ticket) {
+                "正在停止"
+            } else if db
+                .run_public_id(ticket)
+                .is_some_and(|id| !self.host.pending_confirmations(Some(id)).is_empty())
+            {
+                "等待确认"
+            } else {
+                self.host
+                    .coordinator_task_id_for_ticket(ticket)
+                    .and_then(|id| self.host.coordinator.task_view(id))
+                    .map_or("正在生成", |view| view.status.label())
+            };
+            let current = if row == db.selected {
+                " · 当前对话"
+            } else {
+                ""
+            };
+            let stop_label = format!("停止本次 · {source} · {title} · #{row}");
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .child(icon("message-square"))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().truncate().child(title))
+                            .child(muted(format!("{source} · {status}{current} · #{row}"), cx)),
+                    )
+                    .child(
+                        Button::new(("stop-generation", ticket as usize))
+                            .small()
+                            .label("停止本次")
+                            .accessibility_label(stop_label)
+                            .disabled(db.is_ticket_cancelled(ticket))
+                            .on_click(
+                                cx.listener(move |s, _, _, cx| s.stop_generation(ticket, row, cx)),
+                            ),
+                    ),
+            );
+        }
+        let count = runs.len();
+        if count > 1 {
+            list = list.child(
+                h_flex()
+                    .id(("stop-batch", gpui_kit::hash(&runs) as usize))
+                    .gap_2()
+                    .child(muted("停止对话也会停止它的子任务。", cx).flex_1())
+                    .child(
+                        Button::new("stop-all-generations")
+                            .small()
+                            .ghost()
+                            .label(format!("停止这 {count} 段对话"))
+                            .on_click(
+                                cx.listener(move |s, _, _, cx| s.stop_listed_chats(&runs, cx)),
+                            ),
+                    ),
+            );
+        }
+        Some(list)
+    }
+
     pub(super) fn recording_indicator(&self, cx: &Context<Self>) -> Div {
         if self.host.meetings.busy() && self.host.meetings.granted() {
             return h_flex().child(
@@ -86,7 +257,7 @@ impl Workspace {
             )
     }
     #[cfg(target_os = "macos")]
-    fn quick_chat_shortcut(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn quick_chat_shortcut(&self, cx: &Context<Self>) -> Div {
         let binding = &self.studio.mac.hotkey;
         let current = binding.active().map_or("未启用", |key| key.label);
         let busy = self.studio.quitting || self.studio.migration.busy();
@@ -159,15 +330,21 @@ impl Workspace {
             Page::Meetings => {
                 let reviewing = self.studio.review.is_some();
                 let first = reviewing && self.studio.runtime.recording().is_none();
+                let preparing =
+                    self.host.server.is_some() && self.host.meetings.preparing.is_some();
                 let area = area
                     .children(self.minutes_card(cx))
+                    .when(preparing, |v| {
+                        v.child(self.extension_meeting(cx))
+                            .child(self.voice_catalog(cx))
+                    })
                     .when(first, |v| v.child(self.speaker_review(cx)));
                 #[cfg(target_os = "macos")]
                 let area = area.child(self.capture_card(narrow, cx));
                 #[cfg(not(target_os = "macos"))]
                 let area = area.child(self.offline_meeting_card(cx));
-                area.child(self.voice_catalog(cx))
-                    .when(self.host.server.is_some(), |v| {
+                area.when(!preparing, |v| v.child(self.voice_catalog(cx)))
+                    .when(!preparing && self.host.server.is_some(), |v| {
                         v.child(self.extension_meeting(cx))
                     })
                     .when(reviewing && !first, |v| v.child(self.speaker_review(cx)))
@@ -218,12 +395,11 @@ impl Workspace {
                         )
                         .child(sources)
                         .when(self.studio.runtime.busy(Service::Goals), |v| {
-                            v.child(self.progress(Service::Goals, cx))
+                            v.child(self.plan_progress(id, cx))
                         })
                         .child(self.schedules_view(cx))
                         .child(self.plans_view(cx));
                 }
-                let area = area.children(self.delivery_inbox(cx));
                 let n = self.studio.runtime.running().len() + usize::from(self.busy());
                 let area = area.child(heading(
                     "activity",
@@ -236,107 +412,56 @@ impl Workspace {
                     "切换页面不会打断任务。退出时结束任务，重开后保留记录。",
                     cx,
                 ));
-                let area = area.child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new("personal-todos")
-                                .small()
-                                .label("我的待办")
-                                .on_click(
-                                    cx.listener(|s, _, _, cx| crate::mini::tasks::open(s, cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("toggle-mini")
-                                .small()
-                                .label(if self.studio.mini.is_some() {
-                                    "隐藏 Mini 小猫"
-                                } else {
-                                    "显示 Mini 小猫"
-                                })
-                                .disabled(self.studio.opening_mini)
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    s.menu_command(menu::Command::ToggleMini, w, cx)
-                                })),
-                        )
-                        .child(
-                            muted("点按小猫选操作，长按打开主窗口，拖动移位，右键隐藏。", cx)
-                                .flex_1(),
-                        ),
-                );
-                #[cfg(target_os = "macos")]
-                let area = area.child(self.quick_chat_shortcut(cx));
-                let area = area.when(self.can_background(), |v| {
-                    v.child(
+                let area = area
+                    .children(self.running_chats(cx))
+                    .children(
+                        self.studio
+                            .runtime
+                            .running()
+                            .iter()
+                            .map(|run| self.run_progress(run, true, cx)),
+                    )
+                    .children(self.delivery_inbox(cx))
+                    .child(
                         h_flex()
                             .gap_2()
                             .flex_wrap()
                             .child(
-                                Button::new("stay-in-menu")
+                                Button::new("personal-todos")
                                     .small()
-                                    .label(if self.host.keep_running {
-                                        "改为关窗退出"
+                                    .label("我的待办")
+                                    .on_click(
+                                        cx.listener(|s, _, _, cx| crate::mini::tasks::open(s, cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("open-screenshot")
+                                    .small()
+                                    .label("打开截图识字")
+                                    .tooltip(if cfg!(target_os = "macos") {
+                                        "选择本机 PNG 截图，使用系统识字"
+                                    } else if self.local_mini_model("read-image").is_ok() {
+                                        "预览 PNG 截图，确认前不发送。请核对本机模型支持图片输入"
                                     } else {
-                                        "改为关窗驻留"
+                                        "需本机图片模型，可先预览 PNG 截图再配置"
                                     })
-                                    .on_click(cx.listener(|s, _, _, cx| s.toggle_background(cx))),
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        crate::mini::tools::choose_screenshot(s, cx);
+                                    })),
                             )
-                            .child(
-                                Button::new("hide-workspace")
-                                    .small()
-                                    .label(
-                                        if cfg!(target_os = "macos") && self.studio.menu.is_some() {
-                                            "隐藏到菜单栏"
-                                        } else {
-                                            "转入后台"
-                                        },
-                                    )
-                                    .on_click(cx.listener(|s, _, w, cx| s.background(w, cx))),
-                            )
-                            .child(
-                                muted(
-                                    if !self.host.keep_running {
-                                        "关窗将退出。要保留任务，请先转入后台。"
-                                    } else if cfg!(target_os = "macos")
-                                        && self.studio.menu.is_some()
-                                    {
-                                        "关窗后继续运行。从菜单栏返回，按 ⌘Q 退出。"
-                                    } else if cfg!(target_os = "macos") {
-                                        "关窗后继续运行。重新打开应用返回，按 ⌘Q 退出。"
-                                    } else {
-                                        "关窗后继续运行。重新打开应用返回，按 Ctrl+Q 退出。"
-                                    },
-                                    cx,
-                                )
-                                .flex_1(),
-                            ),
-                    )
-                });
-                area.when(self.busy(), |v| {
-                    v.child(
-                        h_flex()
-                            .gap_2()
-                            .child(icon("message-square"))
-                            .child(div().flex_1().child("正在生成对话回复"))
-                            .child(
-                                Button::new("cancel-generation")
-                                    .small()
-                                    .label("停止生成")
-                                    .on_click(cx.listener(|s, _, _, cx| s.stop(cx))),
-                            ),
-                    )
-                })
-                .child(self.plans_view(cx))
-                .child(self.schedules_view(cx))
-                .child(self.job_list(false, narrow, cx))
+                            .map(|row| self.mini_controls(row, cx)),
+                    );
+                let area = self.window_preferences(area, cx);
+                area.child(self.plans_view(cx))
+                    .child(self.schedules_view(cx))
+                    .child(self.job_list(false, narrow, cx))
             }
             _ => area,
         }
     }
     fn extension_meeting(&self, cx: &Context<Self>) -> Div {
         let state = &self.host.meetings;
+        let whisper = self.studio.speech_model().is_some();
         let model = self.active_endpoint().ok().filter(|e| {
             e.provider() == crate::inference::Provider::Local && !self.chosen.trim().is_empty()
         });
@@ -348,17 +473,34 @@ impl Workspace {
                 state.label(),
                 cx,
             ))
+            .when(state.preparing.is_some(), |card|card
+                .child(muted("准备好后回到原来的 Chrome 页面继续，页面上的材料仍保留。这里不会启动采集。",cx)))
+            .when(!state.granted() && state.external_proposal().is_none(), |card|card
+                .child(muted(if self.host.peers.len()!=1 {
+                    "请只保留一个已配对的 Chrome 连接。"
+                } else if !whisper {
+                    "缺少 Whisper。请在本页「本机语音」选择已有模型或下载，再允许一次转写。"
+                } else {
+                    "Whisper 已选择。实时转写和文件转写请选一种。"
+                },cx))
+                .child(muted("仅转写只保存原稿。保留录音和声音分组可在转写前分别允许。校订在原稿保存后单独允许。",cx)))
             .child(h_flex().child(if state.granted() {
                 Button::new("revoke-panel-meeting")
                     .small()
                     .label("结束授权")
-                    .on_click(cx.listener(|s, _, _, cx| s.revoke_meeting(cx)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        // Ending a grant clears permissions, but the user is still
+                        // choosing between file and live transcription here.
+                        let preparing = s.host.meetings.preparing;
+                        s.revoke_meeting(cx);
+                        s.host.meetings.preparing = preparing;
+                    }))
             } else {
                 Button::new("approve-panel-meeting")
                     .small()
                     .label("允许一次 Whisper 转写")
                     .disabled(
-                        self.host.peers.len() != 1
+                        !whisper || self.host.peers.len() != 1
                             || state.external_proposal().is_some()
                             || self.studio.runtime.busy(Service::Meeting)
                             || state.busy(),
@@ -388,7 +530,7 @@ impl Workspace {
             .when(!state.granted() && state.external_proposal().is_none(), |card| card
                 .child(muted("侧栏上传音频时，仅保存识别文字。一次一个文件，最长 3 小时。",cx))
                 .child(h_flex().child(Button::new("approve-panel-file").small().label("允许转写一份音频文件")
-                    .disabled(!self.can_share_meeting())
+                    .disabled(!whisper || !self.can_share_meeting())
                     .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_file(cx)))))
                 .child(muted("聊天听写在 Chrome 开始。按住快捷键或点话筒后，松开或停止会将文字填回侧栏。桌面不保存听写音频或文字。",cx))
                 .child(h_flex().child(Button::new("approve-panel-dictation").small().label("允许一次聊天听写")
@@ -414,8 +556,8 @@ impl Workspace {
                      .on_click(cx.listener(|s,_,_,cx|s.approve_embedding(cx)))))))
             .when(state.grouping_enabled(),|card|card.child(muted("已允许临时声学分析。转写结束后 5 分钟内可在侧栏按声音分组一次，结束授权后清除特征。",cx)))
             .when(self.can_approve_meeting_edits(),|card|card
-                .child(muted("允许侧栏为刚结束的转写另存校订稿。原稿保留，不会发送给模型。",cx))
-                .child(h_flex().child(Button::new("approve-panel-edits").small().label("允许校订本次转写")
+                .child(muted("仅允许侧栏在本机另存本场校订稿和参考笔记。原稿保留，不会发送给模型。",cx))
+                .child(h_flex().child(Button::new("approve-panel-edits").small().label("允许校订本次转写并保存笔记")
                     .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_edits(cx))))))
             .when(state.can_approve_recording(), |card|card
                 .child(muted("可额外允许 Chrome 保存本次录音，或录屏和声音。请先取得参会者同意，开始前仍需在扩展中主动选择共享范围。",cx))
@@ -702,6 +844,19 @@ impl Workspace {
                 v.child(muted(rt.media_status.clone(), cx))
             })
     }
+    pub(super) fn plan_running(&self, plan: u64) -> bool {
+        self.studio
+            .runtime
+            .running()
+            .iter()
+            .any(|run| run.kind == Kind::Draft && run.parent == Some(plan))
+    }
+    pub(super) fn plan_progress(&self, plan: u64, cx: &Context<Self>) -> Div {
+        if self.plan_running(plan) {
+            return self.progress(Service::Goals, cx);
+        }
+        div().child(muted("另有文字任务在运行，可在全部任务中查看。", cx))
+    }
     pub(super) fn progress(&self, service: Service, cx: &Context<Self>) -> Div {
         let Some(j) = self
             .studio
@@ -712,7 +867,18 @@ impl Workspace {
         else {
             return div();
         };
+        self.run_progress(j, false, cx)
+    }
+    fn run_progress(&self, j: &crate::runtime::Running, overview: bool, cx: &Context<Self>) -> Div {
         let id = j.id;
+        let service = j.kind.service();
+        let label = self.studio.schedules.running_label(id).unwrap_or_else(|| {
+            if let (Kind::Draft, Some(plan)) = (j.kind, j.parent) {
+                format!("文字起草 #{id} · 清单 #{plan}")
+            } else {
+                format!("{} #{id}", j.kind.label())
+            }
+        });
         let stop = if j.stopping() {
             "结束中"
         } else if j.recording() && j.ready.is_some() {
@@ -720,15 +886,36 @@ impl Workspace {
         } else {
             "停止"
         };
+        let button = if overview {
+            "stop-running-job"
+        } else {
+            "cancel-job"
+        };
         h_flex()
             .gap_2()
-            .child(muted(format!("{}…", j.kind.label()), cx))
+            .when(overview, |v| v.child(icon("activity")))
             .child(
-                Button::new(("cancel-job", id as usize))
+                muted(label.clone(), cx)
+                    .min_w_0()
+                    .truncate()
+                    .when(overview, |v| v.flex_1()),
+            )
+            .child(
+                Button::new((button, id as usize))
                     .small()
                     .label(stop)
+                    .accessibility_label(format!("{stop} · {label}"))
                     .disabled(j.stopping())
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        if !s
+                            .studio
+                            .runtime
+                            .running()
+                            .iter()
+                            .any(|r| r.id == id && !r.stopping())
+                        {
+                            return;
+                        }
                         if service == Service::Meeting
                             && let Some(captions) = &s.studio.captions
                         {
@@ -903,6 +1090,16 @@ impl Workspace {
                                 s.open_schedule_result(plan, id, w, cx)
                             })),
                     )
+                    .child(
+                        Button::new(("clear-run", key))
+                            .small()
+                            .ghost()
+                            .disabled(self.plan_running(plan))
+                            .label("清理本条记录")
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.review_history(plan, Some(id), w, cx)
+                            })),
+                    )
                 },
             )
             .when(job.saved() && job.kind == Kind::Plan, |d| {
@@ -913,9 +1110,12 @@ impl Workspace {
                         .on_click(cx.listener(move |s, _, w, cx| s.open_plan(id, w, cx))),
                 )
             })
-            .when(job.active() && !meetings, |d| {
-                d.child(self.progress(job.kind.service(), cx))
-            })
+            .when(
+                job.active()
+                    && !meetings
+                    && self.studio.runtime.running().iter().any(|run| run.id == id),
+                |d| d.child(self.progress(job.kind.service(), cx)),
+            )
             .when(
                 meetings && media && (job.saved() || job.archived()) && !job.purging(),
                 |d| {
@@ -1067,25 +1267,70 @@ impl Workspace {
                     ))
                 },
             )
-            .when(meetings && job.can_transcribe(), |d| {
-                d.child(
-                    Button::new(("transcribe", key))
-                        .small()
-                        .label("本机转写")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(model) = s.studio.speech_model().cloned() {
-                                s.run_task(Request::Transcribe(id, model), cx)
+            .when(
+                meetings && job.can_transcribe() && !self.preparing_recording(id),
+                |d| {
+                    let source = job.clone();
+                    d.child(
+                        Button::new(("transcribe", key))
+                            .small()
+                            .label(if self.studio.speech_model().is_some() {
+                                "本机转写"
                             } else {
-                                s.pick_file(true, cx)
-                            }
-                        })),
-                )
-            });
+                                "本机转写 · 需模型"
+                            })
+                            .disabled(
+                                busy || self.studio.voice.busy()
+                                    || self.studio.voice.proposal.is_some(),
+                            )
+                            .on_click(cx.listener(move |s, event, _, cx| {
+                                s.transcribe_recording(&source, cx);
+                                if s.preparing_recording(id) {
+                                    s.reveal_meeting_row(event);
+                                }
+                            })),
+                    )
+                },
+            );
         let can_summarize =
             meetings && job.saved() && job.kind == Kind::Transcribe && !job.archive_only();
         let phase = self.studio.minutes_phase(id).filter(|_| can_summarize);
         let setup = &self.studio.minutes_setup;
+        // Only the job owning the current checkpoint may offer a retry.
+        // Previous attempts stay visible but lose their controls immediately.
+        let resume = job.parent.filter(|parent| {
+            meetings
+                && job.kind == Kind::Minutes
+                && !job.archived()
+                && !job.saved()
+                && setup
+                    .drafts
+                    .get(parent)
+                    .is_some_and(|(run, _, _)| *run == id)
+        });
+        let transcript = resume.unwrap_or(id);
+        let progress = setup
+            .drafts
+            .get(&transcript)
+            .copied()
+            .filter(|_| can_summarize || resume.is_some());
+        let buttons = buttons.when_some(resume.filter(|_| !job.active()), |d, parent| {
+            d.child(
+                Button::new(("minutes-retry", key))
+                    .small()
+                    .label(if receiver.is_some() {
+                        "继续纪要"
+                    } else {
+                        "设置模型"
+                    })
+                    .disabled(
+                        busy || self.studio.model_pending()
+                            || setup.editing()
+                            || self.studio.migration.busy(),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.ask_model(Some(parent), w, cx))),
+            )
+        });
         let buttons = buttons.when(can_summarize, |d| {
             d.child(
                 Button::new(("minutes-edit", key))
@@ -1101,7 +1346,10 @@ impl Workspace {
                             || setup.editing()
                             || self.studio.migration.busy(),
                     )
-                    .on_click(cx.listener(move |s, _, w, cx| s.edit_minutes(Some(id), w, cx))),
+                    .on_click(cx.listener(move |s, event, w, cx| {
+                        s.edit_minutes(Some(id), w, cx);
+                        s.reveal_meeting_row(event);
+                    })),
             )
             .child(
                 Button::new(("minutes", key))
@@ -1110,6 +1358,7 @@ impl Workspace {
                         Some(MinutesPhase::Reading) => "读取中…",
                         Some(MinutesPhase::Confirm) => "等待确认",
                         _ if receiver.is_none() => "设置模型",
+                        _ if progress.is_some() => "继续纪要",
                         _ => "生成纪要",
                     })
                     .disabled(busy || self.studio.model_pending() || setup.editing())
@@ -1130,6 +1379,35 @@ impl Workspace {
                 .child(summary)
                 .child(buttons),
             )
+            .when(meetings && self.preparing_recording(id), |row| {
+                row.child(self.recording_setup_view(cx))
+            })
+            .when_some(progress, |row, (_, checked, total)| {
+                let active = self
+                    .studio
+                    .runtime
+                    .running()
+                    .iter()
+                    .any(|r| r.kind == Kind::Minutes && r.parent == Some(transcript));
+                let state = if checked == total {
+                    if active {
+                        "正在本机合并".to_owned()
+                    } else {
+                        "核对资料后可在本机合并".to_owned()
+                    }
+                } else if active {
+                    format!("正在处理第 {} 段", checked + 1)
+                } else {
+                    format!(
+                        "第 {} 段未完成。原文、资料和接收方未变时可只补缺失段",
+                        checked + 1
+                    )
+                };
+                row.child(muted(
+                    format!("本机草稿 · 已核验 {checked}/{total} 段 · {state}"),
+                    cx,
+                ))
+            })
             .when_some(phase, |row, phase| {
                 row.child(self.minutes_feedback(id, phase, cx))
             })
@@ -1137,9 +1415,10 @@ impl Workspace {
                 d.child(muted(job.detail.clone(), cx))
                     .children(self.visual_body(id, cx))
             })
-            .when(!job.active() && (!job.saved() || !media), |d| {
-                d.child(muted(job.detail.clone(), cx))
-            })
+            .when(
+                resume.is_none() && !job.active() && (!job.saved() || !media),
+                |d| d.child(muted(job.detail.clone(), cx)),
+            )
             .when(can_summarize, |row| {
                 row.children(self.minutes_editor(Some(id), cx))
                     .when_some(receiver, |d, target| {
@@ -1204,7 +1483,11 @@ impl Workspace {
                     (
                         "x",
                         0xb64a3c,
-                        "纪要未完成，请检查转写文件和模型连接后重试。".into(),
+                        if self.studio.minutes_setup.drafts.contains_key(&transcript) {
+                            "未生成完整纪要，原转写已保留。".into()
+                        } else {
+                            "纪要未完成，请检查转写文件和模型连接后重试。".into()
+                        },
                     )
                 }
             }

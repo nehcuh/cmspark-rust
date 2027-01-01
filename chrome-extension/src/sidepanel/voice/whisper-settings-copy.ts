@@ -36,7 +36,7 @@ export const ENGINE_BROWSER_LABEL = "浏览器听写"
 export const ENGINE_BROWSER_HINT = "无需下载；可能使用浏览器云端服务"
 
 export const ENGINE_LOCAL_LABEL = "本机转写"
-export const ENGINE_LOCAL_HINT = "需下载模型；音频在本机 Companion 临时转写"
+export const ENGINE_LOCAL_HINT = "需下载模型；音频在桌面端临时转写"
 
 // #259 — Windows SAPI system engine (win32 only; probe-gated).
 export const ENGINE_SYSTEM_LABEL = "Windows 系统语音识别"
@@ -53,7 +53,7 @@ export const SYSTEM_UNAVAILABLE_REASON_LABEL = "当前设备不支持（仅 Wind
  */
 export const BROWSER_PRIVACY_COPY =
   "可选麦克风：浏览器将语音转成文字后填入输入框，默认不自动发送。转写可能使用 Chrome " +
-  "语音服务（音频可能经网络发送至浏览器厂商），不经过 CMspark Companion。发送后的文字与键入相同，仍受现有确认与信任设置约束。" +
+  "语音服务（音频可能经网络发送至浏览器厂商），不经过 CMspark 桌面端。发送后的文字与键入相同，仍受现有确认与信任设置约束。" +
   "若当前浏览器不支持网页语音识别，请使用系统听写。"
 
 /**
@@ -61,7 +61,7 @@ export const BROWSER_PRIVACY_COPY =
  * MUST NOT claim audio bypasses Companion — audio goes Ext → Companion tmp → whisper.
  */
 export const LOCAL_PRIVACY_COPY =
-  "本机转写：麦克风音频经鉴权通道送至本机 Companion，写入临时文件后由本机 Whisper 识别，" +
+  "本机转写：麦克风音频经鉴权通道送至桌面端，写入临时文件后由本机 Whisper 识别，" +
   "结果填入草稿（默认不自动发送）；识别后删除临时音频，不保证 OS 交换/崩溃转储等零痕迹。" +
   "发送后的文字与键入相同，仍受现有确认与信任设置约束。模型需用户显式下载（HTTPS + 校验）。" +
   "与电脑控制实验模型同时使用可能占用大量内存。"
@@ -71,7 +71,7 @@ export const LOCAL_PRIVACY_COPY =
  * (Ext → Companion tmp → System.Speech); recognition is fully offline.
  */
 export const SYSTEM_PRIVACY_COPY =
-  "系统语音识别：麦克风音频经鉴权通道送至本机 Companion，写入临时文件后由 Windows 系统" +
+  "系统语音识别：麦克风音频经鉴权通道送至桌面端，写入临时文件后由 Windows 系统" +
   "System.Speech 离线识别（不经云端），结果填入草稿（默认不自动发送）；识别后删除临时音频，" +
   "不保证 OS 交换/崩溃转储等零痕迹。发送后的文字与键入相同，仍受现有确认与信任设置约束。" +
   "仅 Windows 可用；不支持的语言会如实报错。"
@@ -107,7 +107,7 @@ export const VOICE_STATUS_STARTING_DOWNLOAD = "正在开始下载…"
 
 /** get_state / mutators: background refused because WS not up. */
 export const VOICE_ERR_COMPANION_DISCONNECTED =
-  "Companion 未连接。请确认菜单栏 CMspark 已启动且 Side Panel 显示已连接。"
+  "桌面端未连接。请打开 CMspark，在侧栏重新连接。"
 
 // --- Fallback + download source (auto-fallback / HF mirror) -------------------
 
@@ -124,11 +124,11 @@ export const VOICE_DOWNLOAD_ENDPOINT_HINT =
 
 /** get_state never filled voiceModel within the settings-open timeout. */
 export const VOICE_ERR_STATE_TIMEOUT =
-  "未能获取本机模型状态。请确认 Companion 已连接，然后关闭并重新打开设置；若仍无效请在 chrome://extensions 重载扩展。"
+  "未能获取本机模型状态。请确认桌面端已连接，然后关闭并重新打开设置；若仍无效请在 chrome://extensions 重载扩展。"
 
 /** download accepted by SW but no companion progress/state within timeout. */
 export const VOICE_ERR_DOWNLOAD_NO_PROGRESS =
-  "下载指令已发出，但未收到 Companion 进度。请确认 Companion 在运行，或重载扩展后重试。"
+  "下载指令已发出，但未收到桌面端进度。请确认桌面端在运行，或重载扩展后重试。"
 
 export type VoiceSettingsSendResult = { ok: true } | { ok: false; error: string }
 
@@ -158,7 +158,7 @@ export function parseVoiceSettingsSendResponse(
 /** Map SW / transport English or technical strings to settings-facing Chinese. */
 export function mapVoiceTransportError(error: string): string {
   if (!error) return VOICE_ERR_COMPANION_DISCONNECTED
-  if (/Companion 未连接|未连接/.test(error)) {
+  if (/未连接/.test(error)) {
     return /Companion/.test(error) ? error : VOICE_ERR_COMPANION_DISCONNECTED
   }
   if (/Service worker|未初始化|重载扩展/i.test(error)) {

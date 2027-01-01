@@ -14,11 +14,12 @@ pub(crate) use tools::classify_raw_receipt;
 pub(crate) use tools::tests as tool_fixture;
 #[cfg(feature = "native-runtime")]
 pub(crate) use tools::{
-    BeforeRoundUpdate, DispatchOutcome, FinalResponseGate, MAX_TOOLS, OUTCOME_UNKNOWN_NOTICE,
-    PreflightDenial, RECOVERABLE_LIMIT_EXCEEDED, ReceiptClassification, ScrollExpectation,
-    ToolBudget, ToolDiagnostic, WALL_CLOCK_EXCEEDED, classify_raw_receipt_for_tool,
-    classify_settled_receipt_for_tool, is_side_effect_tool, receipt_proves_not_dispatched,
-    valid_create_tab_raw_data, valid_scroll_execution_evidence, validate_failure_receipt_schema,
+    BOARD_RECHECK, BeforeRoundUpdate, DispatchOutcome, FinalResponseGate, MAX_TOOLS,
+    OUTCOME_UNKNOWN_NOTICE, PreflightDenial, RECOVERABLE_LIMIT_EXCEEDED, ReceiptClassification,
+    ScrollExpectation, ToolBudget, ToolDiagnostic, WALL_CLOCK_EXCEEDED,
+    classify_raw_receipt_for_tool, classify_settled_receipt_for_tool, is_side_effect_tool,
+    receipt_proves_not_dispatched, valid_create_tab_raw_data, valid_scroll_execution_evidence,
+    validate_failure_receipt_schema,
 };
 
 use crate::transport::run;
@@ -44,7 +45,21 @@ const BAD_ADDRESS: &str = "请填写本机地址，例如 http://127.0.0.1:8000/
 const BAD_RESPONSE: &str = "模型服务返回的格式不符合所选协议";
 const SERVICE_ERROR: &str = "模型服务报告错误，请检查所选模型和服务状态";
 const TOO_LARGE: &str = "模型服务返回的数据过大，已停止接收";
-const TIMED_OUT: &str = "等待模型服务超时，请检查连接和模型状态";
+pub(crate) const TIMED_OUT: &str = "等待模型服务超时，请检查连接和模型状态";
+const LOST_BODY: &str = "与模型服务的连接意外中断";
+
+#[cfg(feature = "native-runtime")]
+pub(crate) fn interrupted_request(error: &str) -> bool {
+    matches!(
+        error,
+        LOST_BODY
+            | endpoint::CONNECT
+            | endpoint::LOCAL_CONNECT
+            | crate::transport::CONNECT
+            | crate::transport::NO_RESPONSE
+            | crate::transport::HANDSHAKE
+    )
+}
 const MAX_REQUEST: usize = 4 * 1024 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_EVENT: usize = 1024 * 1024;
@@ -95,7 +110,10 @@ impl Cancellation<'_> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Value, String> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| BAD_RESPONSE)?;
+    // A gateway may close a truncated document with a valid HTTP length.
+    // An unfinished value is a lost reply, never an executable tool call.
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|e| if e.is_eof() { LOST_BODY } else { BAD_RESPONSE })?;
     if !value["error"].is_null() {
         return Err(SERVICE_ERROR.into());
     }
@@ -135,7 +153,7 @@ fn body_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
     if error.is::<LengthLimitError>() {
         TOO_LARGE.into()
     } else {
-        "与模型服务的连接意外中断".into()
+        LOST_BODY.into()
     }
 }
 
@@ -366,6 +384,10 @@ impl Endpoint {
             };
             let mut consume = |data: &[u8]| {
                 cancel.check()?;
+                #[cfg(test)]
+                if let Some(probe) = &self.live_probe {
+                    probe.response(data);
+                }
                 answer.consume(data, &mut emit)
             };
             while let Some(frame) = {
@@ -404,6 +426,10 @@ impl Endpoint {
                 }
             }
             if json_mode == Some(true) {
+                #[cfg(test)]
+                if let Some(probe) = &self.live_probe {
+                    probe.response(&json_bytes);
+                }
                 let value = parse(&json_bytes)?;
                 answer.complete_json(&value, &mut emit)?;
                 return answer.finish();

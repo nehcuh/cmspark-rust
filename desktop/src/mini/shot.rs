@@ -5,6 +5,19 @@ use gpui_kit::{Bounds, Context, Div, ParentElement, Pixels, Styled, div, px, rgb
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+// Only a preview with a resize action may keep a larger PNG locally.
+// Clipboard, todo storage and the Vision decoder still require <= 6 MiB.
+pub(super) const PREVIEW_LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const PNG_LIMIT: usize = 6 * 1024 * 1024;
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn capture_limit(purpose: Shot) -> usize {
+    match purpose {
+        Shot::Ask | Shot::Translate | Shot::Ocr => PREVIEW_LIMIT,
+        Shot::Copy | Shot::Todo => PNG_LIMIT,
+    }
+}
+
 pub(super) fn validate_delay(seconds: u8) -> Result<Duration, &'static str> {
     if matches!(seconds, 0 | 3 | 5 | 10) {
         Ok(Duration::from_secs(seconds.into()))
@@ -16,9 +29,11 @@ pub(super) fn validate_delay(seconds: u8) -> Result<Duration, &'static str> {
 pub(super) fn hint(purpose: Shot, delay: Duration) -> String {
     let action = match purpose {
         Shot::Copy => "复制截图",
-        Shot::Ask => "截图提问",
-        Shot::Translate => "截图翻译",
-        Shot::Ocr => "识别文字",
+        Shot::Ask => "截图提问 · 需本机图片模型",
+        Shot::Translate if cfg!(target_os = "macos") => "系统识字 · 翻译需本机模型",
+        Shot::Translate => "截图翻译 · 需本机图片模型",
+        Shot::Ocr if cfg!(target_os = "macos") => "系统识别文字",
+        Shot::Ocr => "识别文字 · 需本机图片模型，可先预览",
         Shot::Todo => "截图待办",
     };
     if delay.is_zero() {
@@ -94,6 +109,15 @@ pub(super) fn publish<T>(
                     use gpui_kit::{ClipboardItem, Image, ImageFormat};
                     let image = Image::from_bytes(ImageFormat::Png, bytes);
                     cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                    #[cfg(windows)]
+                    if !cx.read_from_clipboard().is_some_and(|item| {
+                        item.entries().iter().any(|entry| matches!(entry,
+                            gpui_kit::ClipboardEntry::Image(actual) if actual.bytes() == image.bytes()
+                        ))
+                    }) {
+                        mini.note("无法确认截图已复制，请稍后重试。", cx);
+                        return;
+                    }
                 }
                 mini.note("截图已复制", cx);
             } else {

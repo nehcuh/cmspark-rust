@@ -16,7 +16,7 @@ export const PANEL_INFO = {
   meeting: { label: "会议", hint: "查阅转写、纪要和录制，或开始会议", group: "查找资料" },
   packs: { label: "场景与专家", hint: "按任务或角色选模板，管理本对话的工作目录", group: "用于对话" },
   skills: { label: "技能", hint: "管理可复用的步骤，按需用于对话", group: "用于对话" },
-  board: { label: "任务板", hint: "跟踪对话中的子任务、进度与执行结果", group: "追踪执行" },
+  board: { label: "任务板", hint: "跟踪对话中的子任务、进度与执行结果，按材料交付及核查", group: "追踪执行" },
   history: { label: "操作记录", hint: "核对工具调用、失败原因与操作日志", group: "追踪执行" },
   mcp: { label: "MCP", hint: "连接外部工具服务器，检查连接状态", group: "管理连接" },
   apps: { label: "应用", hint: "管理本机应用和允许使用的操作", group: "管理连接" },

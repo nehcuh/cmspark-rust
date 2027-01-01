@@ -85,7 +85,7 @@ export function CodingHandoffSettingsSection({
     const reqId = nextAcpListRequestId(type)
     setBusy(type === "acp.rediscover" ? "rediscover" : "adopt")
     const needsApproval = nativeReview && type !== "acp.rediscover"
-    setFlash(needsApproval ? { text: "请在桌面的「程序与工具」核对本次更改。", tone: "status" } : null)
+    setFlash(needsApproval ? { text: "请在桌面点击「待审批」，核对本次更改。", tone: "status" } : null)
     let settled = false
     let timer: ReturnType<typeof setTimeout> | null = null
     const cleanup = () => {
@@ -133,18 +133,18 @@ export function CodingHandoffSettingsSection({
     }
     chrome.runtime?.onMessage?.addListener?.(onMessage)
     timer = setTimeout(() => {
-      finish("操作结果未知，请检查 Companion 连接后刷新核对", "alert")
+      finish("操作结果未知，请检查桌面端连接后刷新核对", "alert")
     }, needsApproval ? 95_000 : 10000)
     try {
       const request = type === "acp.toggle_enabled" ? { type, id: reqId, enabled: !acpEnabled } : { type, id: reqId }
       chrome.runtime.sendMessage(request, (resp?: { ok?: boolean; error?: string }) => {
         const channel = chrome.runtime?.lastError?.message
         if (channel || resp?.ok === false) {
-          finish(channel || resp?.error || "请求未送达，请检查 Companion 连接", "alert")
+          finish(channel || resp?.error || "请求未送达，请检查桌面端连接", "alert")
         }
       })
     } catch (err) {
-      finish(err instanceof Error ? err.message : "请求未送达，请检查 Companion 连接", "alert")
+      finish(err instanceof Error ? err.message : "请求未送达，请检查桌面端连接", "alert")
     }
   }
 
@@ -165,7 +165,7 @@ export function CodingHandoffSettingsSection({
               <strong>{a.display_name}</strong>
               <span style={styles.agentMeta}>{a.enabled ? "逐次批准" : "暂不可用"}</span>
             </li>)}
-          </ul> : <p style={styles.hint}>请在桌面的「工作资源 → 程序与工具」中保存 ACP 连接。只有你选择分享的名称会显示在这里。</p>}
+          </ul> : <p style={styles.hint}>请在桌面「设置 → ACP 智能体」选择「允许扩展查看名称」，再保存连接。这里只显示你分享的名称。</p>}
         </div>
         <button type="button" style={styles.redetect} disabled={busy !== "none"}
           onClick={() => runList("acp.rediscover", "已核对本机连接")}>重新检查连接</button>

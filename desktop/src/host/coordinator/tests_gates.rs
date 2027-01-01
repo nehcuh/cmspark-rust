@@ -1547,7 +1547,7 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
         w.render_frame(cx);
         w.click("task-mode-public", cx);
         assert_eq!(app.read(cx).host.task_mode, TaskMode::PublicBrowse);
-        w.click("task-mode-chrome", cx);
+        w.click("web-turn", cx);
         assert_eq!(app.read(cx).host.task_mode, TaskMode::MyChrome);
         assert!(app.read(cx).web_open());
         w.click("task-mode-chat", cx);
@@ -1588,6 +1588,7 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
                 s.host.peers.insert(mpeer);
                 s.host.browser.connect(mpeer, "panel", "gate05-mini");
                 s.host.tools = true;
+                s.set_task_mode(TaskMode::ChatOnly);
                 crate::mini::chat::open(s, cx);
             });
         })
@@ -1639,7 +1640,21 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
             w.click("overlay-send", cx);
         })
         .unwrap();
-        assert_eq!(mapp.read_with(cx, |s, _| s.host.task_mode), TaskMode::Auto);
+        mapp.read_with(cx, |s, _| {
+            assert_eq!(s.host.task_mode, TaskMode::ChatOnly);
+            assert_eq!(s.host.quick_task_mode, TaskMode::Auto);
+            let task = s
+                .host
+                .coordinator
+                .latest_task_for_thread(&s.studio.quick.thread)
+                .unwrap();
+            assert_eq!(task.domain, TrustDomain::IsolatedCdp);
+            assert_eq!(task.surface, ResearchSurface::Mini);
+            assert_eq!(task.mode, TaskMode::Auto);
+            let note = s.search_provider_impact().unwrap();
+            assert!(note.contains("主窗口、Mini"));
+            assert!(!note.contains("将停止"), "a direct URL is not a search");
+        });
         let w1 = Instant::now();
         while mapp.read_with(cx, |s, _| s.busy()) {
             assert!(w1.elapsed() < Duration::from_secs(10));
@@ -1707,7 +1722,7 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
         })
         .unwrap();
         assert_eq!(
-            mapp.read_with(cx, |s, _| s.host.task_mode),
+            mapp.read_with(cx, |s, _| s.host.quick_task_mode),
             TaskMode::ChatOnly
         );
         let w3 = Instant::now();
@@ -1719,11 +1734,11 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
         }
         assert_eq!(mini_isolated_launches.load(Ordering::SeqCst), 1);
 
-        // Mode 4: Mini click `quick-mode-chrome` -> `MyChrome` opens Chrome review!
+        // The one-turn page action must not overwrite Mini's text-only preference.
         cx.update_window(quick_win, |_, w, cx| {
             use gpui_kit::{base::Root, test::TestWindowExt};
             w.render_frame(cx);
-            w.click("quick-mode-chrome", cx);
+            w.click("quick-web", cx);
             let ov = Root::read(w, cx)
                 .view()
                 .clone()
@@ -1733,8 +1748,8 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
         })
         .unwrap();
         assert_eq!(
-            mapp.read_with(cx, |s, _| s.host.task_mode),
-            TaskMode::MyChrome
+            mapp.read_with(cx, |s, _| s.host.quick_task_mode),
+            TaskMode::ChatOnly
         );
         cx.update_window(quick_win, |_, w, cx| {
             use gpui_kit::{base::Root, test::TestWindowExt};
@@ -1753,7 +1768,7 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
         })
         .unwrap();
         assert_eq!(
-            mapp.read_with(cx, |s, _| s.host.task_mode),
+            mapp.read_with(cx, |s, _| s.host.quick_task_mode),
             TaskMode::PublicBrowse
         );
         mmodel_srv.join().unwrap();
@@ -1826,7 +1841,7 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
             // and submit -> stale review cleared, ChatOnly!
             use gpui_kit::test::TestWindowExt;
             w.render_frame(cx);
-            w.click("task-mode-chrome", cx);
+            w.click("web-turn", cx);
             assert!(rapp.read(cx).web_open());
             w.click("task-mode-auto", cx);
             assert!(
@@ -1885,12 +1900,11 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
             .expect("Mini quick window opened");
 
         // Subtest 8B (`R3-P1-06`, `R4-P1-06`):
-        // 1. Cross-surface invalidation (`R4-P1-06`): Open Chrome review in Mini, then switch
-        //    Main to `Auto` -> Mini's workspace observer MUST immediately clear Mini's review!
+        // 1. Main and Mini own independent drafts and reviews.
         cx.update_window(qwin, |_, w, cx| {
             use gpui_kit::{base::Root, test::TestWindowExt};
             w.render_frame(cx);
-            w.click("quick-mode-chrome", cx);
+            w.click("quick-web", cx);
             let ov = Root::read(w, cx)
                 .view()
                 .clone()
@@ -1915,13 +1929,14 @@ fn phase2b_gate05_main_and_mini_four_mode_routing_connected_chrome_and_mixed_his
                 .downcast::<crate::host::overlay::Overlay>()
                 .unwrap();
             assert!(
-                !ov.read(cx).web_review_active_for_test(),
-                "Main switch to Auto MUST invalidate Mini's stale Chrome review (`R4-P1-06`)"
+                ov.read(cx).web_review_active_for_test(),
+                "Changing Main should not dismiss Mini's own review"
             );
             // 2. Also verify offline veto on Mini Auto directly clears an ACTIVE review & sends!
             //    And when Mini has attached files, offline veto MUST return `Delivery::Text` (`R4-P2-03`)!
             rapp.update(cx, |s, _| {
                 s.studio.quick.files = Some(crate::mini::chat::Files {
+                    parts: Vec::new(),
                     selection: uuid::Uuid::new_v4(),
                     names: vec!["notes.txt".into()],
                     background: "local note".into(),
@@ -14885,13 +14900,14 @@ fn phase2b_r12_tools_disable_sidepanel_abort_confirm_stop_mini_and_settings_repa
 
         cx.update_window(win, |_, w, cx| {
             w.render_frame(cx);
+            assert!(w.try_find("desktop-confirm-stop").is_none());
+            assert!(w.try_find("desktop-confirm-allow").is_none());
+            let origin_id =
+                gpui_kit::SharedString::from(format!("desktop-confirm-open-{confirm_pub_id}"));
+            assert!(w.find(origin_id.clone()).visible());
+            w.click(origin_id, cx);
+            w.render_frame(cx);
             assert!(w.find("desktop-confirm-stop").visible());
-            let short_id = &confirm_pub_id[..confirm_pub_id.len().min(8)];
-            let origin_id = gpui_kit::SharedString::from(format!("desktop-confirm-origin-{short_id}"));
-            assert!(
-                w.find(origin_id).visible(),
-                "Fresh chat approval card MUST render cross-thread attribution badge for #{short_id} (`R11-P2-06`)"
-            );
         })
         .unwrap();
 
@@ -21119,9 +21135,10 @@ fn phase2b_round17_all_6_gates(cx: &mut TestAppContext) {
         let (base, _reqs, _srv) = serve_scripted(vec![]);
         configure_local_model_and_public_consent(cx, win, &app, &base, &[ResearchSurface::Main]);
 
-        // (a) Desktop `Workspace::remove(true)` path
+        // (a) Desktop removal is reversible until the user confirms a purge.
         cx.update_window(win, |_, w, cx| {
-            app.update(cx, |s, cx| {
+            use gpui_kit::test::TestWindowExt;
+            let (thread, ticket) = app.update(cx, |s, cx| {
                 let db = s.local.as_mut().unwrap();
                 let req = db.begin_web("删除清理台账").unwrap();
                 let ticket = req.ticket;
@@ -21147,6 +21164,19 @@ fn phase2b_round17_all_6_gates(cx: &mut TestAppContext) {
                     "R16-P2-01(a): Desktop delete must succeed, got notice: {}",
                     s.notice
                 );
+                assert!(s.host.op_ledger.has_unresolved_or_uncertain_for_ticket(ticket));
+                assert_eq!(s.local.as_ref().unwrap().recycled(Some(thread)).unwrap().len(), 1);
+                (thread, ticket)
+            });
+            w.render_frame(cx);
+            w.click("recycle-bin", cx);
+            w.render_frame(cx);
+            w.click(("purge-trash", thread as usize), cx);
+            w.render_frame(cx);
+            w.click("confirm-purge", cx);
+            w.render_frame(cx);
+            app.update(cx, |s, _| {
+                assert!(s.local.as_ref().unwrap().recycled(Some(thread)).unwrap().is_empty());
                 assert!(
                     !s.host.op_ledger.has_unresolved_or_uncertain_for_ticket(ticket),
                     "R16-P2-01(a): Desktop conversation deletion MUST reclaim retained op_ledger entries!"

@@ -187,18 +187,16 @@ export function buildFleetStopAllMessage(scope: FleetScope): {
     return {
       type: "fleet.stop_all",
       orchestrator_run_id: scope.runId,
-      confirmText:
-        "停止当前 run 的全部子任务？将中止该 run 下 worker LLM、拒绝待确认，并释放相关 tab 锁。",
-      stopTitle: "停止当前 run 的全部 worker",
+      confirmText: "停止本次任务下所有正在执行的子任务？其他任务组不受影响。已经发生的操作不会撤销。",
+      stopTitle: "停止本次任务下的所有子任务",
     }
   }
   if (scope.kind === "parent") {
     return {
       type: "fleet.stop_all",
       parent_thread_id: scope.parentId,
-      confirmText:
-        "停止本会话相关子任务？将中止该会话下 worker LLM、拒绝待确认，并释放相关 tab 锁。",
-      stopTitle: "停止本会话相关 worker",
+      confirmText: "停止当前对话下所有正在执行的子任务？其他对话的子任务不受影响。已经发生的操作不会撤销。",
+      stopTitle: "停止当前对话下的所有子任务",
     }
   }
   return {

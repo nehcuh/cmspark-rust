@@ -30,6 +30,78 @@ fn request(state: &State, tier: Tier) -> Value {
     ask
 }
 
+fn scope_case(id: &str) -> Value {
+    let examples: Value =
+        serde_json::from_str(include_str!("../../../../docs/design/behavior-cases.json")).unwrap();
+    examples["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+fn scoped_request(state: &State, tier: Tier, scope: Value) -> Value {
+    json!({"type":"native.cruise.set","id":"scope","tier":tier.wire(),
+        "expected_revision":state.revision.to_string(),"user_gesture":true,"scope":scope})
+}
+
+#[test]
+fn scope_empty_or_legacy_never_means_all_and_rejection_preserves_the_previous_grant() {
+    let mut state = State::default();
+    let empty = scope_case("scope.empty");
+    let old = scope_case("scope.legacy");
+    let all = json!({"kind":"all_supported"});
+    let mut legacy = request(&state, Tier::Browser);
+    legacy["sites"] = old["given"]["legacy"]["sites"].clone();
+    assert!(state.request(binding(), &legacy).is_err());
+    for invalid in [
+        json!({"kind":"sites","sites":empty["given"]["sites"]}),
+        json!({"kind":"all_supported","sites":[]}),
+        json!({"kind":"sites"}),
+        json!({"kind":"*"}),
+        json!(null),
+    ] {
+        let ask = scoped_request(&state, Tier::Browser, invalid);
+        assert_eq!(
+            state.request(binding(), &ask).is_ok(),
+            empty["expect"]["submitted"]
+        );
+        assert!(state.review().is_none());
+    }
+    assert_eq!(
+        state.within_scope(Some("https://other.test"), None),
+        old["expect"]["allSupported"]
+    );
+    let rejected = scope_case("scope.reject");
+    let limited = json!({"kind":"sites","sites":rejected["given"]["sites"]});
+    let ask = scoped_request(&state, Tier::Browser, limited.clone());
+    state.request(binding(), &ask).unwrap();
+    assert!(state.review_decision(state.revision, true, Some(&binding())));
+    let ticket = state.ticket(&binding());
+    let ask = scoped_request(&state, Tier::Browser, all.clone());
+    state.request(binding(), &ask).unwrap();
+    assert!(!state.within_scope(Some("https://other.test"), None));
+    assert!(!state.review_decision(state.revision, false, Some(&binding())));
+    assert_eq!(json!(state.active_sites()), rejected["expect"]["sites"]);
+    assert_eq!(state.ticket(&binding()), ticket);
+    let ask = scoped_request(&state, Tier::Browser, all);
+    state.request(binding(), &ask).unwrap();
+    assert!(state.review_decision(state.revision, true, Some(&binding())));
+    assert_ne!(state.ticket(&binding()), ticket);
+    let current = state.ticket(&binding());
+    assert!(state.consume(1, current, Tier::Browser, &binding()));
+    let narrow = scoped_request(&state, Tier::Browser, limited);
+    state.request(binding(), &narrow).unwrap();
+    assert_eq!(state.ticket(&binding()), current);
+    assert!(state.review().is_none());
+    assert!(state.within_scope(Some("https://example.org"), None));
+    assert!(!state.within_scope(Some("https://other.test"), None));
+    assert!(!state.permits_single_site_home());
+    assert_eq!(state.active.unwrap().remaining, LIMIT - 1);
+}
+
 fn arm(state: &mut State, tier: Tier) -> Uuid {
     state.request(binding(), &request(state, tier)).unwrap();
     assert!(state.review_decision(state.revision, true, Some(&binding())));
@@ -134,6 +206,18 @@ fn paired_panel_asks_but_only_desktop_can_enable_and_downgrade_is_immediate(
                 frame_v1["config"]["native_cruise"]["action_class_v2"],
                 false
             );
+            let ask = scoped_request(
+                &s.host.cruise,
+                Tier::Protocol,
+                json!({"kind":"all_supported"}),
+            );
+            s.host
+                .browser
+                .negotiate_capabilities(peer, &json!({"caps":["receipt_v2","action_class_v2"]}))
+                .unwrap();
+            s.handle_host(peer, ask.clone(), w, cx);
+            assert_eq!(read(&mut socket)["family"], "native.cruise");
+            assert!(s.host.cruise.review().is_none());
             s.host
                 .browser
                 .negotiate_capabilities(
@@ -150,10 +234,15 @@ fn paired_panel_asks_but_only_desktop_can_enable_and_downgrade_is_immediate(
             assert_eq!(frame["config"]["native_cruise"]["available"], true);
             assert_eq!(frame["config"]["native_cruise"]["action_class_v2"], true);
             assert_eq!(frame["config"]["native_cruise"]["grant_version"], 2);
-            let ask = request(&s.host.cruise, Tier::Protocol);
+            assert_eq!(frame["config"]["native_cruise"]["cruise_scope_v1"], true);
+            s.page(crate::Page::Meetings, w, cx);
             s.handle_host(peer, ask.clone(), w, cx);
+            assert!(s.page == crate::Page::Meetings);
             let status = read(&mut socket);
             assert_eq!(status["pending"], "full_protocol");
+            assert_eq!(status["pending_scope"], ask["scope"]);
+            assert!(status.get("scope").is_none());
+            assert!(s.host.cruise.review_scope().contains("不限网站"));
             assert_eq!(status["tier"], "off");
             assert!(!s.host.tools);
             s.handle_host(peer, ask, w, cx);
@@ -162,8 +251,10 @@ fn paired_panel_asks_but_only_desktop_can_enable_and_downgrade_is_immediate(
         w.render_frame(cx);
         assert!(w.find("cruise-approve").visible());
         w.click("cruise-approve", cx);
+        assert!(app.read(cx).page == crate::Page::Meetings);
         let on = read(&mut socket);
         assert_eq!(on["tier"], "full_protocol");
+        assert_eq!(on["scope"], json!({"kind":"all_supported"}));
         assert_eq!(on["remaining"], LIMIT);
         app.update(cx, |s, cx| {
             assert!(s.host.tools);
@@ -185,6 +276,200 @@ fn paired_panel_asks_but_only_desktop_can_enable_and_downgrade_is_immediate(
         });
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn live_status_routes_cruise_and_conversation_approvals_without_losing_drafts(
+    cx: &mut TestAppContext,
+) {
+    let root = private_test_dir();
+    let (server, mut socket, peer, _rx) = paired(root.path(), false);
+    let (window, app) = fixture(cx, false);
+    cx.update_window(window, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.model.update(cx, |i, cx| i.set_value("fixture", w, cx));
+            s.settings(true, w, cx);
+            s.host.server = Some(server);
+            s.host.peers.insert(peer);
+            s.host.browser.connect(peer, "panel", "test");
+            s.host
+                .browser
+                .negotiate_capabilities(peer, &json!({"caps":browser::protocol_v2::HOST_V2_CAPS}))
+                .unwrap();
+            s.toggle_host_tools();
+            s.page(crate::Page::Chat, w, cx);
+            s.set_input("留在原对话的草稿".into(), w, cx);
+            s.collapsed = true;
+            s.drawer = true;
+            let ask = scoped_request(
+                &s.host.cruise,
+                Tier::Browser,
+                json!({"kind":"all_supported"}),
+            );
+            s.handle_host(peer, ask, w, cx);
+            assert_eq!(read(&mut socket)["pending"], "browser");
+        });
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).live_status_counts(), (1, 0));
+        w.click("sidebar-live-status", cx);
+        w.render_frame(cx);
+        assert!(app.read(cx).page == crate::Page::Chat);
+        assert!(!app.read(cx).drawer);
+        assert_eq!(
+            app.read(cx).input.read(cx).value().as_ref(),
+            "留在原对话的草稿"
+        );
+        assert!(w.find("cruise-approve").visible());
+        w.click("cruise-deny", cx);
+        w.render_frame(cx);
+        assert!(read(&mut socket)["pending"].is_null());
+        assert_eq!(app.read(cx).live_status_counts(), (0, 0));
+        let _reply = app.update(cx, |s, cx| {
+            let ask = scoped_request(&s.host.cruise, Tier::Full, json!({"kind":"all_supported"}));
+            s.handle_host(peer, ask, w, cx);
+            assert_eq!(read(&mut socket)["pending"], "full");
+            let db = s.local.as_mut().unwrap();
+            db.host_create(&json!({"id":"pending-order","alias":"核对订单"}))
+                .unwrap();
+            let row = db.host_id("pending-order", false).unwrap();
+            let req = db.host_begin(row, "核对订单", None, None).unwrap();
+            db.start_operation(req.ticket, "list_tabs").unwrap();
+            s.host.track(db, req.ticket, Some(peer), false);
+            let (_, reply) = s
+                .host
+                .browser_dispatch_for_test(peer, "pending-order", "list_tabs", json!({}))
+                .unwrap();
+            cx.notify();
+            reply
+        });
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).live_status_counts().0, 2);
+        w.click("header-live-status", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.read(cx).desktop_confirmation_thread(),
+            Some("pending-order")
+        );
+        assert!(w.find("desktop-confirm-deny").visible());
+        assert!(w.find("cruise-deny").visible());
+        app.update(cx, |s, cx| {
+            // The UI must discard stale cards even before the next host timer tick.
+            s.host.cruise.review.as_mut().unwrap().until = Instant::now();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).live_status_counts().0, 1);
+        assert!(w.try_find("cruise-deny").is_none());
+        assert!(w.find("desktop-confirm-deny").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn manual_review_can_be_cancelled_or_approved_but_never_creates_a_cruise(cx: &mut TestAppContext) {
+    let root = private_test_dir();
+    let (server, mut socket, peer, _rx) = paired(root.path(), false);
+    let (window, app) = fixture(cx, false);
+    cx.update_window(window,|_,w,cx|{
+        app.update(cx,|s,cx|{
+            s.model.update(cx, |i,cx|i.set_value("fixture",w,cx));
+            s.settings(true,w,cx);
+            s.host.server=Some(server);
+            s.host.peers.insert(peer);
+            s.host.browser.connect(peer,"panel","test");
+            s.host.browser.negotiate_capabilities(peer,&json!({"type":"client.capabilities","id":"cap","caps":crate::host::browser::protocol_v2::HOST_V2_CAPS})).unwrap();
+            let ask=|state:&State|json!({"type":"native.cruise.ask_each","id":"manual","user_gesture":true,"expected_revision":state.revision.to_string()});
+            let request0=ask(&s.host.cruise);
+            for (field,value) in [("tier",json!("full")),("user_gesture",json!(false)),("scope",json!({"kind":"all_supported"}))] {
+                let mut invalid=request0.clone();
+                invalid[field]=value;
+                s.handle_host(peer,invalid,w,cx);
+                assert_eq!(read(&mut socket)["type"],"error");
+                assert!(s.host.cruise.review().is_none());
+            }
+            s.handle_host(peer,request0.clone(),w,cx);
+            let status=read(&mut socket);
+            assert_eq!(status["confirm_each_v1"],true);
+            assert_eq!(status["pending_each"],true);
+            assert!(status["pending"].is_null() && status.get("pending_scope").is_none());
+            assert!(!s.host.tools);
+            let old=s.host.cruise.revision;
+            s.handle_host(peer,request(&s.host.cruise,Tier::Off),w,cx);
+            assert_eq!(read(&mut socket)["pending_each"],false);
+            s.review_cruise(old,true,cx);
+            assert_eq!(read(&mut socket)["tools_enabled"],false);
+            s.handle_host(peer,request0,w,cx);
+            assert_eq!(read(&mut socket)["type"],"error");
+            s.handle_host(peer,ask(&s.host.cruise),w,cx);
+            assert_eq!(read(&mut socket)["pending_each"],true);
+        });
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).live_status_counts().0, 1);
+        w.click("cruise-approve",cx);
+        let approved=read(&mut socket);
+        assert_eq!(approved["tools_enabled"],true);
+        assert_eq!(approved["tier"],"off");
+        assert_eq!(approved["remaining"],0);
+        assert_eq!(approved["pending_each"],false);
+        assert!(approved.get("scope").is_none());
+        assert!(app.read(cx).current_cruise_ticket(peer).is_none());
+        assert_eq!(app.read(cx).live_status_counts().0, 0);
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn first_read_grants_require_an_explicit_current_review_and_never_grant_files_or_images(
+    cx: &mut TestAppContext,
+) {
+    use crate::store::taints::DataCategory::*;
+    for action in ["取消", "过期", "保存授权并批准"] {
+        let root = private_test_dir();
+        let (server, mut socket, peer, _rx) = paired(root.path(), false);
+        let (window, app) = fixture(cx, false);
+        cx.update_window(window, |_,w,cx| {
+            app.update(cx, |s,cx| {
+                s.model.update(cx,|i,cx|i.set_value("fixture",w,cx));
+                s.settings(true,w,cx);
+                s.host.server=Some(server);
+                s.host.peers.insert(peer);
+                s.host.browser.connect(peer,"panel","test");
+                s.host.browser.negotiate_capabilities(peer,&json!({"type":"client.capabilities","id":"cap","caps":crate::host::browser::protocol_v2::HOST_V2_CAPS})).unwrap();
+                let ask=scoped_request(&s.host.cruise,Tier::Browser,json!({"kind":"all_supported"}));
+                s.handle_host(peer,ask,w,cx);
+                assert_eq!(read(&mut socket)["pending"],"browser");
+            });
+            w.render_frame(cx);
+            w.click("cruise-approve-with-reading",cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        if action == "过期" {
+            cx.update(|cx| {
+                app.update(cx, |s, _| {
+                    s.host.cruise.review.as_mut().unwrap().until = Instant::now()
+                })
+            });
+        }
+        cx.simulate_prompt_answer(if action == "取消" {
+            "取消"
+        } else {
+            "保存授权并批准"
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            let r = s.current_receiver().unwrap();
+            let grants = s.local.as_ref().unwrap().receiver_grants(&r).unwrap();
+            let accepted = action == "保存授权并批准";
+            assert_eq!(s.host.cruise.tier() == Tier::Browser, accepted);
+            assert_eq!(s.host.tools, accepted);
+            for cat in [TabMetadataDisclosure, LoggedInChromeRead] {
+                assert_eq!(grants.permits_category(&r, cat), accepted);
+            }
+            for cat in [PublicResearch, VisualFrames, LocalFilesDisclosure] {
+                assert!(!grants.permits_category(&r, cat));
+            }
+        });
+    }
 }
 
 #[test]

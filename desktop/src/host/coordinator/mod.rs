@@ -950,7 +950,7 @@ impl TaskCoordinator {
         task.record_event(TaskEvent::LoginWallDetected {
             task_id: task_id.to_owned(),
             display_url,
-            message: "检测到登录页或验证码表单，独立无头浏览器已暂停，不会自动升级到你的 Chrome。如需操作已登录页面，请手动切换到「我的 Chrome」并选择目标标签页。".into(),
+            message: "检测到登录页或验证码表单，独立无头浏览器已暂停，不会自动升级到你的 Chrome。可在 Chrome 侧栏继续，或点「当前页」核对目标标签页。".into(),
         });
         drop(inner);
         drain_publisher(Some(publisher));

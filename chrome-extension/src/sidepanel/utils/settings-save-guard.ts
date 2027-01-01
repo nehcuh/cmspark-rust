@@ -63,7 +63,7 @@ export interface SubmitImmediateSaveParams {
  */
 export function submitImmediateConfigSave(params: SubmitImmediateSaveParams): string | null {
   if (params.connectionState !== "connected" || !params.configRevision) {
-    params.onNotice("尚未连接到 Companion，这次设置没有发送")
+    params.onNotice("尚未连接到桌面端，这次设置没有发送")
     return null
   }
   const pendingPatch = params.settingsSavePendingPatch

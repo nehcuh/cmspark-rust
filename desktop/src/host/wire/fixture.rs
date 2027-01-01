@@ -8,8 +8,40 @@ pub(crate) fn credit_for_test() -> wire::Credit {
     wire::Credit::for_test()
 }
 
+#[test]
+fn reads_queued_reply_after_heartbeat() {
+    use std::net::TcpListener;
+    use tungstenite::protocol::Role;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    for stream in [&client, &server] {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+    }
+    let mut client = WebSocket::from_raw_socket(client, Role::Client, None);
+    let mut server = WebSocket::from_raw_socket(server, Role::Server, None);
+    server.send(Message::Ping(Default::default())).unwrap();
+    server
+        .send(Message::text(r#"{"type":"chat.aborted"}"#))
+        .unwrap();
+    assert_eq!(read(&mut client)["type"], "chat.aborted");
+    assert_eq!(server.read().unwrap(), Message::Pong(Default::default()));
+}
+
 pub(crate) fn read(socket: &mut WebSocket<TcpStream>) -> Value {
-    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
+    // A slow fixture can span the server's heartbeat. The next read flushes
+    // tungstenite's automatic pong. Only the application reply is JSON.
+    let frame = match socket.read().unwrap() {
+        Message::Ping(_) => socket.read().unwrap(),
+        frame => frame,
+    };
+    let Message::Text(text) = frame else {
+        panic!("expected a JSON text reply");
+    };
+    serde_json::from_str(&text).unwrap()
 }
 
 // Authenticate with our private, ephemeral listener only. No startup app,

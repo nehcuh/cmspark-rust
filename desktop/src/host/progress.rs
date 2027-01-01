@@ -818,6 +818,7 @@ impl Workspace {
                 json!({"type":"thread.execution_policy.updated","thread":db.host_row(id)?}),
             ));
         }
+        super::routes::check_fleet_scope(db, id, m)?;
         if readonly
             || !crate::store::packs::permits(&row, PROPOSE)
             || !self.host.tools
@@ -869,7 +870,8 @@ impl Workspace {
         );
         let started = steer.is_some();
         if let Some(prompt) = steer {
-            let mut msg = json!({"type":"chat.create","thread_id":public,"message":prompt});
+            let mut msg = json!({"type":"chat.create","thread_id":public,"message":prompt,
+                "fleet_after_run_id":m["fleet_after_run_id"]});
             for key in ["llm_override", "skill_ids", "chat_context", "context_refs"] {
                 if let Some(value) = m.get(key) {
                     msg[key] = value.clone();

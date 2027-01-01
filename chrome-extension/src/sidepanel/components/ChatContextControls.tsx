@@ -11,7 +11,8 @@ export function ChatContextControls({ compact }: { compact: boolean }) {
   const { state } = useAgentStore()
   const host = useContextPanelHostOptional()
   const threadId = state.activeThreadId
-  const options = useChatContext(threadId)
+  const afterRun = state.threads.find(t => t.id === threadId)?.fleet_after_run_id
+  const options = useChatContext(threadId, afterRun)
   const [open, setOpen] = useState(false)
   const [supported, setSupported] = useState(false)
   const [native,setNative] = useState(false)
@@ -38,7 +39,7 @@ export function ChatContextControls({ compact }: { compact: boolean }) {
   useEffect(() => {
     setOpen(false)
     setQuery("")
-  }, [threadId])
+  }, [threadId, afterRun])
 
   useEffect(() => {
     if (!open) return
@@ -60,9 +61,9 @@ export function ChatContextControls({ compact }: { compact: boolean }) {
   const skills = options?.skill_ids
   const count = knowledge.length + (skills?.length || 0)
   const editable = supported && !!threadId
-  const status = !threadId ? "请先新建对话" : !supported ? "请连接支持对话上下文控制的 Companion" : ""
+  const status = !threadId ? "请先新建对话" : !supported ? "请连接支持对话上下文控制的桌面端" : ""
   const update = (changes: NonNullable<typeof options>) => {
-    if (editable && threadId) saveChatContext(threadId, { ...options, ...changes })
+    if (editable && threadId) saveChatContext(threadId, { ...options, ...changes }, afterRun)
   }
   const togglePanel = () => {
     if (!open) {
@@ -115,9 +116,9 @@ export function ChatContextControls({ compact }: { compact: boolean }) {
         }}>
           {!editable ? <span>{status}</span> : <>
             <label><input type="checkbox" checked={includePage} onChange={event => update({ include_page: event.target.checked })} /> {pageLabel}</label>
-            {native && threadId && <TurnReferences key={threadId+":"+Number(includePage)} thread={threadId} includePage={includePage}
+            {native && threadId && <TurnReferences key={JSON.stringify([threadId,afterRun,includePage])} thread={threadId} afterRun={afterRun} includePage={includePage}
               docs={state.knowledgeDocs} close={()=>setOpen(false)}/>}
-            {native && <strong>常用资料</strong>}
+            {native && <strong>{afterRun ? "这项任务的常用资料" : "常用资料"}</strong>}
             <label><input type="checkbox" checked={automaticKnowledge} onChange={event => update({ automatic_knowledge: event.target.checked })} /> {knowledgeLabel}</label>
             <small style={{ color: tokens.textSecondary }}>引用的内容会发送给当前对话模型。</small>
             <input ref={search} type="search" aria-label="查找知识和技能" placeholder="查找知识和技能" value={query} onChange={event => setQuery(event.target.value)} />

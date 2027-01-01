@@ -6,6 +6,79 @@ fn complete(db: &mut Store, ticket: u64) {
 }
 
 #[test]
+fn main_project_survives_restart_and_other_editors_but_only_binds_one_new_turn() {
+    let dir = crate::store::private_test_dir();
+    let mut db = Store::open(dir.path()).unwrap();
+    let a = db
+        .quick_create_project("项目名不能进入模型输入", 0)
+        .unwrap();
+    db.set_main_project(0, Some(a.clone()), 1).unwrap();
+    db.save_draft("原草稿").unwrap();
+    assert!(db.list("", false).unwrap().is_empty());
+    drop(db);
+
+    let mut db = Store::open(dir.path()).unwrap();
+    assert_eq!(db.draft_project.as_ref(), Some(&a));
+    let b = db.quick_create_project("Mini 项目", 1).unwrap();
+    let (other, turn) = db
+        .begin_quick_with("", "别的事", Some((&b.0, 2)), None)
+        .unwrap();
+    complete(&mut db, other.ticket);
+    assert_eq!(db.quick_project(&turn.thread).unwrap(), Some(b.clone()));
+    db.select(turn.row).unwrap();
+    db.save_draft("先不要发").unwrap();
+    assert!(db.set_main_project(0, None, 3).is_err());
+    db.set_main_project(turn.row, None, 3).unwrap();
+    assert_eq!(db.draft().unwrap(), "先不要发");
+    assert_eq!(db.quick_project(&turn.thread).unwrap(), None);
+    db.select(0).unwrap();
+    assert_eq!(db.draft().unwrap(), "原草稿");
+    let req = db.begin("原草稿", false).unwrap();
+    assert_eq!(
+        req.messages,
+        vec![json!({"role":"user","content":"原草稿"})]
+    );
+    assert_eq!(
+        db.quick_project(&db.public_id(db.selected).unwrap())
+            .unwrap(),
+        Some(a)
+    );
+    assert!(db.set_main_project(db.selected, None, 5).is_err());
+    complete(&mut db, req.ticket);
+    drop(db);
+    let db = Store::open(dir.path()).unwrap();
+    assert!(db.draft_project.is_none());
+}
+
+#[test]
+fn main_project_change_during_draft_keeps_text_and_does_not_create_a_thread() {
+    let mut db = Store::memory();
+    let project = db.quick_create_project("选中时", 0).unwrap();
+    db.set_main_project(0, Some(project.clone()), 1).unwrap();
+    db.save_draft("保留原稿").unwrap();
+    let reply = db.project_request(
+        &json!({
+            "type":"project.rename", "operation_id":uuid::Uuid::new_v4().to_string(),
+            "user_gesture":true, "expected_revision":1,"project_id":project.0,"name":"改名后"
+        }),
+        |_| false,
+    );
+    assert_eq!(reply["revision"], 2);
+    assert!(db.begin("保留原稿", false).is_err());
+    assert_eq!(db.draft().unwrap(), "保留原稿");
+    assert_eq!(db.draft_project, Some(project));
+    assert!(db.list("", false).unwrap().is_empty());
+    db.set_main_project(0, None, 2).unwrap();
+    let request = db.begin("保留原稿", false).unwrap();
+    complete(&mut db, request.ticket);
+    assert_eq!(
+        db.quick_project(&db.public_id(db.selected).unwrap())
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
 fn expanding_a_fresh_draft_is_atomic_and_private_until_sent() {
     let mut db = Store::memory();
     let packs = db.packs().unwrap();

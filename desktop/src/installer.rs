@@ -94,6 +94,34 @@ fn paths() -> Result<Paths> {
     Paths::new(|k| std::env::var_os(k).map(PathBuf::from))
 }
 
+/// Renaming a download must not turn a normal portable launch into an
+/// implicit install. The installed image itself cannot replace a running exe.
+#[cfg(windows)]
+pub(crate) fn portable_source() -> Option<PathBuf> {
+    if cfg!(any(test, feature = "snapshot", debug_assertions)) {
+        return None;
+    }
+    let source = std::env::current_exe().ok()?;
+    let target = paths().ok()?.program();
+    (!source.as_os_str().eq_ignore_ascii_case(target.as_os_str())).then_some(source)
+}
+
+#[cfg(windows)]
+pub(crate) fn show_wizard() {
+    let Some(source) = portable_source() else {
+        return;
+    };
+    // No install arguments, custom targets or inherited command line.
+    // The regular wizard independently checks ownership and the idle lock.
+    if std::process::Command::new(source)
+        .arg("--setup")
+        .spawn()
+        .is_err()
+    {
+        dialog::run(Err("无法打开安装向导。请重新运行下载的安装程序。".into()));
+    }
+}
+
 /// The interactive and unattended entry points use the exact same source,
 /// locks, receipts, upgrade rules and ownership checks.
 fn execute(action: Action, p: &Paths) -> Result<()> {

@@ -5,6 +5,8 @@
 )]
 
 #[cfg(feature = "native-runtime")]
+mod acp;
+#[cfg(feature = "native-runtime")]
 mod audio_licenses;
 pub mod bridge;
 #[cfg(feature = "native-runtime")]
@@ -21,6 +23,7 @@ mod execution;
 mod host;
 #[cfg(feature = "native-runtime")]
 mod hub;
+mod ime;
 pub mod inference;
 #[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
 mod installer;
@@ -87,9 +90,17 @@ enum Page {
 enum Panel {
     None,
     Models,
+    #[cfg(feature = "native-runtime")]
+    Projects,
+    #[cfg(feature = "native-runtime")]
+    Agents,
     More,
     Rename,
     Delete,
+    #[cfg(feature = "native-runtime")]
+    Trash,
+    #[cfg(feature = "native-runtime")]
+    UndoTrash,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivery {
@@ -128,7 +139,7 @@ impl Delivery {
 enum Prepared {
     Text,
     #[cfg(feature = "native-runtime")]
-    PublicResearch,
+    PublicResearch(Option<Box<host::research::Checkpoint>>),
     #[cfg(feature = "native-runtime")]
     IsolatedCdp(Option<String>),
     #[cfg(feature = "native-runtime")]
@@ -214,6 +225,8 @@ enum Event {
     Work(Box<runtime::Update>),
     #[cfg(feature = "native-runtime")]
     Menu(menu::Command),
+    #[cfg(feature = "native-runtime")]
+    MiniModelSettings,
     #[cfg(feature = "native-runtime")]
     Mini(AnyWindowHandle, mini::Action),
     Models(Arc<std::sync::atomic::AtomicBool>, Result<Vec<String>>),
@@ -441,6 +454,8 @@ struct Workspace {
     takeover_viewport_bounds: Arc<std::sync::Mutex<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     deferred_flush_scheduled: bool,
     deferred_flush_task: Option<Task<()>>,
+    #[cfg(feature = "native-runtime")]
+    reply_checkpoint: Option<Task<()>>,
     #[cfg(test)]
     pub(crate) quit_accepted_for_test: bool,
     local: Option<Store>,
@@ -452,6 +467,8 @@ struct Workspace {
     drafts: HashMap<String, String>,
     rows: Vec<store::Thread>,
     archived: bool,
+    #[cfg(feature = "native-runtime")]
+    trash: ui::recycle::Trash,
     page: Page,
     panel: Panel,
     #[cfg(feature = "native-runtime")]
@@ -461,6 +478,7 @@ struct Workspace {
     collapsed: bool,
     drawer: bool,
     hide_meetings_sidebar: bool,
+    history_view: ui::history_view::State,
     #[cfg(feature = "native-runtime")]
     evidence_drawer_target: Option<ui::evidence_drawer::DrawerTarget>,
     #[cfg(feature = "native-runtime")]
@@ -472,11 +490,16 @@ struct Workspace {
     #[cfg(feature = "native-runtime")]
     inline_steps_collapsed: std::collections::HashSet<String>,
     search: Entity<InputState>,
+    history_find: Option<ui::history::Find>,
     title: Entity<InputState>,
     base: Entity<InputState>,
     key: Entity<InputState>,
     model: Entity<InputState>,
     model_query: Entity<InputState>,
+    #[cfg(feature = "native-runtime")]
+    project_picker: Option<ui::composer_projects::Picker>,
+    #[cfg(feature = "native-runtime")]
+    filtered_project: Option<(i64, String)>,
     endpoint: String,
     secret: Zeroizing<String>,
     chosen: String,
@@ -488,6 +511,7 @@ struct Workspace {
     connection: String,
     input: Entity<TextareaState>,
     focus_handle: FocusHandle,
+    tasks_scroll: gpui_kit::ScrollHandle,
     list: Entity<MessageScrollerState>,
     cat: Arc<RenderImage>,
     notice: String,
@@ -496,6 +520,7 @@ struct Workspace {
     unread_draft: bool,
     draft_taints: store::taints::TaintSet,
     disconnected: bool,
+    committed_search: gpui_kit::SharedString,
     debounce: Option<Task<()>>,
     save: Option<Task<()>>,
 }
@@ -556,7 +581,9 @@ impl Workspace {
         });
         let title = cx.new(|cx| InputState::new(w, cx).placeholder("对话标题"));
         let base = cx.new(|cx| InputState::new(w, cx).default_value(endpoint.clone()));
-        let connection_state = connection::State::new(base.read(cx).value());
+        let mut connection_state = connection::State::new(base.read(cx).value());
+        // Only the saved loopback connection qualifies for on-demand discovery.
+        connection_state.discover_on_open = local.is_some() && !chosen.is_empty();
         let key = cx.new(|cx| {
             InputState::new(w, cx)
                 .masked(true)
@@ -574,8 +601,11 @@ impl Workspace {
             cx.new(|cx| InputState::new(w, cx).placeholder("在接管的隔离目标中输入文本…"));
         let editor = cx.weak_entity();
         let settings = cx.weak_entity();
+        let picker = cx.weak_entity();
         #[allow(unused_mut)]
         let mut subs = vec![
+            ime::protect(&input, cx),
+            ime::observe(&input, cx),
             w.subscribe(&input, cx, move |_, e: &InputEvent, w, cx| {
                 let _ = editor.update(cx, |s, cx| {
                     match e {
@@ -588,23 +618,44 @@ impl Workspace {
                         {
                             s.submit(false, w, cx)
                         }
-                        InputEvent::Change => s.draft_later(cx),
+                        InputEvent::Change => {
+                            if s.notice == ime::FINISH {
+                                s.notice.clear();
+                            }
+                            s.draft_later(cx);
+                        }
                         _ => {}
                     }
                     cx.notify()
                 });
             }),
-            cx.subscribe(&search, |s, _, e, cx| {
+            cx.subscribe(&search, |s, field, e, cx| {
                 if matches!(e, InputEvent::Change) {
+                    let input = field.read(cx);
+                    if input.is_composing() {
+                        return;
+                    }
+                    s.committed_search = input.value();
+                    s.history_find = None;
+                    // Committed local edits can run on the next UI turn. The
+                    // store narrows a growing phrase to previous candidates.
+                    // Replacing this task coalesces edits queued in one turn.
+                    let immediate = s.local.is_some();
                     s.debounce = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(160))
-                            .await;
+                        if !immediate {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(160))
+                                .await;
+                        }
                         let _ = this.update(cx, |s, cx| {
-                            s.refresh(cx);
+                            s.debounce = None;
+                            if s.local.is_none() || s.history_query_pending(cx) {
+                                s.refresh(cx);
+                            }
                             cx.notify()
                         });
                     }));
+                    cx.notify();
                 }
             }),
             cx.subscribe(&key, |s, _, e, cx| {
@@ -616,10 +667,20 @@ impl Workspace {
             w.observe(&base, cx, move |_, w, cx| {
                 let _ = settings.update(cx, |s, cx| s.address_changed(w, cx));
             }),
-            cx.subscribe(&model_query, |s, _, e, cx| {
-                if s.panel == Panel::Models && matches!(e, InputEvent::Change) {
-                    cx.notify();
-                }
+            w.subscribe(&model_query, cx, move |_, e: &InputEvent, w, cx| {
+                let _ = picker.update(cx, |s, cx| {
+                    if s.panel != Panel::Models {
+                        return;
+                    }
+                    match e {
+                        InputEvent::Change => cx.notify(),
+                        InputEvent::PressEnter {
+                            shift: false,
+                            secondary: false,
+                        } => s.confirm_model_query(w, cx),
+                        _ => {}
+                    }
+                });
             }),
             cx.subscribe(&title, |s, _, e, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
@@ -630,6 +691,8 @@ impl Workspace {
                 #[cfg(feature = "native-runtime")]
                 s.host.coordinator.clear_event_sinks();
                 let _ = s.stash(cx);
+                #[cfg(feature = "native-runtime")]
+                s.stash_mini_on_teardown();
             }),
             cx.on_app_quit(|s, cx| {
                 s.perform_app_quit_cleanup(cx);
@@ -754,6 +817,8 @@ impl Workspace {
             Err(e) => e.to_owned(),
             _ => err,
         };
+        let rows = rows.unwrap_or_default().unwrap_or_default();
+        let history_view = ui::history_view::State::new(pref("history_view").as_deref(), &rows);
         #[cfg(feature = "native-runtime")]
         let studio = studio::Studio::new(local.as_ref(), &tx, w, cx, &mut subs);
         #[cfg(feature = "native-runtime")]
@@ -765,7 +830,7 @@ impl Workspace {
         let independent = standalone && cfg!(target_os = "macos");
         let mut app = Self {
             #[cfg(feature = "native-runtime")]
-            host: host::Host::new(local.as_ref(), w, cx),
+            host: host::Host::new(local.as_ref()),
             #[cfg(feature = "native-runtime")]
             visual_preview: ui::visual_preview::Preview::new(local.as_ref(), w, cx),
             #[cfg(feature = "native-runtime")]
@@ -782,6 +847,8 @@ impl Workspace {
             takeover_viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
             deferred_flush_scheduled: false,
             deferred_flush_task: None,
+            #[cfg(feature = "native-runtime")]
+            reply_checkpoint: None,
             #[cfg(test)]
             quit_accepted_for_test: false,
             local,
@@ -791,7 +858,8 @@ impl Workspace {
             client,
             plain_enter,
             drafts: HashMap::new(),
-            rows: rows.unwrap_or_default().unwrap_or_default(),
+            rows,
+            history_view,
             page: if standalone && flag("--meeting") {
                 Page::Meetings
             } else if independent && (flag("--files") || flag("--tools")) {
@@ -811,6 +879,8 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             delivery_editor: ui::delivery::Editor::new(w, cx),
             archived: false,
+            #[cfg(feature = "native-runtime")]
+            trash: ui::recycle::Trash::default(),
             collapsed: false,
             drawer: false,
             hide_meetings_sidebar,
@@ -825,11 +895,16 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             inline_steps_collapsed: std::collections::HashSet::new(),
             search,
+            history_find: None,
             title,
             base,
             key,
             model,
             model_query,
+            #[cfg(feature = "native-runtime")]
+            project_picker: None,
+            #[cfg(feature = "native-runtime")]
+            filtered_project: None,
             endpoint,
             chosen,
             request_usage,
@@ -841,6 +916,7 @@ impl Workspace {
             connection: String::new(),
             input,
             focus_handle: cx.focus_handle().tab_stop(false),
+            tasks_scroll: gpui_kit::ScrollHandle::new(),
             list: cx.new(|cx| MessageScrollerState::new(0, cx).with_uniform_item_height(px(116.))),
             cat,
             notice,
@@ -849,6 +925,7 @@ impl Workspace {
             unread_draft: false,
             draft_taints: store::taints::TaintSet::public(),
             disconnected: false,
+            committed_search: Default::default(),
             debounce: None,
             save: None,
         };
@@ -872,6 +949,7 @@ impl Workspace {
         {
             app.restore_host(cx);
             app.restore_mini(w, cx);
+            app.restore_delivery(w, cx);
         }
         #[cfg(all(feature = "native-runtime", feature = "snapshot"))]
         if flag("--assistant")
@@ -977,14 +1055,57 @@ impl Workspace {
             }
         });
     }
+    #[cfg(feature = "native-runtime")]
+    fn checkpoint_replies_later(&mut self, cx: &mut Context<Self>) {
+        if self.reply_checkpoint.is_some() {
+            return;
+        }
+        // A single timer shared by every stream. New tokens never postpone it,
+        // and a stalled stream still gets a checkpoint after its last token.
+        self.reply_checkpoint = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let retry = this.update(cx, |s, cx| {
+                    if !s.studio.quitting
+                        && let Some(db) = &mut s.local
+                    {
+                        match db.checkpoint_replies() {
+                            Ok(true) => return true,
+                            Err(_) if s.notice.is_empty() => {
+                                s.notice =
+                                    "暂时无法保存生成中的回复，意外退出可能丢失部分内容。".into();
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }
+                    s.reply_checkpoint = None;
+                    false
+                });
+                if !matches!(retry, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
     fn draft_later(&mut self, cx: &mut Context<Self>) {
-        if self.local.is_some() {
+        if self.local.is_some() && !self.input.read(cx).is_composing() {
+            // Change is emitted only for committed text. Keep its cheap rope
+            // snapshot in case the next composition begins before the timer.
+            let committed = self.input.read(cx).text().clone();
             self.save = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(320))
                     .await;
                 let _ = this.update(cx, |s, cx| {
-                    if let Err(e) = s.stash(cx) {
+                    let saved = if s.input.read(cx).is_composing() {
+                        s.stash_text(&committed.to_string())
+                    } else {
+                        s.stash(cx)
+                    };
+                    if let Err(e) = saved {
                         s.notice = e;
                         cx.notify()
                     }
@@ -993,14 +1114,23 @@ impl Workspace {
         }
     }
     fn stash(&mut self, cx: &App) -> Result<()> {
-        let text = self.input.read(cx).value();
+        if self.input.read(cx).is_composing() {
+            return Err(ime::FINISH.into());
+        }
+        self.stash_text(&self.input.read(cx).value())
+    }
+    fn stash_text(&mut self, text: &str) -> Result<()> {
         // NEVER clear `self.draft_taints` merely because the live editor is
         // temporarily empty: the GPUI undo stack still holds prior private text
         // until `set_input` (calling `set_value` -> `undo_manager.clear()`) or
         // `load_draft` explicitly resets the editor (R3-P0-01).
         if let Some(db) = &self.local {
             if !self.unread_draft {
-                db.save_draft_with_taints(&text, &self.draft_taints)?;
+                #[cfg(feature = "native-runtime")]
+                let background = self.background_web_selected();
+                #[cfg(not(feature = "native-runtime"))]
+                let background = false;
+                db.save_editor_draft(text, &self.draft_taints, background)?;
             }
         } else if self.linked() {
             self.drafts.insert(self.id(), text.to_string());
@@ -1026,6 +1156,7 @@ impl Workspace {
         ));
     }
     fn set_input(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.save = None;
         if text.is_empty() {
             self.draft_taints = store::taints::TaintSet::public();
         }
@@ -1036,20 +1167,45 @@ impl Workspace {
             }
         });
     }
+    // set_value leaves a multiline input at the start. Only move to the end
+    // on restoration or explicit append, never when refocusing a live draft.
+    fn reveal_draft_end(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            use component::input::RopeExt;
+            let end = input.text().offset_to_position(input.text().len());
+            input.set_cursor_position(end, w, cx);
+            // The previous layout may belong to a different conversation.
+            // GPUI clamps this offset to the wrapped content on the next layout.
+            input.set_scroll_y_f64(f64::from(f32::MIN), cx);
+        });
+    }
     fn load_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.save = None;
         self.unread_draft = false;
-        let value = if let Some(db) = &self.local {
-            db.draft().unwrap_or_else(|e| {
+        let (value, background) = if let Some(db) = &self.local {
+            db.draft_and_window().unwrap_or_else(|e| {
                 self.unread_draft = true;
                 self.notice = e;
-                String::new()
+                (String::new(), false)
             })
         } else {
-            self.drafts.get(&self.id()).cloned().unwrap_or_default()
+            (
+                self.drafts.get(&self.id()).cloned().unwrap_or_default(),
+                false,
+            )
         };
-        self.set_input(value.clone(), w, cx);
-        self.draft_taints = if value.is_empty() {
+        let empty = value.is_empty();
+        self.set_input(value, w, cx);
+        #[cfg(feature = "native-runtime")]
+        if background && !empty && !self.linked() {
+            self.select_background_window();
+        }
+        #[cfg(not(feature = "native-runtime"))]
+        let _ = background;
+        if !empty {
+            self.reveal_draft_end(w, cx);
+        }
+        self.draft_taints = if empty {
             store::taints::TaintSet::public()
         } else if let Some(db) = &self.local {
             db.draft_taints()
@@ -1488,6 +1644,8 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             Event::Mini(owner, action) => self.mini_action(owner, action, w, cx),
             #[cfg(feature = "native-runtime")]
+            Event::MiniModelSettings => self.mini_model_settings(w, cx),
+            #[cfg(feature = "native-runtime")]
             Event::Menu(command) => {
                 #[cfg(target_os = "linux")]
                 self.tray_command(command, w, cx);
@@ -1501,6 +1659,7 @@ impl Workspace {
                     #[cfg(feature = "native-runtime")]
                     if _accepted {
                         self.host.token(ticket, data);
+                        self.checkpoint_replies_later(cx);
                     }
                 }
             }
@@ -1569,7 +1728,13 @@ impl Workspace {
                 self.connection_state.request = None;
                 match result {
                     Ok(models) => {
-                        self.connection = format!("已连接，找到 {} 个模型", models.len());
+                        self.connection = if self.connection_state.prefill_settings {
+                            format!("已找到 {} 个模型，现用连接未更改。", models.len())
+                        } else if self.panel == Panel::Models && !models.is_empty() {
+                            String::new()
+                        } else {
+                            format!("已连接，找到 {} 个模型", models.len())
+                        };
                         if self.connection_state.prefill_settings
                             && self.page == Page::Settings
                             && self.panel != Panel::Models
@@ -1579,6 +1744,7 @@ impl Workspace {
                             self.model
                                 .update(cx, |i, cx| i.set_value(models[0].clone(), w, cx));
                         }
+                        self.connection_state.discover_on_open = false;
                         self.models = models;
                     }
                     Err(e) => {
@@ -1646,11 +1812,27 @@ impl Workspace {
             Event::Disconnected => self.offline(cx),
         }
     }
+    // GPUI includes the marked text in value() before the IME commits it.
+    // A background refresh must use the same query as the visible hits.
+    fn history_query(&self, cx: &App) -> gpui_kit::SharedString {
+        let input = self.search.read(cx);
+        if input.is_composing() {
+            self.committed_search.clone()
+        } else {
+            input.value()
+        }
+    }
     fn refresh(&mut self, cx: &App) {
-        let q = self.search.read(cx).value();
+        let q = self.history_query(cx);
         if let Some(db) = &self.local {
             match db.list(&q, self.archived) {
-                Ok(rows) => self.rows = rows,
+                Ok(rows) => {
+                    self.history_view
+                        .sync(&rows, db.selected, self.archived, &q);
+                    self.rows = rows;
+                    #[cfg(feature = "native-runtime")]
+                    self.sync_filtered_project();
+                }
                 Err(e) => self.notice = e,
             }
         } else {
@@ -1665,11 +1847,14 @@ impl Workspace {
 
     #[cfg(feature = "native-runtime")]
     pub(crate) fn refresh_nonblocking(&mut self, cx: &App) {
-        let q = self.search.read(cx).value();
+        let q = self.history_query(cx);
         if let Some(db) = &self.local
             && let Ok(rows) = db.with_nonblocking_busy_timeout_ref(|db| db.list(&q, self.archived))
         {
+            self.history_view
+                .sync(&rows, db.selected, self.archived, &q);
             self.rows = rows;
+            self.sync_filtered_project();
         }
     }
     fn choose(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
@@ -1701,15 +1886,21 @@ impl Workspace {
         self.close_panel();
         #[cfg(feature = "native-runtime")]
         {
-            self.host.web_draft = None;
+            self.clear_page_review();
             self.evidence_drawer_target = None;
             self.evidence_preview_opt_in = None;
             self.evidence_sources_expanded = None;
             self.studio.cancel_approvals();
             self.studio.plans.cancel_deletion();
         }
+        if self.page == Page::Settings {
+            self.discard_connection_draft(w, cx);
+        }
         self.page = Page::Chat;
         self.drawer = false;
+        self.history_find = None;
+        #[cfg(feature = "native-runtime")]
+        self.sync_filtered_project();
         self.load_draft(w, cx);
         self.sync_list(true, cx);
         cx.notify();
@@ -1719,6 +1910,7 @@ impl Workspace {
         if self.active() || !self.notice.is_empty() {
             return;
         }
+        self.history_view.leave_focus();
         if self.archived || !self.search.read(cx).value().is_empty() {
             self.archived = false;
             self.search.update(cx, |s, cx| s.set_value("", w, cx));
@@ -1742,6 +1934,12 @@ impl Workspace {
         cx.notify()
     }
     fn close_panel(&mut self) {
+        #[cfg(feature = "native-runtime")]
+        {
+            self.project_picker = None;
+            self.studio.tools.dismiss_agent_menu();
+            self.host.pair_visible_until = None;
+        }
         if self.panel == Panel::Models && self.connection_state.request.is_some() {
             self.connection_state.cancel_list();
             self.connection.clear();
@@ -1807,9 +2005,22 @@ impl Workspace {
             return;
         }
         let leaving = self.page;
+        #[cfg(feature = "native-runtime")]
+        {
+            self.host.review_legacy_grants = false;
+        }
+        if leaving == Page::Settings && p != Page::Settings {
+            self.discard_connection_draft(w, cx);
+        }
         self.leave_view_context(leaving, p);
+        if p == Page::Tasks {
+            self.tasks_scroll.set_offset(Default::default());
+        }
         self.page = p;
         self.close_panel();
+        if p == Page::Settings && self.local.is_some() {
+            self.begin_connection_draft();
+        }
         self.drawer = false;
         self.notice.clear();
         if p == Page::Chat && !self.archived {
@@ -1819,8 +2030,10 @@ impl Workspace {
             // so unmounting the composer textarea never orphans keyboard focus (`P1-05`, `P1-C`).
             w.focus(&self.focus_handle, cx);
         }
-        #[cfg(all(feature = "native-runtime", not(target_os = "macos")))]
+        #[cfg(feature = "native-runtime")]
         if p == Page::Resources && self.local.is_some() {
+            self.bind_agent_draft(w, cx);
+            #[cfg(not(target_os = "macos"))]
             self.load_profiles();
         }
         if p == Page::Resources && self.linked() {
@@ -1832,15 +2045,33 @@ impl Workspace {
         cx.notify()
     }
     fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if !retry && self.input.read(cx).is_composing() {
+            self.notice = ime::FINISH.into();
+            cx.notify();
+            return;
+        }
         #[cfg(feature = "native-runtime")]
         if !retry && self.local.is_some() && !self.linked() && !self.sending() {
+            if self.has_main_files()
+                && self.host.task_mode == host::coordinator::TaskMode::Auto
+                && !self.web_open()
+            {
+                #[cfg(target_os = "macos")]
+                if self.app_open() {
+                    self.notice = "操作应用前请移除附件。".into();
+                    cx.notify();
+                    return;
+                }
+                self.submit_reviewed_with_origin(false, w, cx, None, Delivery::Text, true);
+                return;
+            }
             match self.host.task_mode {
                 host::coordinator::TaskMode::ChatOnly => {
-                    self.host.web_draft = None;
+                    self.clear_page_review();
                     self.submit_reviewed_with_origin(false, w, cx, None, Delivery::Text, true);
                 }
                 host::coordinator::TaskMode::PublicBrowse => {
-                    self.host.web_draft = None;
+                    self.clear_page_review();
                     self.submit_reviewed_with_origin(
                         false,
                         w,
@@ -1864,7 +2095,7 @@ impl Workspace {
                     // Reevaluate explicit offline veto BEFORE reusing any stale Chrome review
                     // (`R3-P1-06`, `P1-01`), matching `CapabilityPolicy::decide` verbatim!
                     if host::research::offline(&draft_text) {
-                        self.host.web_draft = None;
+                        self.clear_page_review();
                         self.submit_reviewed_with_origin(
                             false,
                             w,
@@ -1908,7 +2139,7 @@ impl Workspace {
             }
             return;
         }
-        self.submit_reviewed_with_origin(retry, w, cx, None, Delivery::Text, false);
+        self.submit_reviewed_with_origin(retry, w, cx, None, Delivery::Text, retry);
     }
 
     #[cfg(feature = "native-runtime")]
@@ -1933,6 +2164,25 @@ impl Workspace {
         delivery: Delivery,
         #[cfg_attr(not(feature = "native-runtime"), allow(unused_variables))] explicit_text: bool,
     ) {
+        self.submit_attempt(retry, w, cx, _approval, delivery, explicit_text, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_attempt(
+        &mut self,
+        retry: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        _approval: Option<&str>,
+        delivery: Delivery,
+        #[cfg_attr(not(feature = "native-runtime"), allow(unused_variables))] explicit_text: bool,
+        _resume_line: Option<(i64, bool)>,
+    ) {
+        if !retry && self.input.read(cx).is_composing() {
+            self.notice = ime::FINISH.into();
+            cx.notify();
+            return;
+        }
         #[cfg(feature = "native-runtime")]
         if self.studio.quitting || self.studio.text_review.is_some() {
             return;
@@ -1969,12 +2219,59 @@ impl Workspace {
             return;
         }
         self.notice.clear();
-        let value = self.input.read(cx).value();
-        if value.trim().is_empty() && !retry {
-            return;
+        #[cfg(feature = "native-runtime")]
+        if !retry && !self.linked() && self.local.is_some() {
+            if self.studio.edits.picking.is_some() {
+                self.notice = "附件仍在读取，请稍后再发送。".into();
+                cx.notify();
+                return;
+            }
+            if self
+                .local
+                .as_ref()
+                .is_some_and(|db| self.studio.edits.missing.contains_key(&db.selected))
+            {
+                self.notice = "请重新选择附件，或明确选择不再附上这些文件。".into();
+                cx.notify();
+                return;
+            }
+            if self.has_main_files() {
+                if delivery != Delivery::Text || _approval.is_some() {
+                    self.notice = "附件仅限本轮对话，请选择「仅对话」或移除附件。".into();
+                } else if self.chosen.is_empty() {
+                    self.page(Page::Settings, w, cx);
+                } else if let Err(e) = self.send_main_files(w, cx, None) {
+                    self.notice = e;
+                }
+                cx.notify();
+                return;
+            }
         }
+        // Route and transmit the same message. On retry the input field is
+        // the user's *next* question, never a route hint or a source of URLs.
+        let value = if retry {
+            let Some(db) = self.local.as_ref().filter(|_| !self.linked()) else {
+                return;
+            };
+            let [.., prompt, reply] = db.lines.as_slice() else {
+                return;
+            };
+            if !prompt.user || reply.user || reply.state.is_empty() || reply.state == "live" {
+                return;
+            }
+            prompt.body.clone()
+        } else {
+            let draft = self.input.read(cx).value();
+            if draft.trim().is_empty() {
+                return;
+            }
+            draft.to_string()
+        };
         #[cfg(feature = "native-runtime")]
         let (reference, reference_taints) = match self.check_desktop_input().and_then(|materials| {
+            if retry && delivery == Delivery::PublicBrowse && materials.is_some() {
+                return Err("此对话已关联资料，未重新查证。请新建公开查询。".into());
+            }
             if !matches!(
                 delivery,
                 Delivery::Text | Delivery::Automatic | Delivery::PublicBrowse
@@ -2018,7 +2315,12 @@ impl Workspace {
                 }
             };
             #[cfg(feature = "native-runtime")]
-            let complete_taints = if retry {
+            let complete_taints = if retry && delivery == Delivery::PublicBrowse {
+                self.local
+                    .as_ref()
+                    .and_then(|db| db.thread_taint_union(db.selected).ok())
+                    .unwrap_or_else(store::taints::TaintSet::unknown_legacy)
+            } else if retry {
                 store::taints::TaintSet::public()
             } else {
                 self.compute_context_taints(None, &self.draft_taints, &reference_taints)
@@ -2135,7 +2437,7 @@ impl Workspace {
                         host::coordinator::RouteDecision::Execute {
                             domain: host::coordinator::TrustDomain::PublicResearch,
                             ..
-                        } => Ok(Prepared::PublicResearch),
+                        } => Ok(Prepared::PublicResearch(None)),
                         host::coordinator::RouteDecision::RequireChromeEscalation {
                             reason,
                             ..
@@ -2203,16 +2505,9 @@ impl Workspace {
                     effective_draft_taints.union_with(&persisted);
                 }
             }
-            let body = if retry {
-                self.local
-                    .as_ref()
-                    .and_then(|db| db.lines.iter().rev().nth(1).map(|l| l.body.clone()))
-                    .unwrap_or_default()
-            } else {
-                value.to_string()
-            };
+            let body = value;
             #[cfg(feature = "native-runtime")]
-            let research = matches!(plan, Prepared::PublicResearch)
+            let research = matches!(plan, Prepared::PublicResearch(_))
                 || (auto_route_public_research
                     && delivery == Delivery::Automatic
                     && matches!(plan, Prepared::Text)
@@ -2266,9 +2561,23 @@ impl Workspace {
                     Err(reason) => reason,
                 }
             };
+            #[cfg(feature = "native-runtime")]
+            let plan = if let Some((line, more)) = _resume_line {
+                let Some(saved) = self
+                    .research_checkpoint(line)
+                    .filter(|_| retry && matches!(plan, Prepared::PublicResearch(None)))
+                    .and_then(|c| c.plan(more))
+                else {
+                    self.notice = host::research::RECOVERY_EXPIRED.into();
+                    cx.notify();
+                    return;
+                };
+                Prepared::PublicResearch(Some(saved))
+            } else {
+                plan
+            };
             let Some(db) = &mut self.local else { return };
-            // Validate prospective disclosure BEFORE `begin*` deletes the persisted draft
-            // or a destructive `retry` deletes the prior assistant line (`NEW-P1-01`, `R25-P2-02`).
+            // Validate prospective disclosure before committing the new attempt.
             #[cfg(feature = "native-runtime")]
             let skip_prospective = !retry && (research || matches!(plan, Prepared::IsolatedCdp(_)));
             #[cfg(not(feature = "native-runtime"))]
@@ -2306,7 +2615,7 @@ impl Workspace {
                                         text_routing_reason,
                                         "none",
                                     ),
-                                    Prepared::PublicResearch => (
+                                    Prepared::PublicResearch(_) => (
                                         store::diagnostics::DeliveryMode::PublicResearch,
                                         store::diagnostics::RoutingReason::PublicResearchEligible,
                                         "research_v2",
@@ -2361,17 +2670,25 @@ impl Workspace {
                     }
                 }
             }
+            #[cfg(feature = "native-runtime")]
+            let grouping = db.selected == 0 && db.draft_project.is_some();
             let started = match &plan {
                 #[cfg(feature = "native-runtime")]
-                Prepared::PublicResearch => db.begin_public_research(&body),
+                Prepared::PublicResearch(_) => db.begin_public_attempt(&body, retry),
                 #[cfg(feature = "native-runtime")]
                 Prepared::Text if research => db.begin_public_research(&body),
+                #[cfg(feature = "native-runtime")]
+                Prepared::IsolatedCdp(_) if retry => {
+                    Err("请重新编辑公开浏览任务，核对后再发送。".into())
+                }
                 #[cfg(feature = "native-runtime")]
                 Prepared::IsolatedCdp(_) => db.begin_public_research(&body),
                 Prepared::Text if extra_taint.is_public() => db.begin(&body, retry),
                 Prepared::Text => db.begin_with_taint(&body, retry, extra_taint.clone()),
                 #[cfg(feature = "native-runtime")]
-                Prepared::Chrome(_, _) => db.begin_web_with_taint(&body, extra_taint.clone()),
+                Prepared::Chrome(web, _) => {
+                    db.begin_web_with_taint(&body, extra_taint.clone(), web.background)
+                }
                 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
                 Prepared::App(_) => db.begin_app_with_taint(&body, extra_taint.clone()),
             };
@@ -2384,6 +2701,10 @@ impl Workspace {
                 }
             };
             #[cfg(feature = "native-runtime")]
+            if grouping {
+                self.host.quick_projects_changed(db);
+            }
+            #[cfg(feature = "native-runtime")]
             let req = if research || matches!(plan, Prepared::IsolatedCdp(_)) {
                 req
             } else {
@@ -2395,7 +2716,9 @@ impl Workspace {
             };
             #[cfg(feature = "native-runtime")]
             {
-                self.host.web_draft = None;
+                if !retry {
+                    self.clear_page_review();
+                }
                 #[cfg(target_os = "macos")]
                 {
                     self.studio.mac.app_picker = None;
@@ -2423,6 +2746,7 @@ impl Workspace {
             self.list.update(cx, |l, cx| l.scroll_to_end(cx));
             self.search.update(cx, |s, cx| s.set_value("", w, cx));
             self.refresh(cx);
+            self.reveal_history_selection();
         }
         #[cfg(feature = "native-runtime")]
         self.update_menu();
@@ -2443,6 +2767,20 @@ impl Workspace {
         surface: host::research::ResearchSurface,
         text_routing_reason: store::diagnostics::RoutingReason,
     ) {
+        // Desktop conversations also run without a Chrome host or a Live record.
+        if let Some(db) = &mut self.local {
+            db.bind_desktop_surface(req.ticket, surface.entry_surface());
+        }
+        if matches!(
+            plan,
+            Prepared::Text | Prepared::PublicResearch(_) | Prepared::IsolatedCdp(_)
+        ) && let Some(db) = &self.local
+        {
+            let skipped =
+                (!research && matches!(plan, Prepared::Text)).then_some(text_routing_reason);
+            self.host
+                .remember_public_route(db, req.ticket, surface, skipped);
+        }
         #[cfg(target_os = "macos")]
         if let Prepared::App(p) = plan {
             if let Some(db) = &self.local {
@@ -2466,13 +2804,23 @@ impl Workspace {
             return;
         }
         let req = req.with_local_date(chrono::Local::now().fixed_offset());
+        // The other editor may have a different mode (including a pending
+        // one-turn Chrome review). Record the intent of the sending editor.
+        let mode = match surface {
+            host::research::ResearchSurface::Main if retry && research => {
+                host::coordinator::TaskMode::PublicBrowse
+            }
+            host::research::ResearchSurface::Main => self.host.task_mode,
+            host::research::ResearchSurface::Mini => self.host.quick_task_mode,
+            host::research::ResearchSurface::Sidepanel => host::coordinator::TaskMode::Auto,
+        };
         if let Prepared::IsolatedCdp(initial_url) = plan {
             if let Some(db) = &self.local {
                 self.host.track(db, req.ticket, None, retry);
             }
-            let mode = match self.host.task_mode {
+            let mode = match mode {
                 host::coordinator::TaskMode::Auto | host::coordinator::TaskMode::PublicBrowse => {
-                    self.host.task_mode
+                    mode
                 }
                 _ => host::coordinator::TaskMode::PublicBrowse,
             };
@@ -2494,13 +2842,18 @@ impl Workspace {
             self.host.track(db, req.ticket, None, retry);
         }
         if research {
-            self.run_research_for(
+            let resume = match plan {
+                Prepared::PublicResearch(saved) => saved,
+                _ => None,
+            };
+            self.run_research_attempt(
                 req,
                 destination,
                 self.chosen.clone(),
                 surface,
-                self.host.task_mode,
+                mode,
                 None,
+                resume,
             );
         } else {
             if let Some(db) = &self.local {
@@ -3158,6 +3511,10 @@ impl Workspace {
         }
         let _ = self.drain_pending_restrictive_authorizations_for_shutdown();
         let _ = self.stash(cx);
+        #[cfg(feature = "native-runtime")]
+        self.stash_mini_on_teardown();
+        #[cfg(feature = "native-runtime")]
+        let _ = self.flush_delivery(cx);
         if let Some(db) = &mut self.local {
             #[cfg(feature = "native-runtime")]
             {
@@ -4039,36 +4396,54 @@ impl Workspace {
     }
 
     fn stop_selected(&mut self, cx: &mut Context<Self>) {
-        // Resolve ticket and signal cancellation purely in memory FIRST — ZERO SQLite I/O
-        // before signalling the worker & claiming in-flight ops (`R9-P1-01`).
-        #[cfg(feature = "native-runtime")]
-        let active_early = self
-            .local
-            .as_ref()
-            .and_then(|db| db.ticket_for(db.selected));
-        #[cfg(feature = "native-runtime")]
-        if let (Some(db), Some(ticket)) = (self.local.as_ref(), active_early) {
+        if let Some(db) = self.local.as_ref() {
+            self.stop_thread_generation(db.selected, cx);
+        } else {
+            self.stop(cx);
+        }
+    }
+
+    #[cfg(feature = "native-runtime")]
+    fn signal_generation_stop(&self, ticket: u64) {
+        if let Some(db) = self.local.as_ref() {
             db.signal_cancel_in_memory(ticket);
             self.host
                 .op_ledger
                 .claim_in_flight_uncertain_in_memory(Some(ticket));
         }
-        #[cfg(feature = "native-runtime")]
-        if let Some(tid) =
-            active_early.and_then(|tk| self.host.ticket_coordinator_tasks.get(&tk).cloned())
-        {
-            self.host.coordinator.signal_cancel(&tid);
+        if let Some(tid) = self.host.ticket_coordinator_tasks.get(&ticket) {
+            self.host.coordinator.signal_cancel(tid);
         }
+    }
+
+    fn stop_thread_generation(&mut self, thread_row: i64, cx: &mut Context<Self>) {
+        // Resolve ticket and signal cancellation purely in memory FIRST — ZERO SQLite I/O
+        // before signalling the worker & claiming in-flight ops (`R9-P1-01`).
         #[cfg(feature = "native-runtime")]
-        let selected_public = self.local.as_mut().and_then(|db| {
-            let selected = db.selected;
+        let active_early = self.local.as_ref().and_then(|db| db.ticket_for(thread_row));
+        #[cfg(feature = "native-runtime")]
+        if let Some(ticket) = active_early {
+            self.signal_generation_stop(ticket);
+        }
+        self.finish_thread_stop(thread_row, cx);
+    }
+
+    fn finish_thread_stop(&mut self, thread_row: i64, cx: &mut Context<Self>) {
+        #[cfg(feature = "native-runtime")]
+        let active_early = self.local.as_ref().and_then(|db| db.ticket_for(thread_row));
+        #[cfg(feature = "native-runtime")]
+        let target_public = self.local.as_mut().and_then(|db| {
             active_early
                 .and_then(|tk| db.run_public_id(tk).map(str::to_owned))
-                .or_else(|| db.selected_public_id_cached().map(str::to_owned))
-                .or_else(|| db.with_nonblocking_busy_timeout(|db| db.public_id(selected).ok()))
+                .or_else(|| {
+                    db.selected_public_id_cached()
+                        .filter(|_| db.selected == thread_row)
+                        .map(str::to_owned)
+                })
+                .or_else(|| db.with_nonblocking_busy_timeout(|db| db.public_id(thread_row).ok()))
         });
         #[cfg(feature = "native-runtime")]
-        if let Some(public) = selected_public.as_deref() {
+        if let Some(public) = target_public.as_deref() {
             self.host.coordinator.signal_cancel_for_thread(public);
             // Propagate nonblocking cancellation to child fleet workers (`R10-P1-03`).
             self.reap_workers_nonblocking(Some(public));
@@ -4077,20 +4452,19 @@ impl Workspace {
         if let Some(db) = &mut self.local {
             #[cfg(feature = "native-runtime")]
             {
-                let active = db.ticket_for(db.selected);
-                let thread_row = db.selected;
+                let active = db.ticket_for(thread_row);
                 let line_id = active.and_then(|ticket| db.line_for_ticket(ticket));
                 if let Some(ticket) = active {
-                    let has_in_flight_ext = selected_public
+                    let has_in_flight_ext = target_public
                         .as_deref()
                         .is_some_and(|p| self.host.in_flight_side_effect(p).is_some());
-                    let expected_loop_gen = selected_public
+                    let expected_loop_gen = target_public
                         .as_deref()
                         .and_then(|p| self.host.take_loop_generation_for_stop(p));
                     let mut mark_failed = db.with_nonblocking_busy_timeout(|db| {
                         let mut failed =
                             self.host.reconcile_isolated_ops_for_stop(db, Some(ticket));
-                        if let Some(public) = selected_public
+                        if let Some(public) = target_public
                             .as_deref()
                             .map(str::to_owned)
                             .or_else(|| db.public_id(thread_row).ok())
@@ -4122,7 +4496,7 @@ impl Workspace {
                                             None
                                         };
                                         let mut deferred_loop = None;
-                                        let stop_pub = selected_public
+                                        let stop_pub = target_public
                                             .as_deref()
                                             .map(str::to_owned)
                                             .or_else(|| db.public_id(thread_row).ok());
@@ -4195,20 +4569,24 @@ impl Workspace {
                         }
                     }
                 }
-                self.sync_list(false, cx);
+                if self
+                    .local
+                    .as_ref()
+                    .is_some_and(|db| db.selected == thread_row)
+                {
+                    self.sync_list(false, cx);
+                }
                 self.update_menu();
                 cx.notify();
             }
             #[cfg(not(feature = "native-runtime"))]
             {
-                if let Err(e) = db.stop_thread(db.selected) {
+                if let Err(e) = db.stop_thread(thread_row) {
                     self.notice = e;
                 }
                 self.sync_list(false, cx);
                 cx.notify();
             }
-        } else {
-            self.stop(cx);
         }
     }
 
@@ -4381,16 +4759,19 @@ impl Workspace {
     fn remove(&mut self, delete: bool, w: &mut Window, cx: &mut Context<Self>) {
         if let Err(e) = self.stash(cx) {
             self.notice = e;
+            cx.notify();
             return;
         }
         self.close_panel();
         if let Some(db) = &mut self.local {
             #[cfg(feature = "native-runtime")]
+            let prior_thread = db.selected;
+            #[cfg(feature = "native-runtime")]
             let (prior, children) = match db.public_id(db.selected).and_then(|id| {
-                self.host.ensure_removable(&id)?;
+                self.host.ensure_desktop_removable(&id)?;
                 db.ensure_parent_removable(db.selected)
                     .map_err(|_| "请先在父对话中停止子任务。".to_owned())?;
-                Ok((id, db.removal_children(db.selected, delete)?))
+                Ok((id, db.removal_children(db.selected, false)?))
             }) {
                 Ok(id) => id,
                 Err(e) => {
@@ -4400,6 +4781,14 @@ impl Workspace {
                 }
             };
             if let Err(e) = if delete {
+                #[cfg(feature = "native-runtime")]
+                {
+                    db.trash_selected().map(|entry| {
+                        self.trash.undo = Some(entry);
+                        self.panel = Panel::UndoTrash;
+                    })
+                }
+                #[cfg(not(feature = "native-runtime"))]
                 db.delete()
             } else {
                 db.archive(!self.archived)
@@ -4410,12 +4799,12 @@ impl Workspace {
             }
             #[cfg(feature = "native-runtime")]
             {
-                for tk in db.take_retired_repair_tickets() {
-                    self.host.op_ledger.clear_ticket(tk);
-                }
                 self.host.forget_thread(&prior);
+                if delete {
+                    self.studio.tools.forget_agent_draft(prior_thread, w, cx);
+                }
                 let mode = if delete {
-                    "hard"
+                    "trash"
                 } else if self.archived {
                     "restore"
                 } else {
@@ -4423,6 +4812,8 @@ impl Workspace {
                 };
                 self.host.workers_changed(db, children, mode);
                 self.host.list_changed(db, prior, mode);
+                self.notice.clear();
+                self.clear_page_review();
             }
             self.load_draft(w, cx);
             self.refresh(cx);
@@ -4742,7 +5133,7 @@ fn main() {
                     if flag("--mini") {
                         let (tx, _rx) = async_channel::bounded(2);
                         let mini = cx
-                            .update(|cx| mini::open(ui::mascot(cx), tx, cx))
+                            .update(|cx| mini::open(ui::mascot(cx), tx, None, cx))
                             .await
                             .expect("Mini panel");
                         let target = if flag("--actions") || flag("--shot") {

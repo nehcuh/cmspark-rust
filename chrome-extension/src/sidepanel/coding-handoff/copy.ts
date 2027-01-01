@@ -9,7 +9,7 @@ export const codingHandoffCopy = {
     "对照：若要让本机编程 Agent 使用已登录浏览器 → 设置中的 Outbound MCP，不是本面板。",
 
   // CTAs
-  ctaCopy: "改为复制任务包到终端（备选）",
+  ctaCopy: "预览并复制任务包",
   ctaOpenTerminal: "复制任务包",
   ctaHandoff: "打开编程接力",
   ctaToCoding: "打开编程接力",
@@ -150,7 +150,7 @@ export const codingHandoffCopy = {
   sessionStopped: "已停止编程会话",
   statusRunning: "运行中",
   statusDone: "完成",
-  disclosureRequired: "请先确认：代码/页面摘要可能发送到该 Agent 的云模型",
+  disclosureRequired: "请先核对任务、接收方和外部助手可能使用的云模型。",
   ctaFollowup: "追问",
   ctaApplyDiff: "应用 diff",
   ctaStartReview: "在本面板启动 · 审查",
@@ -164,7 +164,7 @@ export const codingHandoffCopy = {
   modeBadgeReview: "审查",
   modeBadgeDraft: "起草",
   /** Checkbox before ACP start (cloud disclosure) */
-  disclosureCheckbox: "我知悉：代码/页面摘要可能发送到该 Agent 的云模型",
+  disclosureCheckbox: "我了解外部助手可能将任务和读取的内容发送给其云模型",
   disclosureBlocked: "请先勾选云模型披露确认",
 
   // Discovery status (settings + panel)

@@ -78,7 +78,9 @@ export function selectThread(
     ...state,
     ...threadSettings(thread),
     activeThreadId: threadId,
+    codingCreatedThreadId: undefined,
     activeThreadSelectionRevision: revision,
+    offlineFleet: undefined,
     historyRequestId: threadId ? (acceptedRequestId ?? threadHistoryRequestId(threadId, String(revision))) : null,
     historyStatusOwner: hydrating ? "加载中" : null,
     messages: displayedMessages,
@@ -96,6 +98,7 @@ export function selectThread(
     lastBrowserToolAt: null,
     modePin: null,
     workspaceHints: null,
+    codingWorkspace: undefined,
     overlayStandby: null,
     codingHistory: null,
     codingOperationError: null,
@@ -103,15 +106,6 @@ export function selectThread(
     codingSessionsById: records,
     codingSessionIdsByThread: codingSessionMembership(records, state.codingSessionIdsByThread, state.codingSessionIdByThread),
   }
-}
-
-function pruneFleetSuggestions(cards: AgentState["fleetSuggestByThreadId"], threads: Thread[]) {
-  const keep = new Set(threads.map(thread => thread.id))
-  const removed = Object.keys(cards).filter(id => !keep.has(id))
-  if (!removed.length) return cards
-  const next = { ...cards }
-  for (const id of removed) delete next[id]
-  return next
 }
 
 export function removeThreads(
@@ -197,6 +191,7 @@ export function removeThreads(
   const next = {
     ...state,
     threads,
+    ...(permanent ? {codingDrafts:Object.fromEntries(Object.entries(state.codingDrafts).filter(([,d])=>!removed.has(d.threadId)))} : {}),
     messagesByThreadId,
     threadBusyById,
     ...(modelBusyByThreadId ? { modelBusyByThreadId } : {}),
@@ -212,16 +207,60 @@ export function removeThreads(
       ? { settledComposerRestoreIds }
       : {}),
     messagesCacheOrder: state.messagesCacheOrder.filter(id => !removed.has(id)),
-    fleetSuggestByThreadId: pruneFleetSuggestions(state.fleetSuggestByThreadId, threads),
   }
   if (!state.activeThreadId || !removed.has(state.activeThreadId)) return next
   return selectThread(next, threads.find(row => !row.trashed_at)?.id ?? null, "removed")
 }
 
+// Task transitions are full host snapshots. Do not merge omitted loop/run
+// fields from the previous board, or leave its actions on the live transcript.
+function retireTask(state: AgentState, next: Thread, previous?: Thread): AgentState {
+  if (!next.fleet_after_run_id || !previous || next.fleet_after_run_id === previous.fleet_after_run_id) return state
+  const run = previous.orchestrator_run_id ?? next.fleet_after_run_id
+  const selected = state.activeThreadId === next.id
+  const children = new Set(state.fleet?.workers.filter(w => w.orchestrator_run_id === run).map(w => w.id))
+  const loopStatusByThreadId = { ...state.loopStatusByThreadId }
+  const runTerminalByThreadId = { ...state.runTerminalByThreadId }
+  const contextCompactedByThreadId = { ...state.contextCompactedByThreadId }
+  delete loopStatusByThreadId[next.id]
+  delete runTerminalByThreadId[next.id]
+  delete contextCompactedByThreadId[next.id]
+  let fleet = state.fleet
+  if (fleet) {
+    const workers = fleet.workers.filter(w => !children.has(w.id))
+    const locks = fleet.locks.filter(l => !children.has(l.holder_thread_id))
+    const counts = { ...fleet.open_intents_by_run }
+    const removed = counts[run] ?? 0
+    delete counts[run]
+    fleet = {
+      ...fleet, workers, worker_count: workers.length, locks, lock_count: locks.length,
+      orchestrator_runs: fleet.orchestrator_runs.filter(id => id !== run),
+      open_intents_by_run: counts, open_intent_count: Math.max(0, (fleet.open_intent_count ?? 0) - removed),
+      native_followup: fleet.native_followup?.thread_id === next.id ? undefined : fleet.native_followup,
+    }
+  }
+  return {
+    ...state, fleet, loopStatusByThreadId, runTerminalByThreadId, contextCompactedByThreadId,
+    loopSuggest: state.loopSuggest?.threadId === next.id ? null : state.loopSuggest,
+    pendingSecurityConfirmations: state.pendingSecurityConfirmations.filter(
+      r => r.orchestrator_run_id !== run && !(r.worker_id && children.has(r.worker_id))),
+    ...(selected && {
+      ...threadSettings(next),
+      activeThreadSelectionRevision: state.activeThreadSelectionRevision + 1, workspaceHints: null,
+      offlineFleet: undefined, fleetListOpen: false, pendingThreadFork: null,
+    }),
+    ...((selected || state.inspectedWorkerId && children.has(state.inspectedWorkerId)) &&
+      { inspectedWorkerId: null, inspectTokenTail: "", inspectLatestTool: "" }),
+  }
+}
+
 export function upsertThread(state: AgentState, patch: Thread): AgentState {
-  const threads = state.threads.some(row => row.id === patch.id)
-    ? state.threads.map(row => row.id === patch.id ? { ...row, ...patch } : row)
+  const previous = state.threads.find(row => row.id === patch.id)
+  const retired = retireTask(state, patch, previous)
+  const threads = previous
+    ? state.threads.map(row => row.id === patch.id ? (retired === state ? { ...row, ...patch } : patch) : row)
     : [patch, ...state.threads]
+  state = retired
   if (patch.id !== state.activeThreadId) return { ...state, threads }
   // A metadata patch may omit an optimistic setting that has not been acknowledged yet.
   return {
@@ -232,11 +271,14 @@ export function upsertThread(state: AgentState, patch: Thread): AgentState {
 }
 
 export function updateThreadList(state: AgentState, threads: Thread[], scope?: "active" | "all" | "trash"): AgentState {
+  // The first list after a disconnect can be the only notice that another
+  // window advanced a task. Keep the transcript and retire only that run.
+  const before = new Map(state.threads.map(row => [row.id, row]))
+  for (const thread of threads) state = retireTask(state, thread, before.get(thread.id))
   if (scope === "all" || scope === "trash") return { ...state, threads }
   const signature = threads.map(thread => thread.id).join("\n")
   const next = {
     ...state, threads,
-    fleetSuggestByThreadId: pruneFleetSuggestions(state.fleetSuggestByThreadId, threads),
     threadListArrived: true,
     threadListSignature: signature,
     threadListEpoch: signature === state.threadListSignature ? state.threadListEpoch : state.threadListEpoch + 1,

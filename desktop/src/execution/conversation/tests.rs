@@ -152,9 +152,66 @@ fn closing_an_idle_owner_reaps_its_registered_stdio_group() {
         .parse::<i32>()
         .unwrap();
     assert_eq!(*c.0.group.lock().unwrap(), Some(pid));
+    // A live MCP child never qualifies for direct ACP follow-ups.
+    assert!(c.require_resident(&mut approval(&c, &p)).is_err());
     c.close();
     stopped(&dir);
     assert!(c.0.group.lock().unwrap().is_none());
     c.close();
     assert!(!c.active());
+}
+
+#[test]
+fn direct_followup_uses_only_the_attached_live_acp_process() {
+    let dir = fixture_project();
+    let exe = dir.path().join("synthetic-acp");
+    std::fs::write(
+        &exe,
+        r#"#!/bin/sh
+set -eu
+echo $$ > pid
+read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r request
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"one"}}'
+for i in 3 4; do
+    read -r request
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"one","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}}}'
+    echo '{"jsonrpc":"2.0","id":'"$i"',"result":{"stopReason":"end_turn"}}'
+done
+read -r request
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let p = Profile::new(
+        "agent",
+        Target::Program {
+            agent: true,
+            program: exe,
+            root: dir.path().to_owned(),
+            args: "[]".into(),
+        },
+        false,
+        "",
+        "",
+    )
+    .unwrap();
+    let link = Conversation::new(&p).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut first = p.prepare(Mode::Agent, "first", "").unwrap();
+    link.attach(&mut first).unwrap();
+    assert_eq!(first.execute(&stop).unwrap(), "answer");
+    let pid = std::fs::read(dir.path().join("pid")).unwrap();
+    let other = Conversation::new(&p).unwrap();
+    let mut wrong = p.prepare(Mode::Agent, "other", "").unwrap();
+    other.attach(&mut wrong).unwrap();
+    assert!(link.require_resident(&mut wrong).is_err());
+    let mut next = p.prepare(Mode::Agent, "next", "").unwrap();
+    link.attach(&mut next).unwrap();
+    link.require_resident(&mut next).unwrap();
+    assert_eq!(next.execute(&stop).unwrap(), "answer");
+    assert_eq!(std::fs::read(dir.path().join("pid")).unwrap(), pid);
+    link.close();
+    stopped(&dir);
 }

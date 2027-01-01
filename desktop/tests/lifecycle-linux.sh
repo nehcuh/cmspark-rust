@@ -111,7 +111,9 @@ xdotool key Escape
 await_hidden 'CMspark · 我的待办'
 [[ $(visible CMspark) == "$main" ]]
 xdotool windowfocus "$main"
-click "$main" 455 199 1
+# Tasks now has a screenshot picker between personal todos and Mini.
+mini_x=535
+click "$main" "$mini_x" 199 1
 mini=$(await_window 'CMspark Mini')
 [[ $(xdotool getwindowfocus) == "$main" ]]
 before=$(xdotool getwindowgeometry --shell "$mini")
@@ -167,7 +169,7 @@ main_height=$(xdotool getwindowgeometry --shell "$main" | sed -n 's/^HEIGHT=//p'
 [[ $main_height =~ ^[0-9]+$ && $main_height -gt 120 ]]
 click "$main" 120 "$((main_height - 97))" 1
 sleep .3
-click "$main" 455 199 1
+click "$main" "$mini_x" 199 1
 await_window 'CMspark Mini' >/dev/null
 hide
 dbus-send --session --print-reply --dest="$sni" /StatusNotifierItem \

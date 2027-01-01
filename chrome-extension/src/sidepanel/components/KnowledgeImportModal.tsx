@@ -8,7 +8,7 @@
 // still sends knowledge.import with user_gesture: true, and force only rides
 // along on an explicit 仍导入 click for a flagged duplicate (#293).
 
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { CSSProperties } from "react"
 import { useAgentStore } from "../store/agentStore"
 import { fillKnowledgeDraftFromSuggestion, formatKnowledgeTagsInput } from "../utils/knowledge-preview"
@@ -19,14 +19,32 @@ import {
 import { tokens } from "../ui/tokens"
 import { BottomSheet } from "./ui/BottomSheet"
 import { DocumentWarning } from "./DocumentWarning"
+import { currentFileSelection, filePreview, readFilePreview } from "./knowledge-file-batch"
 
 export function KnowledgeImportModal() {
   const { state, dispatch } = useAgentStore()
   const p = state.knowledgePreview
+  const selection = currentFileSelection(p?.payload)
+  const batch = selection && selection.files.length > 1 ? selection : undefined
+  const [submitting,setSubmitting] = useState(false)
+  const [sendError,setSendError] = useState("")
+  const sending = useRef(false)
+  useLayoutEffect(() => {
+    if (!selection || state.knowledgePreviewPendingId !== selection.id) return
+    if (state.connectionState !== "connected") {
+      dispatch({ type:"SET_KNOWLEDGE_PREVIEW", replyId:selection.id,
+        preview:{preview:"预览失败：桌面连接已断开，请连接后重试。"} })
+      return
+    }
+    return readFilePreview(selection, dispatch)
+  }, [selection, state.knowledgePreviewPendingId, state.connectionState, dispatch])
   const [title, setTitle] = useState("")
   const [description, setDescription] = useState("")
   const [tags, setTags] = useState("")
   const [pin, setPin] = useState(false)
+  const afterRun = state.threads.find(t => t.id === state.activeThreadId)?.fleet_after_run_id
+  // An open preview can outlive the task that owned the checkbox.
+  useLayoutEffect(() => { setPin(false) }, [state.activeThreadId, afterRun])
   // #272 user-dirty (spec §4.3): fields the user edited are never overwritten
   // by late server data (Phase-1 parse reply, Phase-2 LLM suggestion).
   const dirtyRef = useRef<{ title: boolean; description: boolean; tags: boolean }>({
@@ -41,11 +59,17 @@ export function KnowledgeImportModal() {
     tags: false,
   })
   const payloadRef = useRef<unknown>(null)
-  useEffect(() => {
-    if (!p) return
+  useLayoutEffect(() => {
+    if (!p) {
+      payloadRef.current = null
+      return
+    }
     if (payloadRef.current !== p.payload) {
       // New import request — reset the form from the sentinel.
       payloadRef.current = p.payload
+      sending.current = false
+      setSubmitting(false)
+      setSendError("")
       dirtyRef.current = { title: false, description: false, tags: false }
       setAiFilled({ description: false, tags: false })
       setTitle(p.title || "")
@@ -103,14 +127,21 @@ export function KnowledgeImportModal() {
   // Escape → same path as 取消 (abort in-flight extract, drop the preview).
   const cancelImport = () => {
     abortExtract()
+    payloadRef.current = null
     dispatch({ type: "CLEAR_KNOWLEDGE_PREVIEW" })
+  }
+  const nextFile = () => {
+    payloadRef.current = null
+    dispatch(selection ? filePreview(selection.files, selection.index + 1) : { type:"CLEAR_KNOWLEDGE_PREVIEW" })
   }
   const confirmDisabled =
     !p ||
+    submitting ||
+    (!!selection && (!selection.file || state.connectionState !== "connected" || !!state.knowledgePreviewPendingId)) ||
     p.preview === "正在解析…" ||
     p.preview === "正在抓取…" ||
     (p.preview || "").startsWith("预览失败") ||
-    !(p.payload && (p.payload.file || p.payload.url || p.payload.content))
+    !(selection?.file || p.payload?.file || p.payload?.url || p.payload?.content)
   return (
     <BottomSheet
       open={!!p}
@@ -123,6 +154,9 @@ export function KnowledgeImportModal() {
       {p && (
         <>
           <strong style={{ fontSize: 13 }}>确认导入知识库</strong>
+          {batch && <div role="status" style={{fontSize:12,marginTop:6,overflowWrap:"anywhere"}}>
+            第 {batch.index + 1} / {batch.files.length} 篇 · {batch.files[batch.index]!.name}
+          </div>}
           <DocumentWarning warning={p.warning} />
           {p.duplicate_of?.title ? (
             <div style={{ fontSize: 11, color: tokens.textSecondary, marginTop: 6 }}>
@@ -167,8 +201,9 @@ export function KnowledgeImportModal() {
             {p.preview || "（无预览）"}
             {p.char_count > (p.preview || "").length ? "\n…" : ""}
           </pre>
-          <div style={{ display: "flex", gap: 8, marginTop: 10, justifyContent: "flex-end" }}>
-            {(p.preview === "正在解析…" || p.preview === "正在抓取…") && (
+          {sendError && <div role="alert" style={{fontSize:12,color:tokens.danger}}>{sendError}</div>}
+          <div style={{ display: "flex", flexWrap:"wrap", gap: 8, marginTop: 10, justifyContent: "flex-end" }}>
+            {!batch && (!selection || selection.file) && (p.preview === "正在解析…" || p.preview === "正在抓取…") && (
               <button
                 type="button"
                 style={styles.btnSecondary}
@@ -185,8 +220,10 @@ export function KnowledgeImportModal() {
               style={styles.btnSecondary}
               onClick={cancelImport}
             >
-              取消
+              {batch ? "取消剩余" : "取消"}
             </button>
+            {batch && <button type="button" style={styles.btnSecondary} disabled={submitting}
+              onClick={() => { abortExtract(); nextFile() }}>跳过此篇</button>}
             <button
               type="button"
               disabled={confirmDisabled}
@@ -194,10 +231,14 @@ export function KnowledgeImportModal() {
                 ...styles.btnPrimary,
                 ...(confirmDisabled ? { opacity: 0.5, cursor: "default" } : null),
               }}
-              onClick={() => {
+              onClick={async () => {
+                if (confirmDisabled || sending.current || payloadRef.current !== p.payload) return
+                sending.current = true
+                setSubmitting(true)
+                setSendError("")
                 abortExtract()
-                chrome.runtime.sendMessage({
-                  ...p.payload,
+                const request = {
+                  ...(selection ? {file:selection.file} : p.payload),
                   type: "knowledge.import",
                   user_gesture: true,
                   // #293: preview flagged an exact duplicate — only an explicit
@@ -207,8 +248,17 @@ export function KnowledgeImportModal() {
                   description,
                   tags: tags.split(/[,，]/).map((t) => t.trim()).filter(Boolean),
                   pin_thread_id: pin ? state.activeThreadId : undefined,
-                })
-                dispatch({ type: "CLEAR_KNOWLEDGE_PREVIEW" })
+                  fleet_after_run_id: pin && afterRun ? afterRun : undefined,
+                }
+                const response = await chrome.runtime.sendMessage(request).catch(() => undefined)
+                if (payloadRef.current !== p.payload) return
+                if (response?.ok === true) {
+                  nextFile()
+                } else {
+                  sending.current = false
+                  setSubmitting(false)
+                  setSendError(response?.ok === false ? "未能发送，请检查桌面连接后重试。" : "未收到回复，请先核对知识库再重试。")
+                }
               }}
             >
               {p.duplicate_of ? KNOWLEDGE_IMPORT_FORCE_LABEL : KNOWLEDGE_IMPORT_CONFIRM_LABEL}

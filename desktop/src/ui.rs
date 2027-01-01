@@ -1,12 +1,24 @@
 use super::*;
+pub(crate) mod clipboard;
+#[cfg(feature = "native-runtime")]
+mod editor_files;
+pub(super) mod history;
+pub(super) mod history_view;
+#[cfg(feature = "native-runtime")]
+mod message_actions;
+use clipboard::Clipboard;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod app_turn;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod composer_projects;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod delivery;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod desktop;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod evidence_drawer;
+#[cfg(feature = "native-runtime")]
+mod general;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod goals;
 #[cfg(feature = "native-runtime")]
@@ -23,6 +35,9 @@ pub(crate) mod minutes;
 mod model_picker;
 #[cfg(all(test, feature = "native-runtime"))]
 mod phase3a_tests;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod recycle;
+mod retry;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod schedules;
 #[cfg(feature = "native-runtime")]
@@ -44,6 +59,8 @@ mod updates;
 pub(super) mod visual_preview;
 #[cfg(feature = "native-runtime")]
 mod web_turn;
+#[cfg(feature = "native-runtime")]
+pub(crate) use web_turn::COMPOSER_MODES;
 #[cfg(any(windows, all(test, feature = "native-runtime")))]
 mod windows_chrome;
 #[cfg(not(feature = "native-runtime"))]
@@ -59,7 +76,6 @@ impl Workspace {
 use component::{
     Disableable, Icon, Sizable,
     button::{Button, ButtonVariants},
-    clipboard::Clipboard,
     h_flex,
     input::{Input, Textarea},
     message_scroller::MessageScroller,
@@ -260,7 +276,7 @@ const STARTERS: [(&str, &str, &str, u32); 6] = [
     (
         "layers",
         "总结已登录页面",
-        "请通过「我的 Chrome」总结我当前已打开页面的核心信息、关键数字与待确认事项。\n\n",
+        "请总结我当前已打开页面的核心信息、关键数字与待确认事项。\n\n",
         0x9a5b00,
     ),
     (
@@ -292,12 +308,18 @@ impl Workspace {
         "常用指令"
     }
     fn heading(&self) -> String {
+        #[cfg(feature = "native-runtime")]
+        if self.panel == Panel::Trash {
+            return "回收站".into();
+        }
         match self.page {
             Page::Meetings => return "会议".into(),
             Page::Tasks => return "运行中任务与交付".into(),
             Page::Settings => return "设置".into(),
             #[cfg(feature = "native-runtime")]
             Page::Resources if self.studio.tool_settings => return "设置".into(),
+            #[cfg(feature = "native-runtime")]
+            Page::Resources if self.dedicated_agent() => return self.agent_title(),
             Page::Resources => return "能力".into(),
             Page::Library => return format!("能力 · {}", self.library_title()),
             _ => {}
@@ -375,10 +397,20 @@ impl Workspace {
         self.search.update(cx, |i, cx| i.focus(w, cx));
         cx.notify()
     }
-    fn live_status_counts(&self) -> (usize, usize) {
+    #[cfg(feature = "native-runtime")]
+    fn current_cruise_review(&self) -> Option<(uuid::Uuid, crate::host::cruise::Tier)> {
+        self.host
+            .cruise
+            .review()
+            .filter(|(id, _)| self.cruise_review_is_current(*id))
+    }
+    pub(crate) fn live_status_counts(&self) -> (usize, usize) {
         #[cfg(feature = "native-runtime")]
         {
-            let pending = self.host.pending_confirmations(None).len();
+            // Chrome and tool requests can coexist with per-turn confirmations.
+            let pending = self.host.pending_confirmations(None).len()
+                + usize::from(self.current_cruise_review().is_some())
+                + usize::from(self.tool_approval_pending());
             // Exact ticket-to-task deduplication (`P2-07`, `P2-C`): count every active
             // coordinator task once, plus any independent SQLite turn NOT already backed
             // by an active coordinator task, plus running studio jobs.
@@ -410,31 +442,34 @@ impl Workspace {
         {
             let pending = self.host.pending_confirmations(None);
             if let Some(first) = pending.first() {
-                if self.archived {
-                    self.archived = false;
-                    self.refresh(cx);
-                }
-                self.close_panel();
-                if let Some(row_id) = self
-                    .rows
+                let target = pending
                     .iter()
-                    .find(|r| r.public_id == first.thread)
-                    .map(|r| r.id.to_string())
-                {
-                    self.choose(&row_id, w, cx);
-                    // Preserve any draft-stash/selection error instead of wiping `notice` (`P2-03`).
-                    if self
-                        .local
-                        .as_ref()
-                        .and_then(|db| db.selected_public_id_cached())
-                        != Some(first.thread.as_str())
-                    {
-                        cx.notify();
-                        return;
-                    }
-                }
-                self.page(Page::Chat, w, cx);
+                    .find(|item| self.desktop_confirmation_thread() == Some(item.thread.as_str()))
+                    .unwrap_or(first);
+                self.open_confirmation_origin(&target.confirmation_id, w, cx);
+                return;
+            }
+            if self.current_cruise_review().is_some() {
+                // The card is pinned above the current page, even over a draft editor.
+                // Uncover it without switching threads or navigating to the task list.
+                self.drawer = false;
+                w.focus(&self.focus_handle, cx);
                 cx.notify();
+                return;
+            }
+            if self.tool_approval_pending() {
+                // Re-entering Resources from the ACP settings tab would revoke
+                // its own review ticket and close a retained conversation.
+                if self.page != Page::Resources {
+                    self.page(Page::Resources, w, cx);
+                }
+                if self.page == Page::Resources {
+                    self.drawer = false;
+                    self.studio.tools.hub = None;
+                    self.studio.tools.show = true;
+                    w.focus(&self.focus_handle, cx);
+                    cx.notify();
+                }
                 return;
             }
             // Prioritize genuinely active, uncertain, or takeover tasks over historical
@@ -486,12 +521,28 @@ impl Workspace {
             }
             // Prioritize independent running SQLite turns or running Studio jobs BEFORE
             // falling back to historical evidence (`P2-02`)!
+            // A browser task with live evidence has its own destination above.
+            // For concurrent desktop work, selecting the first chat can silently
+            // focus the very same chat and hide all the other runs.
+            if self.local.is_some() && self.live_status_counts().1 > 1 {
+                self.page(Page::Tasks, w, cx);
+                return;
+            }
             if let Some(active_row_id) = self.local.as_ref().and_then(|db| {
                 db.active_ticket_threads()
                     .into_iter()
                     .next()
                     .map(|(_, row)| row)
             }) {
+                if self.page == Page::Chat
+                    && self
+                        .local
+                        .as_ref()
+                        .is_some_and(|db| db.selected == active_row_id)
+                {
+                    self.page(Page::Tasks, w, cx);
+                    return;
+                }
                 if self.archived {
                     self.archived = false;
                     self.refresh(cx);
@@ -511,6 +562,18 @@ impl Workspace {
             }
             if !self.studio.runtime.running().is_empty() && self.local.is_some() {
                 self.page(Page::Tasks, w, cx);
+                return;
+            }
+            let (first, more) = {
+                let mut paused = self.studio.schedules.paused();
+                (paused.next().map(|r| r.plan), paused.next().is_some())
+            };
+            if let Some(plan) = first {
+                self.close_panel();
+                self.page(Page::Tasks, w, cx);
+                if !more && self.page == Page::Tasks {
+                    self.open_plan(plan, w, cx);
+                }
                 return;
             }
             if let Some(view) = self.evidence_drawer_task_view() {
@@ -540,6 +603,8 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let t = cx.theme();
         let selected = match p {
+            #[cfg(feature = "native-runtime")]
+            Page::Resources | Page::Chat if self.dedicated_agent() => p == Page::Chat,
             Page::Resources => {
                 #[cfg(feature = "native-runtime")]
                 let is_tool_settings = self.page == Page::Resources && self.studio.tool_settings;
@@ -573,133 +638,215 @@ impl Workspace {
             .when(selected, |d| d.bg(t.accent).font_weight(FontWeight::MEDIUM))
             .child(icon(name))
             .child(label)
-            .on_click(cx.listener(move |s, _, w, cx| s.page(p, w, cx)))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.page(p, w, cx);
+                // Saved ACP chats share Page::Resources with the tools list.
+                // The sidebar's 能力 action must return to the list, including
+                // when the user came back via the main chat.
+                #[cfg(feature = "native-runtime")]
+                if p == Page::Resources && s.dedicated_agent() {
+                    s.open_tool_mode(crate::execution::Mode::Agent, w, cx);
+                }
+            }))
     }
-    fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn history_row(
+        &self,
+        item: &history_view::Item,
+        selection: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let t = cx.theme();
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let yesterday = (chrono::Local::now().date_naive() - chrono::Days::new(1)).to_string();
-        let mut entries = v_flex()
-            .id("history")
-            .overflow_y_scroll()
-            .flex_1()
-            .min_h_0()
-            .gap_0p5();
-        let mut section = "";
-        let rows: Vec<_> = if self.linked() {
-            // The development-only Companion client searches a legacy
-            // title projection. It does not use this store's public IDs.
-            self.client
-                .threads
-                .iter()
-                .map(|r| {
-                    (
-                        r.id.clone(),
-                        None,
-                        r.title.clone(),
-                        r.updated_at.get(..10).unwrap_or_default(),
-                        false,
-                    )
-                })
-                .collect()
-        } else {
-            self.rows
-                .iter()
-                .map(|r| {
-                    (
-                        r.id.to_string(),
-                        Some(r.public_id.as_str()),
-                        r.title.clone(),
-                        r.date.as_str(),
-                        r.pinned,
-                    )
-                })
-                .collect()
-        };
-        if rows.is_empty() {
-            entries = entries.child(
-                v_flex()
-                    .px_3()
-                    .pt_5()
-                    .gap_2()
-                    .child(muted(
-                        if self.archived {
-                            "暂无归档"
-                        } else if !self.search.read(cx).value().is_empty() {
-                            "没有匹配的对话"
-                        } else {
-                            "最近对话"
-                        },
-                        cx,
-                    ))
-                    .when(
-                        !self.archived && self.search.read(cx).value().is_empty(),
-                        |v| v.child(muted("发送第一条消息后在这里查看", cx).text_size(px(12.))),
-                    ),
-            );
-        }
-        let selection = self.id();
-        for (id, _public_id, title, date, pinned) in rows {
-            let category = if self.archived {
-                "已归档"
-            } else if pinned {
-                "置顶"
-            } else if date == today {
-                "今天"
-            } else if date == yesterday {
-                "昨天"
-            } else if date.is_empty() {
-                "最近"
-            } else {
-                "更早"
-            };
-            if section != category {
-                section = category;
-                entries = entries.child(
-                    muted(category, cx)
-                        .px_3()
-                        .pt_3()
-                        .pb_1()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM),
-                );
+        let (id, i) = match item {
+            history_view::Item::Heading(heading) => return heading.render(cx),
+            history_view::Item::More => {
+                return muted("更多结果请用搜索查找", cx).p_3().into_any_element();
             }
-            let selected = self.page == Page::Chat && id == selection;
-            entries = entries.child(
-                Button::new(SharedString::from(format!("thread-{id}")))
-                    .ghost()
-                    .w_full()
-                    .justify_start()
-                    .h(px(34.))
-                    .flex_none()
-                    .px_3()
-                    .gap_1p5()
-                    .rounded(px(10.))
-                    .tooltip(title.clone())
-                    .accessibility_label(title.clone())
-                    .text_color(if selected {
-                        t.primary
-                    } else {
-                        t.secondary_foreground
-                    })
-                    .when(selected, |d| d.bg(t.accent).font_weight(FontWeight::MEDIUM))
-                    .when(pinned, |v| {
-                        v.child(icon("pin").size(px(13.)).text_color(t.muted_foreground))
-                    })
+            history_view::Item::Chat(id, i) => (id.clone(), *i),
+        };
+        let (title, pinned, interrupted, hit) = if self.linked() {
+            let Some(r) = self.client.threads.get(i).filter(|r| r.id == id) else {
+                return div().into_any_element();
+            };
+            (r.title.clone(), false, false, None)
+        } else {
+            let Some(r) = self.rows.get(i).filter(|r| r.id.to_string() == id) else {
+                return div().into_any_element();
+            };
+            let title = r.title.clone();
+            #[cfg(feature = "native-runtime")]
+            let title = match r.acp_name.as_deref() {
+                Some(name) => format!("{name} · {title}"),
+                None => title,
+            };
+            (title, r.pinned, r.interrupted, r.hit.as_ref())
+        };
+        let in_conversation = self.page == Page::Chat;
+        #[cfg(feature = "native-runtime")]
+        let in_conversation = in_conversation || self.dedicated_agent();
+        let selected = in_conversation && id == selection;
+        let label = if interrupted {
+            format!("{title} · 上次生成意外中断，打开查看或重试")
+        } else {
+            title.clone()
+        };
+        let label = if let Some(hit) = hit {
+            format!("{label}\n{}", hit.excerpt)
+        } else {
+            label
+        };
+        let hit_line = hit.map(|m| m.line);
+        let query = self.history_query(cx);
+        Button::new(SharedString::from(format!("thread-{id}")))
+            .ghost()
+            .w_full()
+            .justify_start()
+            .h(px(if hit.is_some() { 54. } else { 34. }))
+            .flex_none()
+            .px_3()
+            .gap_1p5()
+            .rounded(px(10.))
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .text_color(if selected {
+                t.primary
+            } else {
+                t.secondary_foreground
+            })
+            .when(selected, |d| d.bg(t.accent).font_weight(FontWeight::MEDIUM))
+            .when(pinned, |v| {
+                v.child(icon("pin").size(px(13.)).text_color(t.muted_foreground))
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
                             .id(SharedString::from(format!("thread-title-{id}")))
-                            .flex_1()
-                            .min_w_0()
+                            .w_full()
                             .truncate()
-                            .child(title.clone()),
+                            .child(title),
                     )
-                    .on_click(cx.listener(move |s, _, w, cx| s.choose(&id, w, cx))),
-            );
-        }
-        if self.linked() && self.client.truncated {
-            entries = entries.child(muted("更多结果请用搜索查找", cx).p_3());
-        }
+                    .when_some(hit, |col, hit| {
+                        col.child(
+                            div()
+                                .id(SharedString::from(format!("thread-hit-{id}")))
+                                .test_support()
+                                .w_full()
+                                .truncate()
+                                .text_color(t.muted_foreground)
+                                .text_size(px(12.))
+                                .child(history::marked_excerpt(hit, cx)),
+                        )
+                    }),
+            )
+            .when(interrupted, |v| {
+                v.child(muted("已中断", cx).flex_none().text_size(px(11.5)))
+            })
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if s.history_query(cx) != query {
+                    return;
+                }
+                s.choose(&id, w, cx);
+                #[cfg(feature = "native-runtime")]
+                if hit_line.is_none() && s.id() == id {
+                    s.open_saved_agent_thread(w, cx);
+                }
+                if let Some(line) = hit_line
+                    && s.id() == id
+                    && s.page == Page::Chat
+                    && s.notice.is_empty()
+                {
+                    s.start_history_find(line, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let pending = self.history_query_pending(cx);
+        let selection = self.id();
+        let rows = if pending {
+            vec![]
+        } else {
+            let rows = self.history_items(cx);
+            self.scroll_history_to_selection(&rows, &selection);
+            rows
+        };
+        let entries = if pending {
+            v_flex()
+                .flex_1()
+                .px_3()
+                .pt_5()
+                .child(muted(
+                    if self.debounce.is_some() {
+                        "正在查找对话…"
+                    } else {
+                        "未能读取对话，请重试"
+                    },
+                    cx,
+                ))
+                .into_any_element()
+        } else if rows.len() > history_view::VIRTUALIZE_AFTER {
+            // UniformList measures the first row. Give headings and chats the
+            // same outer height and leave space for body hits during search.
+            let height = if self.rows.iter().any(|r| r.hit.is_some()) {
+                56.
+            } else {
+                36.
+            };
+            uniform_list(
+                "history-virtual",
+                rows.len(),
+                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| {
+                            div()
+                                .w_full()
+                                .h(px(height))
+                                .child(s.history_row(&rows[i], &selection, cx))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.history_view.long_scroll)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
+        } else {
+            let mut entries = v_flex()
+                .id("history")
+                .overflow_y_scroll()
+                .track_scroll(&self.history_view.scroll)
+                .flex_1()
+                .min_h_0()
+                .gap_0p5();
+            if rows.is_empty() {
+                entries = entries.child(
+                    v_flex()
+                        .px_3()
+                        .pt_5()
+                        .gap_2()
+                        .child(muted(
+                            history::empty_message(self.archived, &self.history_query(cx)),
+                            cx,
+                        ))
+                        .when(
+                            !self.archived
+                                && store::ThreadLookup::list_query(&self.history_query(cx))
+                                    .is_empty(),
+                            |v| v.child(muted("发送第一条消息后在这里查看", cx).text_size(px(12.))),
+                        ),
+                );
+            }
+
+            for item in &rows {
+                entries = entries.child(self.history_row(item, &selection, cx));
+            }
+            entries.into_any_element()
+        };
         let dark = t.is_dark();
         let (pending_approvals, running_tasks) = self.live_status_counts();
         #[cfg(feature = "native-runtime")]
@@ -707,10 +854,16 @@ impl Workspace {
         #[cfg(not(feature = "native-runtime"))]
         let chrome_connected = self.linked();
         let live_total = pending_approvals + running_tasks;
+        #[cfg(feature = "native-runtime")]
+        let paused = self.studio.schedules.paused().count();
+        #[cfg(not(feature = "native-runtime"))]
+        let paused = 0usize;
         let live_label = if pending_approvals > 0 {
             format!("待审批 {pending_approvals}")
         } else if running_tasks > 0 {
             format!("运行中任务 {running_tasks}")
+        } else if paused > 0 {
+            format!("预约已暂停 {paused}")
         } else {
             "运行中/待审批  0".into()
         };
@@ -761,6 +914,23 @@ impl Workspace {
                                     .child("CMspark"),
                             ),
                     )
+                    .map(|row| {
+                        #[cfg(feature = "native-runtime")]
+                        let row = row.when(self.local.is_some(), |row| {
+                            row.child(
+                                Button::new("sidebar-quick-chat")
+                                    .small()
+                                    .ghost()
+                                    .label("快速对话")
+                                    .tooltip("打开或聚焦 Mini，保留当前对话")
+                                    .disabled(self.studio.quitting || self.studio.migration.busy())
+                                    .on_click(
+                                        cx.listener(|s, _, _, cx| crate::mini::chat::open(s, cx)),
+                                    ),
+                            )
+                        });
+                        row
+                    })
                     .child(
                         tool(
                             "collapse",
@@ -827,6 +997,9 @@ impl Workspace {
             )
             .child(self.side_action("resources", "layers", "能力", capability_target, cx))
             .child(div().mx_1().mt_2().h_px().bg(t.border))
+            .when(self.local.is_some() && !self.archived, |v| {
+                v.child(self.history_modes(cx))
+            })
             .child(entries)
             .child(div().mx_1().my_1p5().h_px().bg(t.border))
             .child(
@@ -947,6 +1120,22 @@ impl Workspace {
                             )
                             .on_click(cx.listener(|s, _, w, cx| s.archive_list(w, cx))),
                     )
+                    .when(
+                        self.local.is_some() && cfg!(feature = "native-runtime"),
+                        |row| {
+                            #[cfg(feature = "native-runtime")]
+                            let row = row.child(
+                                Button::new("recycle-bin")
+                                    .ghost()
+                                    .px_1()
+                                    .h(px(34.))
+                                    .text_color(t.secondary_foreground)
+                                    .child(div().text_size(px(12.5)).child("回收站"))
+                                    .on_click(cx.listener(|s, _, w, cx| s.open_recycle(w, cx))),
+                            );
+                            row
+                        },
+                    )
                     .child(
                         Button::new("preferences")
                             .ghost()
@@ -972,6 +1161,8 @@ impl Workspace {
     fn header(&self, side: bool, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
         let current = self.active() && self.page == Page::Chat;
+        #[cfg(feature = "native-runtime")]
+        let current = current && self.panel != Panel::Trash;
         let dark = t.is_dark();
         let (pending_approvals, running_tasks) = self.live_status_counts();
         let live_total = pending_approvals + running_tasks;
@@ -1071,19 +1262,40 @@ impl Workspace {
                             Button::new("quick-pair")
                                 .small()
                                 .ghost()
-                                .label(if self.host.peers.is_empty() {
-                                    "配对"
-                                } else {
+                                .label(if !self.host.peers.is_empty() {
                                     "扩展已连接"
+                                } else if self.has_extension_binding() {
+                                    "重连扩展"
+                                } else if self.host.server.is_some() {
+                                    "重新复制配对码"
+                                } else {
+                                    "配对"
                                 })
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     if s.host.peers.is_empty() {
-                                        s.quick_pair(cx)
+                                        s.connect_extension(cx)
                                     } else {
                                         s.page(Page::Settings, w, cx);
                                         s.host.pair_settings = true;
                                     }
                                 })),
+                        )
+                        .when(
+                            self.has_extension_binding() && (self.host.peers.is_empty() || !narrow),
+                            |row| {
+                                row.child(
+                                    Button::new("quick-change-extension")
+                                        .small()
+                                        .label(if narrow {
+                                            "新配对"
+                                        } else {
+                                            "配对新扩展"
+                                        })
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.begin_extension_change(w, cx)
+                                        })),
+                                )
+                            },
                         )
                     })
                     .child(self.template_badge(narrow, cx))
@@ -1243,7 +1455,7 @@ impl Workspace {
                     .child(
                         Button::new("archive")
                             .ghost()
-                            .disabled(self.busy())
+                            .disabled(self.sending() || self.linked() && self.busy())
                             .label(if self.archived { "恢复" } else { "归档" })
                             .on_click(cx.listener(|s, _, w, cx| s.remove(false, w, cx))),
                     )
@@ -1252,7 +1464,7 @@ impl Workspace {
                             Button::new("delete")
                                 .ghost()
                                 .label("删除")
-                                .disabled(self.busy())
+                                .disabled(self.sending())
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.panel = Panel::Delete;
                                     cx.notify()
@@ -1278,8 +1490,14 @@ impl Workspace {
                                     })
                                     .collect::<Vec<_>>()
                                     .join("\n\n");
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                s.panel = Panel::None;
+                                if clipboard::copy_text(&text, cx) {
+                                    s.panel = Panel::None;
+                                    s.notice = "已复制对话全文。".into();
+                                } else if text.is_empty() {
+                                    s.notice = "这段对话还没有可复制的内容。".into();
+                                } else {
+                                    s.notice = clipboard::RETRY.into();
+                                }
                                 cx.notify()
                             })),
                     );
@@ -1295,12 +1513,45 @@ impl Workspace {
                     );
             }
             Panel::Delete => {
-                bar = bar.child("永久删除这段对话？").child(
+                #[cfg(feature = "native-runtime")]
+                let (question, action) = (
+                    if self.archived {
+                        "移入回收站？恢复后对话和草稿会回到最近对话。"
+                    } else {
+                        "移入回收站？对话和草稿可以一起恢复。"
+                    },
+                    "移入回收站",
+                );
+                #[cfg(not(feature = "native-runtime"))]
+                let (question, action) = ("永久删除这段对话？", "删除");
+                bar = bar.flex_wrap().child(question).child(
                     Button::new("confirm")
                         .danger()
-                        .label("删除")
+                        .disabled(self.sending())
+                        .label(action)
                         .on_click(cx.listener(|s, _, w, cx| s.remove(true, w, cx))),
                 );
+            }
+            #[cfg(feature = "native-runtime")]
+            Panel::UndoTrash => {
+                if let Some(entry) = self.trash.undo.clone() {
+                    bar = bar
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("已移入回收站 · {}", entry.title)),
+                        )
+                        .child(
+                            Button::new("undo-trash")
+                                .small()
+                                .label("撤销删除")
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.apply_recycle(&entry, false, w, cx)
+                                })),
+                        );
+                }
             }
             _ => {}
         }
@@ -1326,6 +1577,17 @@ impl Workspace {
         let t = cx.theme();
         let dark = t.is_dark();
         let (name, title, prompt, color) = STARTERS[i];
+        #[cfg(feature = "native-runtime")]
+        let title = if !detail && self.local.is_some() && !self.linked() {
+            match i {
+                0 => "会议记录",
+                2 if self.input.read(cx).value().trim().is_empty() => "总结当前页",
+                2 => "引用当前页",
+                _ => title,
+            }
+        } else {
+            title
+        };
         let btn = Button::new(("prompt", i))
             .ghost()
             .when_else(
@@ -1378,12 +1640,33 @@ impl Workspace {
         };
         btn.on_click(cx.listener(move |s, _, w, cx| {
             #[cfg(feature = "native-runtime")]
-            if !detail
-                && i == 0
-                && !s.archived
-                && s.studio.meetings.iter().any(|j| j.saved() && !j.archived())
-            {
-                s.page(Page::Meetings, w, cx);
+            if !detail && s.local.is_some() && !s.linked() && !s.archived {
+                if s.unread_draft || s.sending() {
+                    return;
+                }
+                match i {
+                    0 => s.page(Page::Meetings, w, cx),
+                    1 => {
+                        s.set_task_mode(crate::host::coordinator::TaskMode::PublicBrowse);
+                        s.notice = if !s.host.research_enabled && !s.host.direct_browse_main {
+                            "已选择查公开资料。请先开启下方的联网开关，原问题会保留。"
+                        } else {
+                            "只查询公开资料，不使用你的 Chrome 登录状态。"
+                        }
+                        .into();
+                        s.input.update(cx, |input, cx| input.focus(w, cx));
+                    }
+                    2 => {
+                        if s.input.read(cx).value().is_empty() {
+                            s.set_input("请总结当前页。".into(), w, cx);
+                            s.draft_later(cx);
+                        }
+                        s.open_page_review();
+                        s.input.update(cx, |input, cx| input.focus(w, cx));
+                    }
+                    _ => return,
+                }
+                cx.notify();
                 return;
             }
             if s.archived {
@@ -1411,7 +1694,7 @@ impl Workspace {
                 v.mt_3().child(
                     Button::new("today-review")
                         .small()
-                        .label("有新的交付待核对")
+                        .label(format!("待核对（{}）", self.studio.inbox.total))
                         .icon(icon("inbox"))
                         .on_click(cx.listener(|s, _, w, cx| s.page(Page::Tasks, w, cx))),
                 )
@@ -1509,6 +1792,14 @@ impl Workspace {
     }
     fn row(&self, this: Entity<Workspace>, index: usize, cx: &App) -> impl IntoElement + use<> {
         #[cfg(feature = "native-runtime")]
+        let receipt = self.local.as_ref().and_then(|db| {
+            let line = db.lines.get(index).filter(|line| !line.user)?;
+            self.host
+                .public_receipt(db.selected_public_id_cached()?, Some(line.id), None)
+        });
+        #[cfg(not(feature = "native-runtime"))]
+        let receipt: Option<String> = None;
+        #[cfg(feature = "native-runtime")]
         let timeline = self.local.as_ref().and_then(|db| {
             let line = db.lines.get(index)?;
             if line.user {
@@ -1540,7 +1831,7 @@ impl Workspace {
             {
                 return None;
             }
-            Some(self.inline_tool_timeline(this, &view, cx))
+            Some(self.inline_tool_timeline(this.clone(), &view, cx))
         });
         #[cfg(not(feature = "native-runtime"))]
         let timeline: Option<AnyElement> = {
@@ -1551,7 +1842,33 @@ impl Workspace {
             .w_full()
             .gap_1p5()
             .when_some(timeline, |col, strip| col.child(div().px_2().child(strip)))
+            .when_some(receipt, |col, status| {
+                col.child(muted(status, cx).px_2().text_size(px(12.)))
+            })
             .child(self.conversation_line(index, self.line(index), false, cx))
+            .map(|column| {
+                #[cfg(feature = "native-runtime")]
+                if let Some(message) = self.local.as_ref().and_then(|db| db.lines.get(index))
+                    && !message.body.is_empty()
+                    && message.state != "live"
+                {
+                    return column.child(
+                        h_flex()
+                            .gap_1()
+                            .px_2()
+                            .when_else(message.user, |r| r.justify_end(), |r| r.pl(px(57.)))
+                            .child(
+                                Clipboard::new(("copy", index))
+                                    .with_size(component::Size::Small)
+                                    .value(message.body.clone())
+                                    .tooltip("复制原文")
+                                    .accessibility_label("复制原文"),
+                            )
+                            .child(self.message_actions(this, index, cx)),
+                    );
+                }
+                column
+            })
     }
 
     pub(crate) fn conversation_line(
@@ -1568,6 +1885,8 @@ impl Workspace {
             _ if compact => 14.,
             _ => 15.,
         };
+        let inline_copy =
+            compact || !cfg!(feature = "native-runtime") || self.local.is_none() || state == "live";
         let copy = Clipboard::new(("copy", index))
             .with_size(component::Size::Small)
             .value(body.to_owned())
@@ -1582,15 +1901,21 @@ impl Workspace {
             .text_size(px(size))
             .line_height(px(size * 1.68));
         if user {
-            line.justify_end().child(copy).child(
-                div()
-                    .max_w(relative(0.84))
-                    .bg(t.accent)
-                    .rounded(px(18.))
-                    .rounded_br(px(6.))
-                    .when_else(compact, |v| v.px_3().py_2(), |v| v.px_4().py_3())
-                    .child(body.to_owned()),
-            )
+            line.justify_end()
+                .when(inline_copy, |v| v.child(copy))
+                .child(
+                    div()
+                        .max_w(relative(0.84))
+                        .bg(t.accent)
+                        .rounded(px(18.))
+                        .rounded_br(px(6.))
+                        .when_else(compact, |v| v.px_3().py_2(), |v| v.px_4().py_3())
+                        .child(history::marked_message(
+                            self.history_hit_at(index, compact, cx),
+                            body,
+                            cx,
+                        )),
+                )
         } else {
             let fallback = self.cat.clone();
             line.items_start()
@@ -1615,11 +1940,15 @@ impl Workspace {
                                         .text_size(px(15.))
                                         .child("CMspark"),
                                 )
-                                .when(!body.is_empty(), |r| r.child(copy)),
+                                .when(inline_copy && !body.is_empty(), |r| r.child(copy)),
                         )
                         .when(!body.is_empty(), |v| {
                             v.child(
-                                TextView::markdown(("answer", index), body.to_owned())
+                                self.history_hit_at(index, compact, cx)
+                                    .and_then(|hit| hit.markdown_view(body, cx))
+                                    .unwrap_or_else(|| {
+                                        TextView::markdown(("answer", index), body.to_owned())
+                                    })
                                     .image_source(move |_| fallback.clone().into())
                                     .link(|_, _| None)
                                     .selectable(true)
@@ -1666,13 +1995,25 @@ impl Workspace {
         let t = cx.theme();
         let running = self.sending();
         let owner = self.id();
+        #[cfg(feature = "native-runtime")]
+        let turn = self.local.as_ref().and_then(|db| {
+            db.ticket_for(db.selected)
+                .map(|ticket| (ticket, db.selected))
+        });
+        #[cfg(not(feature = "native-runtime"))]
+        let turn: Option<(u64, i64)> = None;
+        // A new turn can replace the one under a held pointer before mouse-up.
+        #[cfg(feature = "native-runtime")]
+        let file_version = self
+            .local
+            .as_ref()
+            .and_then(|db| self.studio.edits.files.get(&db.selected))
+            .map(|f| f.selection);
+        #[cfg(not(feature = "native-runtime"))]
+        let file_version: Option<uuid::Uuid> = None;
+        let action_key = gpui_kit::hash(&(&owner, running, turn, file_version));
         let focused = self.input.focus_handle(cx).is_focused(w);
         let text = self.input.read(cx).value();
-        let retry = self.local.as_ref().is_some_and(|db| {
-            db.lines
-                .last()
-                .is_some_and(|l| !l.state.is_empty() && l.state != "live")
-        });
         let unavailable = self.local.is_none() && !self.linked();
         // Derive Send availability, label, and review state strictly from the effective
         // 4-mode route (`R4-P2-03`, `R5-P2-08`): ChatOnly and PublicBrowse never honor a
@@ -1690,7 +2031,10 @@ impl Workspace {
         #[cfg(not(feature = "native-runtime"))]
         let web = false;
         #[cfg(feature = "native-runtime")]
-        let blocked = web && !self.web_ready().ready();
+        let blocked = web
+            && (!self.web_ready().ready()
+                || self.dedicated_web_target(&text)
+                    && self.web_ready() == crate::host::desktop_web::Ready::Read);
         #[cfg(not(feature = "native-runtime"))]
         let blocked = false;
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -1710,11 +2054,12 @@ impl Workspace {
             "发送"
         };
         let disabled = unavailable
-            || blocked
-            || self.unread_draft
             || (!running
-                && (self.linked() && self.busy()
-                    || text.trim().is_empty()
+                && (blocked
+                    || self.unread_draft
+                    || self.input.read(cx).is_composing()
+                    || self.linked() && self.busy()
+                    || (text.trim().is_empty() && file_version.is_none())
                     || self.linked()
                         && (!self.client.online || self.active() && !self.client.can_send())));
         let name = if self.linked() {
@@ -1756,20 +2101,15 @@ impl Workspace {
         } else {
             "Ctrl Enter 发送"
         };
-        let retry_app = self
-            .local
-            .as_ref()
-            .and_then(|db| db.lines.last())
-            .is_some_and(|l| l.desktop_app);
-        let retry_web = self
-            .local
-            .as_ref()
-            .and_then(|db| db.lines.last())
-            .is_some_and(|l| l.desktop_web);
         let dark = t.is_dark();
         let composer_shell = v_flex()
             .id("composer-shell")
             .test_support()
+            .map(|card| {
+                #[cfg(feature = "native-runtime")]
+                let card = card.when(local_controls, |v| v.children(self.file_tray(cx)));
+                card
+            })
             .border_1()
             .border_color(border_control(dark))
             .rounded(px(20.))
@@ -1790,49 +2130,67 @@ impl Workspace {
                 let card = card.when(local_controls, |card| {
                     let current_mode = self.host.task_mode;
                     let mut mode_row = h_flex().gap_1().flex_wrap().w_full().items_center();
-                    for (id, mode, label, tip) in [
-                        (
-                            "task-mode-auto",
-                            crate::host::coordinator::TaskMode::Auto,
-                            "自动",
-                            "按内容自动选择纯对话、公开浏览或提示切换我的 Chrome",
-                        ),
-                        (
-                            "task-mode-public",
-                            crate::host::coordinator::TaskMode::PublicBrowse,
-                            "公开浏览",
-                            "仅使用独立公开检索或隔离无头浏览器（零污染）",
-                        ),
-                        (
-                            "task-mode-chrome",
-                            crate::host::coordinator::TaskMode::MyChrome,
-                            "我的 Chrome",
-                            "通过已连接的 Chrome 扩展读取或操作已登录页面",
-                        ),
-                        (
-                            "task-mode-chat",
-                            crate::host::coordinator::TaskMode::ChatOnly,
-                            "仅对话",
-                            "纯对话模式：不调用网页搜索或浏览器工具（仍使用当前已配置的模型连接）",
-                        ),
-                    ] {
-                        let selected = current_mode == mode;
+                    for (id, _, mode, tip) in COMPOSER_MODES {
+                        let selected = !web && current_mode == mode;
                         mode_row = mode_row.child(
                             Button::new(id)
                                 .xsmall()
                                 .rounded(px(10.))
-                                .label(label)
+                                .label(mode.label())
                                 .tooltip(tip)
                                 .when_else(selected, |b| b.primary(), |b| b.ghost())
                                 .disabled(running || self.unread_draft)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.set_task_mode(mode);
-                                    if mode == crate::host::coordinator::TaskMode::MyChrome {
-                                        s.host.web_draft = Some((s.id(), false));
-                                    }
+                                    s.draft_later(cx);
                                     s.notice.clear();
                                     cx.notify();
                                 })),
+                        );
+                    }
+                    let background = self.background_web_selected();
+                    let explicit = web && self.input.read(cx).value().trim_start().starts_with("在任务窗口");
+                    let draft_owner = self.id();
+                    mode_row = mode_row.child(
+                        Button::new("web-task-window")
+                            .xsmall()
+                            .rounded(px(10.))
+                            .label("后台窗口")
+                            .tooltip("仅本次在单独的 Chrome 窗口工作，共享登录状态。切入该窗口会停止操作")
+                            .when_else(background || explicit, |b| b.primary(), |b| b.ghost())
+                            .disabled(running || self.unread_draft || self.input.read(cx).is_composing())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if s.id() != draft_owner || s.sending() || s.unread_draft
+                                    || s.input.read(cx).is_composing() || s.background_web_selected() != background {
+                                    return;
+                                }
+                                if background || explicit {
+                                    s.clear_page_review();
+                                } else {
+                                    s.select_background_window();
+                                }
+                                s.draft_later(cx);
+                                s.notice.clear();
+                                s.input.update(cx, |i,cx| i.focus(w,cx));
+                                cx.notify();
+                            })),
+                    );
+                    let offer_query = self
+                        .local
+                        .as_ref()
+                        .and_then(|db| db.selected_public_id_cached())
+                        .is_some_and(|thread| self.host.offer_public_query(thread));
+                    if !running
+                        && (current_mode == crate::host::coordinator::TaskMode::PublicBrowse
+                            || offer_query)
+                    {
+                        mode_row = mode_row.child(
+                            Button::new("new-public-query")
+                                .xsmall()
+                                .ghost()
+                                .label("新建公开查询")
+                                .tooltip("打开空白对话，不带入原文、历史和附件")
+                                .on_click(cx.listener(|s, _, w, cx| s.new_public_query(w, cx))),
                         );
                     }
                     if let Some(view) = self.evidence_drawer_task_view() {
@@ -1859,7 +2217,7 @@ impl Workspace {
                                 })),
                         );
                     }
-                    card.child(mode_row)
+                    card.child(self.composer_shortcuts(mode_row, compact, cx))
                 });
                 card
             });
@@ -1874,62 +2232,7 @@ impl Workspace {
                     .truncate(),
                 )
             })
-            .when(retry && !web && !app, |v| {
-                v.child(
-                    h_flex().justify_center().gap_2().child(
-                        Button::new("retry")
-                            .ghost()
-                            .small()
-                            .label(if retry_app {
-                                "重新编辑应用任务"
-                            } else if retry_web {
-                                "重新编辑网页任务"
-                            } else {
-                                "重试上一条"
-                            })
-                            .disabled(
-                                (retry_web || retry_app) && (!text.is_empty() || self.unread_draft),
-                            )
-                            .icon(icon("rotate-cw"))
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                #[cfg(feature = "native-runtime")]
-                                if retry_web || retry_app {
-                                    if s.input.read(cx).value().is_empty()
-                                        && !s.unread_draft
-                                        && let Some(line) = s
-                                            .local
-                                            .as_ref()
-                                            .and_then(|db| db.lines.iter().rev().nth(1))
-                                            .filter(|l| l.user)
-                                    {
-                                        let restored_body = line.body.clone();
-                                        let restored_taints = line.taints.clone();
-                                        s.set_input(restored_body, w, cx);
-                                        s.mark_draft_taints(&restored_taints);
-                                        if retry_web {
-                                            s.set_task_mode(
-                                                crate::host::coordinator::TaskMode::MyChrome,
-                                            );
-                                            s.host.web_draft = Some((s.id(), false));
-                                        } else {
-                                            #[cfg(target_os = "macos")]
-                                            s.open_app_picker(w, cx);
-                                            #[cfg(not(target_os = "macos"))]
-                                            {
-                                                s.notice =
-                                                    "已恢复草稿。应用操作仅支持 macOS。".into();
-                                            }
-                                        }
-                                        s.draft_later(cx);
-                                        cx.notify();
-                                    }
-                                    return;
-                                }
-                                s.submit(true, w, cx)
-                            })),
-                    ),
-                )
-            })
+            .when(!web && !app, |v| v.children(self.retry_actions(cx)))
             .child(
                 div()
                     .id("composer-focus-ring")
@@ -1942,130 +2245,145 @@ impl Workspace {
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .child(composer_shell.child(
-                        controls
-                            .child(
-                                Button::new("choose")
-                                    .small()
-                                    .accessibility_label(if self.linked() {
-                                        "Companion 连接"
-                                    } else {
-                                        "选择对话模型"
-                                    })
-                                    .tooltip(name.clone())
-                                    .min_w_0()
-                                    .max_w(relative(if compact && local_controls {
-                                        0.34
-                                    } else if narrow {
-                                        0.37
-                                    } else {
-                                        0.41
-                                    }))
-                                    .h(px(33.))
-                                    .rounded(px(10.))
-                                    .disabled(unavailable)
-                                    .icon(
-                                        icon(if self.linked() { "link" } else { "cpu" })
-                                            .size(px(16.)),
-                                    )
-                                    .child(
-                                        div().min_w_0().truncate().text_size(px(13.)).child(name),
-                                    )
-                                    .child(icon("chevron-down").size(px(14.)))
-                                    .on_click(
-                                        cx.listener(|s, _, w, cx| s.open_model_picker(w, cx)),
-                                    ),
-                            )
-                            .map(|row| {
-                                #[cfg(feature = "native-runtime")]
-                                let row = row.when(local_controls, |row| {
-                                    row.child(
+                    .child(
+                        composer_shell.child(
+                            controls
+                                .child(
+                                    Button::new("choose")
+                                        .small()
+                                        .accessibility_label(if self.linked() {
+                                            "Companion 连接".to_owned()
+                                        } else {
+                                            format!("选择对话模型，当前为{name}")
+                                        })
+                                        .tooltip(if self.linked() || self.chosen.is_empty() {
+                                            name.clone()
+                                        } else {
+                                            format!("切换对话模型 · {name}")
+                                        })
+                                        .min_w_0()
+                                        .max_w(relative(if compact && local_controls {
+                                            0.34
+                                        } else if narrow {
+                                            0.37
+                                        } else {
+                                            0.41
+                                        }))
+                                        .h(px(33.))
+                                        .rounded(px(10.))
+                                        .disabled(unavailable)
+                                        .icon(
+                                            icon(if self.linked() { "link" } else { "cpu" })
+                                                .size(px(16.)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(13.))
+                                                .child(name),
+                                        )
+                                        .child(icon("chevron-down").size(px(14.)))
+                                        .on_click(
+                                            cx.listener(|s, _, w, cx| s.open_model_picker(w, cx)),
+                                        ),
+                                )
+                                .map(|row| {
+                                    #[cfg(feature = "native-runtime")]
+                                    let row = row.when(local_controls, |row| {
+                                        row.child(
+                                        Button::new("main-attach").small().ghost().rounded(px(10.)).h(px(33.))
+                                            .icon(icon("paperclip").size(px(16.))).accessibility_label("选择附件")
+                                            .tooltip(if self.has_main_files(){"重新选择本轮附件"}else{"添加本轮附件，可多选"})
+                                            .disabled(running||self.unread_draft||self.studio.edits.picking.is_some())
+                                            .on_click(cx.listener(|s,_,_,cx|s.choose_main_files(cx))),
+                                    ).child(
                                         Button::new("web-turn")
                                             .small()
                                             .rounded(px(10.))
                                             .h(px(33.))
                                             .icon(icon("globe").size(px(16.)))
-                                            .accessibility_label("Computer Use · 网页任务")
+                                            .accessibility_label(if web && self.dedicated_web_target(&text) {"改用 Chrome 当前页"} else {"使用 Chrome 当前页"})
                                             .tooltip(
                                                 "本轮使用 Chrome 读取或操作网页，需连接浏览器扩展",
                                             )
-                                            .when(!compact, |b| b.label("网页"))
-                                            .when_else(web, |b| b.primary(), |b| b.ghost())
+                                            .when(!compact, |b| b.label(if web && self.dedicated_web_target(&text) {"改用当前页"} else {"当前页"}))
+                                            .when_else(web && !self.background_web_selected() && !self.input.read(cx).value().trim_start().starts_with("在任务窗口"), |b| b.primary(), |b| b.ghost())
                                             .disabled(running || self.unread_draft)
                                             .on_click(cx.listener(|s, _, _, cx| {
-                                                #[cfg(target_os = "macos")]
-                                                {
-                                                    s.studio.mac.app_picker = None;
+                                                if s.web_open() && s.input.read(cx).value().trim_start().starts_with("在任务窗口") {
+                                                    s.notice = "请先移除开头的「在任务窗口」，再切到当前页。".into();
+                                                    cx.notify();
+                                                    return;
                                                 }
-                                                let opening = !s.web_open();
-                                                if opening
-                                                    && matches!(
-                                                        s.host.task_mode,
-                                                        crate::host::coordinator::TaskMode::ChatOnly
-                                                            | crate::host::coordinator::TaskMode::PublicBrowse
-                                                    )
-                                                {
-                                                    s.set_task_mode(
-                                                        crate::host::coordinator::TaskMode::MyChrome,
-                                                    );
+                                                if !s.web_open() || s.background_web_selected() {
+                                                    s.open_page_review();
+                                                } else {
+                                                    s.clear_page_review();
                                                 }
-                                                s.host.web_draft =
-                                                    opening.then(|| (s.id(), false));
+                                                s.draft_later(cx);
                                                 s.notice.clear();
                                                 cx.notify();
                                             })),
                                     )
-                                });
-                                #[cfg(all(target_os = "macos", feature = "native-runtime"))]
-                                let row = row.when(local_controls, |row| {
-                                    row.child(self.app_button(compact, cx))
-                                });
-                                row
-                            })
-                            .child(
-                                tool("use-prompt", "wand-sparkles", self.library_title()).on_click(
-                                    cx.listener(|s, _, w, cx| s.page(Page::Library, w, cx)),
-                                ),
-                            )
-                            .child(div().flex_1())
-                            .map(|row| {
-                                #[cfg(feature = "native-runtime")]
-                                let row =
-                                    row.when(local_controls, |row| {
+                                    });
+                                    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+                                    let row = row.when(local_controls, |row| {
+                                        row.child(self.app_button(compact, cx))
+                                    });
+                                    row
+                                })
+                                .child(
+                                    tool("use-prompt", "wand-sparkles", self.library_title())
+                                        .on_click(
+                                            cx.listener(|s, _, w, cx| s.page(Page::Library, w, cx)),
+                                        ),
+                                )
+                                .child(div().flex_1())
+                                .map(|row| {
+                                    #[cfg(feature = "native-runtime")]
+                                    let row = row.when(local_controls, |row| {
                                         row.child(self.research_toggle(
                                             w.viewport_size().width < px(540.),
                                             cx,
                                         ))
                                     });
-                                row
-                            })
-                            .when(!narrow && !local_controls, |r| {
-                                r.child(muted(send_hint, cx).text_size(px(12.)))
-                            })
-                            .child(
-                                Button::new(if running { "stop" } else { "submit" })
-                                    .primary()
-                                    .rounded(px(19.))
-                                    .size(px(38.))
-                                    .icon(
-                                        icon(if running { "square" } else { "arrow-up" })
-                                            .size(px(20.)),
-                                    )
-                                    .accessibility_label(send_label)
-                                    .tooltip(send_label)
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        if s.id() != owner || running != s.sending() {
-                                            return;
-                                        }
-                                        if running {
-                                            s.stop_selected(cx)
-                                        } else {
-                                            s.submit(false, w, cx)
-                                        }
-                                    })),
-                            ),
-                    )),
+                                    row
+                                })
+                                .when(!narrow && !local_controls, |r| {
+                                    r.child(muted(send_hint, cx).text_size(px(12.)))
+                                })
+                                .child(
+                                    div().id(("composer-action", action_key as usize)).child(
+                                        Button::new(if running { "stop" } else { "submit" })
+                                            .primary()
+                                            .rounded(px(19.))
+                                            .size(px(38.))
+                                            .icon(
+                                                icon(if running { "square" } else { "arrow-up" })
+                                                    .size(px(20.)),
+                                            )
+                                            .accessibility_label(send_label)
+                                            .tooltip(send_label)
+                                            .disabled(disabled)
+                                            .on_click(cx.listener(move |s, _, w, cx| {
+                                                if s.id() != owner || running != s.sending() {
+                                                    return;
+                                                }
+                                                if running {
+                                                    #[cfg(feature = "native-runtime")]
+                                                    if let Some((ticket, row)) = turn {
+                                                        return s.stop_generation(ticket, row, cx);
+                                                    }
+                                                    s.stop_selected(cx)
+                                                } else {
+                                                    s.submit(false, w, cx)
+                                                }
+                                            })),
+                                    ),
+                                ),
+                        ),
+                    ),
             )
             .when(!narrow, |v| {
                 v.child(
@@ -2113,8 +2431,9 @@ impl Workspace {
         } else {
             px(28.)
         };
-        v_flex()
+        let column = v_flex()
             .id("chat-column")
+            .relative()
             .test_support()
             .w_full()
             .max_w(px(740.))
@@ -2129,6 +2448,7 @@ impl Workspace {
                     .w_full()
                     .flex_1()
                     .min_h_0()
+                    .when_some(self.history_navigation(cx), |v, nav| v.child(nav))
                     .when_else(
                         self.count() == 0,
                         |v| v.child(self.home(narrow, short, cx)),
@@ -2164,7 +2484,61 @@ impl Workspace {
                         ),
                     )
                 },
+            );
+        #[cfg(feature = "native-runtime")]
+        let column = column.when(self.panel == Panel::Agents, |v| {
+            v.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .id("dismiss-agents")
+                    .occlude()
+                    .on_click(cx.listener(|s, _, w, cx| s.dismiss_agents(w, cx))),
             )
+            .child(
+                v_flex()
+                    .absolute()
+                    .top_0()
+                    .bottom(if w.viewport_size().height < px(540.) {
+                        px(12.)
+                    } else if short {
+                        px(130.)
+                    } else {
+                        px(222.)
+                    })
+                    .left(pad_x)
+                    .right(pad_x)
+                    .justify_end()
+                    .items_end()
+                    .child(self.agent_menu(cx)),
+            )
+        });
+        column.when(self.panel == Panel::Models, |v| {
+            v.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .id("dismiss-models")
+                    .occlude()
+                    .on_click(cx.listener(|s, _, w, cx| s.page(Page::Chat, w, cx))),
+            )
+            .child(
+                v_flex()
+                    .absolute()
+                    .top_0()
+                    .bottom(if w.viewport_size().height < px(540.) {
+                        px(12.)
+                    } else if short {
+                        px(130.)
+                    } else {
+                        px(222.)
+                    })
+                    .left(pad_x)
+                    .right(pad_x)
+                    .justify_end()
+                    .child(self.model_picker(short, cx)),
+            )
+        })
     }
     fn settings_view(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
@@ -2191,17 +2565,21 @@ impl Workspace {
             }
             form = form.child(self.settings_categories(cx));
             if self.host.pair_settings {
+                if self.host.review_legacy_grants {
+                    return form
+                        .child(muted("核对下方接收方和两项数据授权。旧版未标明消息来源，可能包含文件或网页。授权会持续生效。也可返回新建对话，不带入旧记录。完成后回原窗口手动重发。", cx))
+                        .child(self.research_and_disclosure_panel(cx))
+                        .child(self.host_view(cx));
+                }
                 return form
                     .child(self.host_view(cx))
-                    .child(self.tabs_card(cx))
-                    .child(self.chrome_handoff_card(cx))
                     .child(self.research_and_disclosure_panel(cx));
             }
             if self.studio.general_settings {
-                let form = form.child(self.migration_view(cx));
-                #[cfg(any(target_os = "macos", feature = "standalone"))]
-                let form = form.child(login::Login);
-                return self.appearance_settings(form.child(self.updates_view(cx)), cx);
+                let form = self.general_preferences(form, cx);
+                return form
+                    .child(self.migration_view(cx))
+                    .child(self.updates_view(cx));
             }
         }
         let header = h_flex()
@@ -2240,7 +2618,7 @@ impl Workspace {
                         .on_click(cx.listener(|s, _, w, cx| s.page(Page::Resources, w, cx))),
                 );
         } else {
-            let provider = self.connection_state.provider;
+            let provider = self.form_provider();
             let remote = provider != inference::Provider::Local;
             let usage_option = matches!(
                 provider,
@@ -2280,9 +2658,7 @@ impl Workspace {
                                 .icon(icon("refresh-cw"))
                                 .disabled(
                                     self.connection_state.request.is_some()
-                                        || (self.connection_state.provider
-                                            != inference::Provider::Local
-                                            && !self.approved(cx)),
+                                        || (remote && !self.form_approved(cx)),
                                 )
                                 .on_click(cx.listener(|s, _, w, cx| s.settings(false, w, cx))),
                         ),
@@ -2298,25 +2674,21 @@ impl Workspace {
                         .child(
                             Button::new("cancel")
                                 .ghost()
-                                .label("返回")
+                                .label("取消并返回")
                                 .on_click(cx.listener(|s, _, w, cx| s.page(Page::Chat, w, cx))),
                         )
                         .child(
                             Button::new("save")
                                 .primary()
-                                .label(
-                                    if self.connection_state.provider == inference::Provider::Local
-                                    {
-                                        "保存并返回对话"
-                                    } else {
-                                        "本次使用此服务"
-                                    },
-                                )
-                                .disabled(
-                                    self.connection_state.provider != inference::Provider::Local
-                                        && !self.approved(cx),
-                                )
-                                .on_click(cx.listener(|s, _, w, cx| s.settings(true, w, cx))),
+                                .label(if !remote {
+                                    "保存并返回对话"
+                                } else {
+                                    "仅本次应用此服务"
+                                })
+                                .disabled(remote && !self.form_approved(cx))
+                                .on_click(
+                                    cx.listener(|s, _, w, cx| s.apply_connection_draft(w, cx)),
+                                ),
                         ),
                 )
                 .when(!self.models.is_empty(), |form| {
@@ -2654,6 +3026,10 @@ impl Workspace {
         self.reconcile_takeover_input_owner(w, cx);
         let t = cx.theme();
         #[cfg(feature = "native-runtime")]
+        if self.studio.edits.quit_prompt {
+            return self.editor_quit_view(cx);
+        }
+        #[cfg(feature = "native-runtime")]
         if self.studio.quitting {
             return v_flex()
                 .size_full()
@@ -2762,6 +3138,31 @@ impl Workspace {
             .min_w_0()
             .flex_1()
             .child(self.header(side, narrow, cx));
+        #[cfg(feature = "native-runtime")]
+        let main = main.children(self.cruise_review_card(cx));
+        #[cfg(feature = "native-runtime")]
+        let main = main.children(self.manual_pairing(cx));
+        #[cfg(feature = "native-runtime")]
+        let main = main.when(
+            status == crate::store::taints::LEGACY_HISTORY_NOTICE
+                && self.local.is_some()
+                && !self.linked()
+                && self.page == Page::Chat,
+            |v| {
+                v.child(
+                    h_flex().mx_5().child(
+                        Button::new("legacy-history-review")
+                            .small()
+                            .label("核对旧对话的模型授权…")
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.page(Page::Settings, w, cx);
+                                s.host.pair_settings = true;
+                                s.host.review_legacy_grants = true;
+                            })),
+                    ),
+                )
+            },
+        );
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
         let main = main.when(self.window_capture_active(), |v| {
             v.child(
@@ -2777,33 +3178,43 @@ impl Workspace {
                     ),
             )
         });
+        let manage_open = !matches!(self.panel, Panel::None | Panel::Models);
+        #[cfg(feature = "native-runtime")]
+        let manage_open =
+            manage_open && !matches!(self.panel, Panel::Trash | Panel::Projects | Panel::Agents);
         let main = main
-            .when(!matches!(self.panel, Panel::None | Panel::Models), |v| {
-                v.child(self.manage(w, cx))
-            })
-            .when(self.busy() && !self.sending(), |v| {
-                v.child(
-                    h_flex()
-                        .px_5()
-                        .gap_2()
-                        .child(muted(
-                            if self.linked() {
-                                "正在处理请求"
-                            } else {
-                                "其他对话正在生成"
-                            },
-                            cx,
-                        ))
-                        .when(self.local.is_some(), |r| {
-                            r.child(
-                                Button::new("stop-other")
-                                    .small()
-                                    .label("停止全部生成")
-                                    .on_click(cx.listener(|s, _, _, cx| s.stop(cx))),
-                            )
-                        }),
-                )
-            })
+            .when(manage_open, |v| v.child(self.manage(w, cx)))
+            .when(
+                self.busy() && !self.sending() && self.page != Page::Tasks,
+                |v| {
+                    v.child(
+                        h_flex()
+                            .px_5()
+                            .gap_2()
+                            .child(muted(
+                                if self.linked() {
+                                    "正在处理请求"
+                                } else {
+                                    "其他对话正在生成"
+                                },
+                                cx,
+                            ))
+                            .when(
+                                self.local.is_some() && cfg!(feature = "native-runtime"),
+                                |r| {
+                                    r.child(
+                                        Button::new("review-running-chats")
+                                            .small()
+                                            .label("查看并选择停止")
+                                            .on_click(cx.listener(|s, _, w, cx| {
+                                                s.page(Page::Tasks, w, cx)
+                                            })),
+                                    )
+                                },
+                            ),
+                    )
+                },
+            )
             .when(!status.is_empty(), |v| {
                 v.child(
                     muted(status, cx)
@@ -2829,13 +3240,30 @@ impl Workspace {
             .when_else(
                 self.page == Page::Chat,
                 |v| {
-                    v.when_else(
-                        self.panel == Panel::Models,
-                        |v| v.child(self.model_picker(narrow, cx)),
-                        |v| v.child(self.chat(narrow, main_available_width, w, cx)),
-                    )
+                    #[cfg(feature = "native-runtime")]
+                    if self.panel == Panel::Trash {
+                        return v.child(self.recycle_view(cx));
+                    }
+                    #[cfg(feature = "native-runtime")]
+                    if self.panel == Panel::Projects
+                        && let Some(picker) = &self.project_picker
+                    {
+                        return v.child(self.chat_project_picker(picker, cx));
+                    }
+                    v.child(self.chat(narrow, main_available_width, w, cx))
                 },
                 |v| {
+                    #[cfg(feature = "native-runtime")]
+                    if self.page == Page::Resources
+                        && self.panel == Panel::Projects
+                        && let Some(picker) = &self.project_picker
+                    {
+                        return v.child(self.chat_project_picker(picker, cx));
+                    }
+                    #[cfg(feature = "native-runtime")]
+                    if self.dedicated_agent() {
+                        return v.child(self.agent_chat(narrow, cx));
+                    }
                     v.child(
                         div()
                             .id(if self.client.reader.is_some() {
@@ -2848,6 +3276,28 @@ impl Workspace {
                                     }
                                     Page::Meetings => "meeting-scroll",
                                     Page::Tasks => "tasks-scroll",
+                                    #[cfg(feature = "native-runtime")]
+                                    Page::Resources
+                                        if self
+                                            .studio
+                                            .tools
+                                            .hub
+                                            .as_ref()
+                                            .is_some_and(|h| h.saved.is_some()) =>
+                                    {
+                                        "saved-document-scroll"
+                                    }
+                                    #[cfg(feature = "native-runtime")]
+                                    Page::Resources
+                                        if self
+                                            .studio
+                                            .tools
+                                            .hub
+                                            .as_ref()
+                                            .is_some_and(|h| h.knowledge) =>
+                                    {
+                                        "knowledge-scroll"
+                                    }
                                     #[cfg(feature = "native-runtime")]
                                     Page::Resources
                                         if self.studio.tool_settings
@@ -2866,6 +3316,13 @@ impl Workspace {
                                     Page::Resources => "resources-scroll",
                                     Page::Library => "library-scroll",
                                     #[cfg(feature = "native-runtime")]
+                                    Page::Settings
+                                        if self.host.review_legacy_grants
+                                            && self.host.pair_settings =>
+                                    {
+                                        "review-history-settings-scroll"
+                                    }
+                                    #[cfg(feature = "native-runtime")]
                                     Page::Settings if self.host.pair_settings => {
                                         "extension-settings-scroll"
                                     }
@@ -2882,6 +3339,14 @@ impl Workspace {
                             })
                             .test_support()
                             .overflow_y_scroll()
+                            .when(self.page == Page::Tasks, |d| {
+                                d.track_scroll(&self.tasks_scroll)
+                            })
+                            .when(self.page == Page::Meetings, |d| {
+                                #[cfg(feature = "native-runtime")]
+                                let d = d.track_scroll(&self.studio.meeting_scroll);
+                                d
+                            })
                             .flex_1()
                             .min_h_0()
                             .when(
@@ -3019,10 +3484,10 @@ impl Workspace {
 impl Workspace {
     #[cfg(feature = "native-runtime")]
     fn extension_chat_setup(&self, requested: inference::Provider, cx: &Context<Self>) -> Div {
-        let switch = requested != self.connection_state.provider;
+        let switch = requested != self.form_provider();
         let remote = requested != inference::Provider::Local;
         let hint = if switch {
-            "切换会清空当前连接表单，停止使用原模型并撤销原授权。"
+            "切换只改变草稿。应用前，对话继续使用原连接。"
         } else if remote {
             "核对服务地址和密钥，确认联网后获取或填写模型。启用后再单独授权扩展。"
         } else {
@@ -3050,7 +3515,7 @@ impl Workspace {
                                 })),
                         )
                     })
-                    .when(!switch && self.connection_state.remote.is_some(), |row| {
+                    .when(!switch && self.editing_active_approval(cx), |row| {
                         row.child(
                             Button::new("extension-model-access")
                                 .small()
@@ -3076,14 +3541,14 @@ impl Workspace {
     }
 
     fn provider_selector(&self, cx: &Context<Self>) -> Div {
-        let current = self.connection_state.provider;
+        let current = self.form_provider();
         v_flex().gap_2().child(h_flex().gap_1().flex_wrap().children(inference::Provider::ALL.into_iter().enumerate().map(|(i,provider)|{
             Button::new(("provider",i)).small().label(provider.label()).when_else(current==provider,|b|b.primary(),|b|b.ghost())
                 .on_click(cx.listener(move|s,_,w,cx|s.select_provider(provider,w,cx)))
         }))).child(muted(match current {
-            inference::Provider::Local=>"oMLX、Ollama 等本机服务。仅允许回环地址。",
-            inference::Provider::OpenAi=>"适用于 OpenAI Chat Completions、DeepSeek 等兼容接口。请使用 HTTPS 公网域名。",
-            _=>"使用服务的原生协议。请使用 HTTPS 公网域名，联网授权仅本次运行有效。"
+            inference::Provider::Local=>"oMLX、Ollama 等本机服务，仅允许回环地址。保存前不会切换连接。",
+            inference::Provider::OpenAi=>"OpenAI Chat Completions、DeepSeek 等兼容接口。仅限 HTTPS 公网域名，应用前不会切换连接。",
+            _=>"原生协议，仅限 HTTPS 公网域名。联网授权仅本次运行有效，应用前不会切换连接。"
         },cx))
     }
     #[cfg(not(feature = "native-runtime"))]
@@ -3096,7 +3561,7 @@ impl Workspace {
         let mut panel = v_flex()
             .gap_2()
             .child(muted(
-                "密钥默认仅本次使用。加密保存在本机后，可手动载入。",
+                "密钥默认仅本次使用。加密保存后，可在对话的模型选择器中直接选用，也可在这里填入并编辑。",
                 cx,
             ))
             .child(
@@ -3158,11 +3623,18 @@ impl Workspace {
         panel
     }
     fn remote_confirmation(&self, cx: &Context<Self>) -> Div {
-        let approved = self.approved(cx);
+        let approved = self.form_approved(cx);
         v_flex().bg(cx.theme().muted).p_3().gap_2().rounded(px(10.))
-          .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{}   {}",self.connection_state.provider.label(),self.base.read(cx).value())))
+          .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{}   {}",self.form_provider().label(),self.base.read(cx).value())))
           .child(muted("此服务将收到 API 密钥。发送对话会附带历史上下文。生成纪要、分析页面或拆解目标会提交所选内容。请核对域名和信息范围。",cx))
-          .child(h_flex().child(Button::new("authorize-model").small().label(if approved{"撤销授权并停止请求"}else{"确认本次运行可连接此地址"})
-            .on_click(cx.listener(|s,_,w,cx|s.toggle_approval(w,cx)))))
+          .child(h_flex().child(Button::new("authorize-model").small().label(if self.editing_active_approval(cx) {"撤销当前授权并停止请求"}else if approved{"取消草稿联网授权"}else{"确认本次运行可连接此地址"})
+            .on_click(cx.listener(|s,_,w,cx|s.toggle_approval(w,cx))))
+            .when(approved, |row| row.child(
+                Button::new("model-proxy-compat").small().ghost()
+                  .label(if self.form_model_proxy() {"关闭模型代理兼容"} else {"开启模型代理兼容"})
+                  .tooltip("仅在信任本机代理时开启。允许此连接使用 198.18/15 合成地址，仍校验 HTTPS 域名和证书。仅本次运行有效。")
+                  .on_click(cx.listener(|s,_,w,cx|s.toggle_model_proxy(w,cx)))
+            )))
+          .when(approved && self.form_model_proxy(), |v| v.child(muted("本次运行允许当前地址经可信代理连接（198.18/15），仍校验 HTTPS 证书。",cx)))
     }
 }

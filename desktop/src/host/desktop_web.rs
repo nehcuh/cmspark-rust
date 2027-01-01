@@ -3,15 +3,18 @@
 //! access to its cruise, workspace, MCP, apps, fleet, or queued instructions.
 use super::*;
 use std::cell::Cell;
+pub(super) mod steps;
 
 #[cfg(target_os = "macos")]
 pub(crate) use super::web_intent::suggests_app;
 use super::web_intent::{Goal, Intent};
 
-const NOT_CONNECTED: &str = "在「设置 → 浏览器扩展」连接已配对扩展，再打开一个 Chrome 侧栏。";
+const NOT_CONNECTED: &str =
+    "在桌面「设置 → 浏览器扩展」点「重连扩展」，再打开已配对的 Chrome 侧栏。问题会留在这里。";
 const NO_MODEL: &str = "请先选择支持工具调用的模型。";
 const TOOLS_OFF: &str = "启用后，主窗口、快速对话和已配对侧栏可申请使用浏览器工具。";
-const READ_OFF: &str = "远程模型仅支持阅读。请在浏览器扩展设置中授权远程网页阅读。";
+const READ_OFF: &str =
+    "在「设置 → 浏览器扩展」核对本次远程模型，按需允许申请远程网页阅读或逐次确认操作浏览器。";
 
 pub(crate) fn suggests_web(text: &str) -> bool {
     Intent::detect(text).is_some()
@@ -40,6 +43,7 @@ pub(super) struct Receipts {
     failed: Cell<bool>,
     observed: Cell<bool>,
     acted: Cell<Option<u64>>,
+    readback_only: Cell<bool>,
     goal: Option<Goal>,
 }
 
@@ -102,6 +106,39 @@ impl Receipts {
             _ => self.failed.set(true),
         }
     }
+    pub(super) fn readback_only(&self) -> bool {
+        self.readback_only.get()
+    }
+    // Only a verified open can reach this checkpoint. Re-use the original
+    // budget and approval checks, and never imply that a write is permitted.
+    pub(super) fn window_checkpoint(&self, round: usize, tab: u64) -> inference::FinalResponseGate {
+        use inference::FinalResponseGate::{Commit, Replan};
+        if self.denied()
+            || self.failed.get()
+            || self.has_success()
+            || self.readback_only()
+            || !matches!(self.goal, Some(Goal::Act { readback: true, .. }))
+        {
+            return Commit;
+        }
+        let pending = if self.acted.get() == Some(tab) {
+            self.readback_only.set(true);
+            format!(
+                "宿主核对：已收到标签页 {tab} 的操作回执，尚未读回结果。只可调用 get_page_text，tabId={tab}。不得重复点击、填写或提交。依据正文说明结果，不确定时明确说明待核实。"
+            )
+        } else if round == 1 && self.acted.get().is_none() {
+            format!(
+                "宿主核对：仅已打开指定的任务窗口，尚未观察页面。请先调用 get_interactive_snapshot，tabId={tab}，仅处理原请求。若需要登录、授权或目标不明确，停止并说明。"
+            )
+        } else {
+            return Commit;
+        };
+        Replan {
+            approval_wait: std::time::Duration::ZERO,
+            injected_user_message: Some(pending),
+        }
+    }
+
     pub(super) fn denied(&self) -> bool {
         self.denied.get()
     }
@@ -177,12 +214,28 @@ impl Ready {
 }
 
 pub(crate) struct WebTurn {
+    pub(crate) background: bool,
     peer: u64,
     epoch: u64,
     remote: Option<remote_read::Grant>,
     remote_browser: Option<remote_read::Grant>,
     single_tab_granted: bool,
     tools: Vec<Value>,
+}
+
+impl WebTurn {
+    // Apply the explicit choice to the intent, not to the user's draft.
+    // Check again against the actual stored instruction when binding the run.
+    fn intent(&self, text: &str) -> Result<Intent> {
+        let intent = Intent::desktop(text);
+        if self.background || text.trim().starts_with("在任务窗口") {
+            if super::research::offline(text) || intent.target.is_none() {
+                return Err("后台窗口需要明确的打开指令，例如「打开 https://example.com/，读取正文」。要使用已有网页，请改选「当前页」。".into());
+            }
+            return intent.in_task_window();
+        }
+        Ok(intent)
+    }
 }
 
 #[cfg(test)]
@@ -213,10 +266,7 @@ impl Host {
         }
         let turn = db.host_turn(ticket)?;
         let body = turn.user["content"].as_str().unwrap_or_default();
-        let intent = Intent::desktop(body);
-        if body.trim().starts_with("在任务窗口") && !intent.task_window() {
-            return Err("任务窗口需要明确的 HTTPS 地址或支持的站点名称。".into());
-        }
+        let intent = plan.intent(body)?;
         let single_tab_live = plan.single_tab_granted
             || self
                 .browser
@@ -245,7 +295,9 @@ impl Workspace {
         endpoint: &inference::Endpoint,
         text: &str,
     ) -> Result<WebTurn> {
-        self.validate_web_plan(self.web_plan(endpoint)?, text)
+        let mut plan = self.web_plan(endpoint)?;
+        plan.background = self.background_web_selected();
+        self.validate_web_plan(plan, text)
     }
 
     pub(super) fn quick_web_plan(
@@ -260,7 +312,7 @@ impl Workspace {
     fn validate_web_plan(&self, plan: WebTurn, text: &str) -> Result<WebTurn> {
         // Reject unavailable actions while the user can still edit the draft.
         // bind_web rechecks permissions against the stored turn and live peer.
-        Intent::desktop(text).check_with_single_tab(
+        plan.intent(text)?.check_with_single_tab(
             &plan.tools,
             plan.remote.is_none() || plan.remote_browser.is_some(),
             plan.single_tab_granted,
@@ -429,6 +481,7 @@ impl Workspace {
             return Err("当前模板未允许列出 Chrome 标签页，且未授权单标签页。请授权单标签页或改用不限制网页工具的对话。".into());
         }
         Ok(WebTurn {
+            background: false,
             peer,
             epoch,
             remote,
@@ -498,6 +551,10 @@ impl Workspace {
             .is_some_and(Live::desktop_web)
     }
 
+    pub(crate) fn background_web_selected(&self) -> bool {
+        self.web_open() && self.host.task_window_for.as_deref() == Some(self.id().as_str())
+    }
+
     pub(crate) fn web_open(&self) -> bool {
         self.host
             .web_draft
@@ -527,6 +584,56 @@ mod tests {
     use crate::{Page, host::wire, store::private_test_dir, tests::fixture};
     use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
     use serde_json::json;
+
+    #[test]
+    fn early_answer_can_only_request_the_missing_step_and_cannot_replay_a_click() {
+        use crate::inference::FinalResponseGate::{Commit, Replan};
+        let intent = super::Intent::act_for_test(true);
+        let receipts = Receipts::for_intent(Some(&intent));
+        assert!(matches!(receipts.window_checkpoint(1, 4), Replan { .. }));
+        assert!(matches!(receipts.window_checkpoint(2, 4), Commit));
+        receipts.observe("click", Some(4), &Ok(json!({"success":true})));
+        assert!(matches!(receipts.window_checkpoint(3, 5), Commit));
+        assert!(matches!(receipts.window_checkpoint(3, 4), Replan { .. }));
+        assert!(receipts.readback_only());
+        assert!(matches!(receipts.window_checkpoint(4, 4), Commit));
+        receipts.observe(
+            "get_page_text",
+            Some(4),
+            &Ok(json!({"success":true,"data":{"tab_id":4,"text":"receipt"}})),
+        );
+        assert!(receipts.has_success());
+        let denied = Receipts::for_intent(Some(&intent));
+        denied.observe(
+            "get_interactive_snapshot",
+            Some(4),
+            &Ok(json!({"success":false,"error_code":"user_denied"})),
+        );
+        assert!(matches!(denied.window_checkpoint(1, 4), Commit));
+    }
+    #[test]
+    fn dedicated_turn_rejects_missing_ambiguous_and_current_tab_destinations() {
+        let plan = super::WebTurn {
+            background: true,
+            peer: 1,
+            epoch: 1,
+            remote: None,
+            remote_browser: None,
+            single_tab_granted: false,
+            tools: vec![],
+        };
+        for text in [
+            "总结当前页",
+            "打开",
+            "打开 https://example.com/ 和 https://example.org/",
+            "列出标签页",
+        ] {
+            assert!(plan.intent(text).is_err(), "{text}");
+        }
+        let task = plan.intent("打开 https://example.com/，读取正文").unwrap();
+        assert!(task.task_window());
+        assert_eq!(task.target.unwrap().address(), "https://example.com/");
+    }
 
     #[test]
     fn task_window_toggle_preserves_explicit_target_and_removes_no_other_text() {

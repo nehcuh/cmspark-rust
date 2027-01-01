@@ -61,6 +61,59 @@ const MARKET_ARTICLE: &str = r#"<html>
 </body></html>"#;
 
 #[test]
+fn source_footer_distinguishes_copyable_pages_from_hidden_paths_and_queries() {
+    let mut turn = super::Turn::with_providers(vec![SearchProvider::Bing]);
+    turn.attempted = true;
+    for (raw, title) in [
+        (BING_ARTICLE_URL, "A股收盘播报"),
+        ("https://example.org/articles/2026", "年度报告"),
+        (
+            "https://example.org/read?id=42",
+            "[伪造](https://bad.example.org)",
+        ),
+    ] {
+        let page = Page::from_result(raw).unwrap();
+        let display = page.display_url();
+        turn.candidates.push(super::Candidate {
+            hidden_caption: super::hidden_source_caption(&page, &display, title),
+            final_display_url: Some(display),
+            page,
+            fetched_at: None,
+            published_hint: None,
+            attempted: true,
+            read: true,
+        });
+    }
+    for native in [true, false] {
+        turn.plain_text_footer = native;
+        let answer = turn.finish_with_rejected("已核对 [1]、[2] 和 [3]。".into(), 0);
+        let link = if native {
+            "https://example.org/articles/2026"
+        } else {
+            "[https://example.org/articles/2026](<https://example.org/articles/2026>)"
+        };
+        assert_eq!(
+            answer
+                .split_once("\n\n已读取来源\n")
+                .map(|(_, footer)| footer.to_owned()),
+            Some(format!(
+                "[1] A股收盘播报 · finance.example.org · 路径已隐藏\n[2] {link}\n[3] example.org · 网址参数已隐藏"
+            )),
+            "{answer}"
+        );
+    }
+    let page = Page::from_result("https://en.wikipedia.org/wiki/%5Bredacted%5D").unwrap();
+    assert_eq!(
+        super::hidden_source_caption(&page, &page.display_url(), "Rust - Wikipedia").as_deref(),
+        Some("Rust - Wikipedia · en.wikipedia.org · 路径已隐藏")
+    );
+    assert_eq!(
+        turn.finish_with_rejected("见 [3](https://example.org/read)。".into(), 0),
+        NO_SOURCE
+    );
+}
+
+#[test]
 fn original_three_user_queries_recover_from_unknown_tool_and_cite_redacted_url() {
     let queries = [
         "你帮我搜索网页获取相关背景知识啊",
@@ -173,9 +226,7 @@ fn original_three_user_queries_recover_from_unknown_tool_and_cite_redacted_url()
             ["html.duckduckgo.com", "www.bing.com", "finance.example.org"]
         );
         assert!(text.contains("今日 A 股震荡整理"));
-        assert!(text.contains(
-            "[https://finance.example.org/market/\\[redacted\\]](<https://finance.example.org/market/%5Bredacted%5D>) （抓取于 "
-        ));
+        assert!(text.contains("A股收盘播报 · finance.example.org · 路径已隐藏 （抓取于 "));
         assert!(text.contains("页面时间 2026-12-17 15:00 +08:00"));
         assert!(!text.contains("id=20261217"));
         assert!(!text.contains("a1b2c3d4e5f67890abcdef1234567890"));
@@ -1038,9 +1089,7 @@ fn three_entries_by_five_providers_public_research_protocol_matrix() {
             server.join().unwrap();
             assert!(
                 text.contains("已核实今日大盘 [1]。")
-                    && text.contains(
-                        "[https://finance.example.org/market/\\[redacted\\]](<https://finance.example.org/market/%5Bredacted%5D>) （抓取于 "
-                    ),
+                    && text.contains("A股收盘播报 · finance.example.org · 路径已隐藏 （抓取于 "),
                 "failed matrix cell ({surface:?}, {provider:?}): {text}"
             );
         }
@@ -1260,9 +1309,7 @@ fn real_three_entries_production_routing_and_mini_only_consent(cx: &mut TestAppC
     );
     assert!(
         done_content.contains("今日沪指小幅收涨 [1]。")
-            && done_content.contains(
-                "[https://finance.example.org/market/\\[redacted\\]](<https://finance.example.org/market/%5Bredacted%5D>) （抓取于 "
-            ),
+            && done_content.contains("A股收盘播报 · finance.example.org · 路径已隐藏 （抓取于 "),
         "real Side Panel research reply missing redacted citation: {done_content}"
     );
     server.join().unwrap();
@@ -2195,9 +2242,8 @@ fn r3_real_three_entries_by_five_providers_production_routing(cx: &mut TestAppCo
                 let content = frame["content"].as_str().unwrap_or_default();
                 assert!(
                     content.contains("今日核实 [1]。")
-                        && content.contains(
-                            "[https://finance.example.org/market/\\[redacted\\]](<https://finance.example.org/market/%5Bredacted%5D>) （抓取于 "
-                        ),
+                        && content
+                            .contains("A股收盘播报 · finance.example.org · 路径已隐藏 （抓取于 "),
                     "provider={provider:?} missing citation: {content}"
                 );
                 saw_done = true;
@@ -3221,10 +3267,11 @@ fn r4_consent_legacy_restart_receiver_change_and_independent_providers(cx: &mut 
     cx.run_until_parked();
     app.read_with(cx, |s, _| {
         assert!(s.host.research_enabled);
+        assert!(!s.host.quick_research && !s.host.direct_browse_mini);
         assert_eq!(
             s.host.research_consent.search_providers,
             BTreeSet::from([SearchProvider::Bing]),
-            "shared composer toggle must preserve Bing without silently injecting DuckDuckGo"
+            "main composer must preserve Bing without silently injecting DuckDuckGo"
         );
         assert!(
             s.host
@@ -7203,6 +7250,7 @@ fn r6_p0_09_and_p1_01_02_03_04_06_and_interleaved_main_mini(cx: &mut TestAppCont
                 "revoking active surface while busy must stop work"
             );
             assert!(!s.host.research_enabled);
+            assert!(s.search_provider_impact().is_none());
             let busy2 = s
                 .local
                 .as_mut()
@@ -7220,7 +7268,11 @@ fn r6_p0_09_and_p1_01_02_03_04_06_and_interleaved_main_mini(cx: &mut TestAppCont
             s.host
                 .bind_coordinator_task(busy2.ticket, busy2_task.task_id);
             assert!(s.busy());
+            let note = s.search_provider_impact().unwrap();
+            assert!(note.contains("将停止 1 项公开检索（Mini #"));
+            assert!(!note.contains("主窗口"));
             s.toggle_search_provider(SearchProvider::DuckDuckGo, w, cx);
+            assert!(s.search_provider_impact().is_none());
             assert!(
                 !s.busy(),
                 "revoking active search provider while busy must stop work"
@@ -7555,7 +7607,9 @@ fn r7_p0_01_02_03_04_05_10_provenance_restart_main_mini_minutes_knowledge_worker
         w.render_frame(cx);
         w.click(("hub-action", 0usize), cx);
         w.render_frame(cx);
-        w.click("hub-install", cx);
+        // Installed skills now open the desktop document detail directly.
+        assert!(w.find("document-cite").visible());
+        w.click("document-cite", cx);
         w.render_frame(cx);
         app.update(cx, |s, cx| {
             assert!(matches!(s.page, crate::Page::Chat));
@@ -7971,6 +8025,7 @@ fn r7_p0_01_02_03_04_05_10_provenance_restart_main_mini_minutes_knowledge_worker
             s.studio.quick.draft_taints = TaintSet::public();
             s.studio.quick.reset();
             s.studio.quick.files = Some(crate::mini::chat::Files {
+                    parts: Vec::new(),
                 names: vec!["seal.png".into()],
                 background: String::new(),
                 pictures: vec![crate::inference::Picture {
@@ -9102,6 +9157,7 @@ fn r7_p0_06_07_08_09_and_p1_07_08_receipts_outbound_local_durability_revocation_
         Arc::new(AtomicBool::new(false)),
         vec![SearchProvider::Bing],
         Some((live_consent, ResearchSurface::Main, r9_recv)),
+        &mut Default::default(),
         move |page| {
             // Revoke Bing mid-turn while Round 1 fetch runs!
             live_consent_fetch.write().unwrap().search_providers.clear();
@@ -12372,7 +12428,7 @@ fn r11_p0_02_and_p1_01_02_04_and_p2_04_06_regressions(cx: &mut TestAppContext) {
         let hits_srv = Arc::clone(&hits);
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let srv = std::thread::spawn(move || {
+        let serve = move || {
             listener.set_nonblocking(true).unwrap();
             let accept_deadline = Instant::now() + Duration::from_secs(3);
             let mut stream = loop {
@@ -12414,7 +12470,7 @@ fn r11_p0_02_and_p1_01_02_04_and_p2_04_06_regressions(cx: &mut TestAppContext) {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-        });
+        };
 
         let min_dir = crate::store::private_test_dir();
         let (rt_tx, rt_rx) = async_channel::unbounded();
@@ -12498,7 +12554,9 @@ fn r11_p0_02_and_p1_01_02_04_and_p2_04_06_regressions(cx: &mut TestAppContext) {
         })
         .unwrap();
 
-        // Wait (bounded) until section 1 is in-flight on the loopback server, then revoke while `s.busy() == false`!
+        // The listener was bound before submit, so a connection may already
+        // be queued. Start both timeouts here, after preparing the on-disk job.
+        let srv = std::thread::spawn(serve);
         let entered_ok = entered_rx.recv_timeout(Duration::from_secs(3)).is_ok();
         if !entered_ok {
             let _ = release_tx.send(());
@@ -13675,11 +13733,12 @@ fn r12_p0_01_02_and_p1_01_02_03_and_p2_01_02_04_regressions(cx: &mut TestAppCont
         assert!(w_unbound[0].is_none() && w_unbound[1].is_some());
     }
 
-    // 4. R12-P1-03: Sidepanel `panel_config` changing pinned minutes B -> C -> B revokes B,
-    //    AND desktop `address_changed` / extension chat switch preserves distinct pinned B!
+    // 4. R12-P1-03: Editing a chat address leaves the live receiver alone.
+    //    Applying the switch revokes A and preserves independently pinned B.
+    //    A later extension change of the minutes binding B -> C -> B revokes B.
     {
         let (win, app) = crate::tests::fixture(cx, false);
-        cx.update_window(win, |_, w, cx| {
+        let setup = cx.update_window(win, |_, w, cx| {
             app.update(cx, |s, cx| {
                 s.page(crate::Page::Settings, w, cx);
                 s.base
@@ -13736,20 +13795,20 @@ fn r12_p0_01_02_and_p1_01_02_03_and_p2_01_02_04_regressions(cx: &mut TestAppCont
                     .as_str()
                     .unwrap()
                     .to_owned();
-                let st3 = s
-                    .panel_config(
-                        &json!({
-                            "type": "model.center.save",
-                            "config_revision": st2["config_revision"],
-                            "action": {"kind": "bind", "scope": "meeting_minutes", "profile_id": pid_b}
-                        }),
-                        w,
-                        cx,
-                    )
-                    .unwrap()
-                    .response;
+                s.panel_config(
+                    &json!({
+                        "type": "model.center.save",
+                        "config_revision": st2["config_revision"],
+                        "action": {"kind": "bind", "scope": "meeting_minutes", "profile_id": pid_b}
+                    }),
+                    w,
+                    cx,
+                )
+                .unwrap();
                 let rec_a = s.current_receiver().unwrap();
                 let rec_b = s.pinned_minutes_receiver().unwrap();
+                assert_eq!(rec_a.model, "chat-a");
+                assert_eq!(rec_b.model, "min-b");
                 {
                     let db = s.local.as_ref().unwrap();
                     db.grant_receiver_category(&rec_a, DataCategory::LoggedInChromeRead)
@@ -13757,26 +13816,75 @@ fn r12_p0_01_02_and_p1_01_02_03_and_p2_01_02_04_regressions(cx: &mut TestAppCont
                     db.grant_receiver_category(&rec_b, DataCategory::LoggedInChromeRead)
                         .unwrap();
                 }
-                // Changing chat address (which calls `clear_connection`) MUST revoke A while preserving distinct pinned B!
+                s.page(crate::Page::Settings, w, cx);
                 s.base
                     .update(cx, |v, cx| v.set_value("http://127.0.0.1:11439/v1", w, cx));
                 s.address_changed(w, cx);
+                assert_eq!(s.current_receiver().as_ref(), Some(&rec_a));
+                assert_eq!(s.pinned_minutes_receiver().as_ref(), Some(&rec_b));
+                let db = s.local.as_ref().unwrap();
+                for receiver in [&rec_a, &rec_b] {
+                    assert!(
+                        db.receiver_grants(receiver)
+                            .unwrap()
+                            .permits_category(receiver, DataCategory::LoggedInChromeRead),
+                        "R12-P1-03: editing the address must preserve grants until the switch is confirmed"
+                    );
+                }
+                // Keep the model name fixed so only the address changes.
+                s.model.update(cx, |v, cx| v.set_value("chat-a", w, cx));
+                s.apply_connection_draft(w, cx);
+                (rec_a, rec_b, pid_b, pid_c)
+            })
+        });
+        let (rec_a, rec_b, pid_b, pid_c) = setup.unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.pending_prompt().unwrap().0, "确认切换模型连接？");
+        app.read_with(cx, |s, _| {
+            assert_eq!(s.current_receiver().as_ref(), Some(&rec_a));
+            assert!(
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .receiver_grants(&rec_a)
+                    .unwrap()
+                    .permits_category(&rec_a, DataCategory::LoggedInChromeRead)
+            );
+        });
+        cx.simulate_prompt_answer("确认切换");
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let new_chat = s.current_receiver().unwrap();
+                assert_ne!(new_chat, rec_a);
+                assert_eq!(new_chat.model, rec_a.model);
+                assert_eq!(s.pinned_minutes_receiver().as_ref(), Some(&rec_b));
                 {
                     let db = s.local.as_ref().unwrap();
                     assert!(
                         !db.receiver_grants(&rec_a)
                             .unwrap()
                             .permits_category(&rec_a, DataCategory::LoggedInChromeRead),
-                        "R12-P1-03: address_changed must revoke old chat receiver A"
+                        "R12-P1-03: saving the address must revoke old chat receiver A"
+                    );
+                    assert!(
+                        !db.receiver_grants(&new_chat)
+                            .unwrap()
+                            .permits_category(&new_chat, DataCategory::LoggedInChromeRead),
+                        "R12-P1-03: the new chat receiver must not inherit A's grants"
                     );
                     assert!(
                         db.receiver_grants(&rec_b)
                             .unwrap()
                             .permits_category(&rec_b, DataCategory::LoggedInChromeRead),
-                        "R12-P1-03: address_changed must preserve independently pinned minutes receiver B"
+                        "R12-P1-03: saving the address must preserve independently pinned minutes receiver B"
                     );
                 }
                 // Switching pinned minutes B -> C -> B via extension `panel_config` MUST revoke B!
+                let st3 = s
+                    .panel_config(&json!({"type": "model.center.get"}), w, cx)
+                    .unwrap()
+                    .response;
                 let st4 = s
                     .panel_config(
                         &json!({
@@ -14827,13 +14935,16 @@ fn r13_p0_01_and_p1_01_02_03_and_p2_04_regressions(cx: &mut TestAppContext) {
                 }
                 // (a) Switch provider Local -> OpenAi via desktop picker!
                 s.select_provider(Provider::OpenAi, w, cx);
+                assert!(s.local.as_ref().unwrap().receiver_grants(&rec_a).unwrap()
+                    .permits_category(&rec_a, DataCategory::LoggedInChromeRead));
+                s.apply_test_provider(Provider::OpenAi, w, cx);
                 {
                     let db = s.local.as_ref().unwrap();
                     assert!(
                         !db.receiver_grants(&rec_a)
                             .unwrap()
                             .permits_category(&rec_a, DataCategory::LoggedInChromeRead),
-                        "R13-P1-03: select_provider MUST revoke old chat receiver A grants"
+                        "R13-P1-03: applying a new provider MUST revoke old chat receiver A grants"
                     );
                     assert!(
                         db.receiver_grants(&rec_b)
@@ -17680,7 +17791,7 @@ fn phase1a_round17_remediation_contracts(cx: &mut TestAppContext) {
                 {"id":"m1","type":"function","function":{"name":"create_tab","arguments":"{\"url\":\"https://other.example.test/\"}"}},
                 {"id":"m2","type":"function","function":{"name":"navigate","arguments":format!("{{\"tabId\":4,\"snapshot_id\":\"{snap_id}\",\"element_id\":1,\"open_mailto\":true}}")}}
             ]),
-            "全自动",
+            "仅在桌面端批准「巡航+协议」后可使用邮件链接。",
         );
 
         // R17-P1-04: Record 2 genuine `WAIT_TIMEOUT` failures for `wait_for(selector="main h1")`
@@ -18716,7 +18827,7 @@ fn phase1a_round18_remediation_contracts(cx: &mut TestAppContext) {
                     );
                     // R18-P1-01 core regression (updated for §3.3C site-limited cruise):
                     // inserting a 2nd in-scope read (`get_visible_page_structure`) consumes the 2nd cruise use,
-                    // exhausting the grant BEFORE `navigate(open_mailto=true)` -> exact `[None, None, Some(...全自动...)]`!
+                    // exhausting the grant before `navigate(open_mailto=true)`. Only that call must be denied.
                     let (ex_tx, ex_rx) = async_channel::bounded(1);
                     s.preflight_batch_event(crate::host::PreflightBatchRequest::new_for_test(
                         req_a.ticket,
@@ -18735,7 +18846,7 @@ fn phase1a_round18_remediation_contracts(cx: &mut TestAppContext) {
                         matches!(
                             &denials[2],
                             Some(crate::inference::PreflightDenial::InvalidArguments(msg))
-                                if msg.contains("全自动")
+                                if msg == "仅在桌面端批准「巡航+协议」后可使用邮件链接。"
                         ),
                         "R18-P1-01: 2nd in-scope read must consume 2nd cruise use so 3rd open_mailto fails preflight: {denials:?}"
                     );
@@ -23224,7 +23335,8 @@ fn phase1a_round23_remediation_contracts(cx: &mut TestAppContext) {
                     });
                     db.review_cooperation(row_p104, &rev).unwrap();
                 }
-                // Start task 11 worker and leave it RUNNING; tune exact serialized plan bytes to 511,980..511,998!
+                // save_cooperation checks the serialized plan before SQLite adds open_count.
+                // Cancellation changes only "running" to "interrupted" (+4 bytes).
                 let sel11 = json!({"plan_id": bp_id, "plan_task_id": "t11", "plan_task_attempt": 1});
                 let brief11 = db.plan_brief(row_p104, &sel11).unwrap();
                 let ps11 = json!({"plan_id": bp_id, "plan_task_id": "t11", "plan_task_attempt": 1, "approved_brief": brief11});
@@ -23246,14 +23358,13 @@ fn phase1a_round23_remediation_contracts(cx: &mut TestAppContext) {
                     .unwrap();
                 s.host
                     .insert_live_for_test(db, w11.request.ticket, peer, rec.clone(), None);
-                let cur_len = db.query_i64_for_test(&format!(
-                    "SELECT length(CAST(data AS BLOB)) FROM native_cooperation WHERE owner={row_p104}"
-                )) as usize;
-                assert!(
-                    cur_len < 512_000,
-                    "R23-P1-04 setup: plan len must start below 512,000, got {cur_len}"
+                let plan_bytes = format!(
+                    "SELECT length(CAST(json_remove(data, '$.open_count') AS BLOB))
+                     FROM native_cooperation WHERE owner={row_p104}"
                 );
-                let pad_bytes = 511_985usize.saturating_sub(cur_len);
+                let cur_len = db.query_i64_for_test(&plan_bytes) as usize;
+                let pad_bytes = 511_998usize.checked_sub(cur_len)
+                    .expect("R23-P1-04 setup: plan already too large before padding");
                 if pad_bytes > 0 {
                     let pad = "x".repeat(pad_bytes);
                     db.exec_sql_for_test(&format!(
@@ -23261,12 +23372,15 @@ fn phase1a_round23_remediation_contracts(cx: &mut TestAppContext) {
                     ))
                     .unwrap();
                 }
-                let tuned_len = db.query_i64_for_test(&format!(
-                    "SELECT length(CAST(data AS BLOB)) FROM native_cooperation WHERE owner={row_p104}"
-                ));
-                assert!(
-                    (511_950..512_000).contains(&tuned_len),
-                    "R23-P1-04 setup: tuned plan size must be right below 512,000B, got {tuned_len}"
+                assert_eq!(db.query_i64_for_test(&plan_bytes), 511_998);
+                assert_eq!(
+                    db.query_i64_for_test(&format!(
+                        "SELECT length(CAST(json_set(json_remove(data, '$.open_count'),
+                            '$.tasks[10].attempts[0].status', 'interrupted') AS BLOB))
+                         FROM native_cooperation WHERE owner={row_p104}"
+                    )),
+                    512_002,
+                    "R23-P1-04 setup: interruption must cross the serialized plan limit"
                 );
                 let (p104_tx, p104_rx) = async_channel::bounded(1);
                 s.preflight_batch_event(crate::host::PreflightBatchRequest::new_for_test(
@@ -23288,6 +23402,7 @@ fn phase1a_round23_remediation_contracts(cx: &mut TestAppContext) {
                     "R23-P1-04: [worker_cancel(W), cooperation_status()] exceeding 512KB MUST fail with PLAN_LIMIT: {p104_denials:?}"
                 );
                 let w11_row = s.local.as_ref().unwrap().host_id(&w11.id, false).unwrap();
+                assert_eq!(s.local.as_ref().unwrap().query_i64_for_test(&plan_bytes), 511_998);
                 assert_eq!(
                     s.local.as_ref().unwrap().query_i64_for_test(&format!(
                         "SELECT COUNT(*) FROM lines WHERE thread={w11_row} AND state='live'"
@@ -25625,6 +25740,7 @@ fn phase1a_round24_remediation_contracts(cx: &mut TestAppContext) {
             s.studio.quick.draft = "请帮我总结附件内容".into();
             s.studio.quick.draft_taints = TaintSet::public();
             s.studio.quick.files = Some(crate::mini::chat::Files {
+                    parts: Vec::new(),
                 names: vec!["report.txt".into()],
                 background: "附件正文".into(),
                 pictures: vec![],
@@ -25809,13 +25925,14 @@ fn phase1a_round24_remediation_contracts(cx: &mut TestAppContext) {
                 s.host.research_consent.proxy_compat,
                 "R24-P2-08: disabling main-window research MUST preserve proxy_compat preference"
             );
-            // Also verify disabling the LAST desktop surface (Main+Mini ONLY, no Sidepanel):
+            assert!(s.host.quick_research, "Mini keeps its own permission");
+            // Also verify disabling the LAST desktop surface (Main only):
             // all surfaces become disabled (0 active grants), while receiver-bound Bing + proxy_compat
             // preferences stay remembered both in-memory AND across restart (`ResearchConsent::load`)!
             assert!(s.save_research_consent(
                 ResearchConsent {
                     v2: true,
-                    surfaces: BTreeSet::from([ResearchSurface::Main, ResearchSurface::Mini]),
+                    surfaces: BTreeSet::from([ResearchSurface::Main]),
                     search_providers: BTreeSet::from([SearchProvider::Bing]),
                     receiver_fingerprint: Some(rec.fingerprint()),
                     proxy_compat: true,
@@ -33614,8 +33731,15 @@ fn phase1a_round38_remediation_contracts(cx: &mut TestAppContext) {
     //      tool grants routes cleanly to text-only delivery (`PublicResearchOfflineVeto`,
     //      zero `tools`, zero `receiver_grant_missing` error)!
     // -----------------------------------------------------------------------
-    let (base_off, server_off) = serve(1, move |round, req| {
-        assert_eq!(round, 1);
+    let (base_off, server_off) = serve(2, move |round, req| {
+        if round == 2 {
+            assert!(
+                req["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("请总结当前网页")
+            );
+        }
         assert!(
             req.get("tools").is_none(),
             "R38-P1-10: sidepanel offline veto MUST NOT assemble or send any tools"
@@ -33789,51 +33913,47 @@ fn phase1a_round38_remediation_contracts(cx: &mut TestAppContext) {
 
     // 3c. R38-P1-10: Sidepanel offline veto with public research + local Chrome tools ON
     //     and ZERO receiver grants succeeds cleanly on text-only path!
-    cx.update_window(win, |_, w, cx| {
-        app.update(cx, |s, cx| {
-            s.handle_host(
-                peer,
-                json!({
-                    "type": "chat.create",
-                    "thread_id": "sp-r38",
-                    "message": "不要联网，只改写这句话。"
-                }),
-                w,
-                cx,
+    for frame in [
+        json!({"type":"chat.create","thread_id":"sp-r38","message":"不要联网，只改写这句话。"}),
+        json!({"type":"chat.create","thread_id":"sp-r38","message":"请总结当前网页","native_text_only":true}),
+    ] {
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.handle_host(peer, frame, w, cx);
+            });
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            while let Ok(ev) = rx.try_recv() {
+                ui_tx.try_send(ev).unwrap();
+            }
+            while let Ok(env) = srx.try_recv() {
+                ui_stx.try_send(env).unwrap();
+            }
+            cx.run_until_parked();
+            if cx.update(|cx| !app.read(cx).busy()) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut saw_offline_done = false;
+        for _ in 0..16 {
+            let frame = read(&mut socket);
+            assert_ne!(
+                frame["type"], "chat.error",
+                "R38-P1-10: offline veto MUST NOT fail with tool authorization error: {frame}"
             );
-        });
-    })
-    .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        while let Ok(ev) = rx.try_recv() {
-            ui_tx.try_send(ev).unwrap();
+            if frame["type"] == "chat.done" {
+                assert_eq!(frame["content"], "改写结果：这是离线润色后的句子。");
+                saw_offline_done = true;
+                break;
+            }
         }
-        while let Ok(env) = srx.try_recv() {
-            ui_stx.try_send(env).unwrap();
-        }
-        cx.run_until_parked();
-        if cx.update(|cx| !app.read(cx).busy()) {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(2));
+        assert!(saw_offline_done, "R38-P1-10: expected text-only chat.done");
     }
     server_off.join().unwrap();
-    let mut saw_offline_done = false;
-    for _ in 0..16 {
-        let frame = read(&mut socket);
-        assert_ne!(
-            frame["type"], "chat.error",
-            "R38-P1-10: offline veto MUST NOT fail with tool authorization error: {frame}"
-        );
-        if frame["type"] == "chat.done" {
-            assert_eq!(frame["content"], "改写结果：这是离线润色后的句子。");
-            saw_offline_done = true;
-            break;
-        }
-    }
-    assert!(saw_offline_done, "R38-P1-10: expected text-only chat.done");
     app.read_with(cx, |s, _| {
         let diags = s.local.as_ref().unwrap().read_diagnostics(20).unwrap();
         assert!(
@@ -38360,6 +38480,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_bench.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a1").unwrap(),
                 final_display_url: None,
+                hidden_caption: None,
                 read: false,
                 attempted: false,
                 fetched_at: None,
@@ -38368,6 +38489,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_bench.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a2").unwrap(),
                 final_display_url: Some("https://example.org/a2".into()),
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -39721,6 +39843,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_distinct.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a1").unwrap(),
                 final_display_url: None,
+                hidden_caption: None,
                 read: false,
                 attempted: false,
                 fetched_at: None,
@@ -39729,6 +39852,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_distinct.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a2").unwrap(),
                 final_display_url: Some("https://example.org/a2".into()),
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -39824,6 +39948,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_r58.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a1").unwrap(),
                 final_display_url: None,
+                hidden_caption: None,
                 read: false,
                 attempted: false,
                 fetched_at: None,
@@ -39832,6 +39957,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_r58.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a2").unwrap(),
                 final_display_url: Some("https://example.org/a2".into()),
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -39865,6 +39991,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_dot.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a2.").unwrap(),
                 final_display_url: Some("https://example.org/a2.".into()),
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -39883,6 +40010,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_paren.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a1").unwrap(),
                 final_display_url: None,
+                hidden_caption: None,
                 read: false,
                 attempted: false,
                 fetched_at: None,
@@ -39891,6 +40019,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_paren.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a_(b)").unwrap(),
                 final_display_url: Some("https://example.org/a_(b)".into()),
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -40003,6 +40132,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_b.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a1").unwrap(),
                 final_display_url: Some("https://example.org/a1".into()),
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -40074,6 +40204,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_r59.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a1").unwrap(),
                 final_display_url: None,
+                hidden_caption: None,
                 read: false,
                 attempted: false,
                 fetched_at: None,
@@ -40082,6 +40213,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_r59.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a2").unwrap(),
                 final_display_url: Some("https://example.org/a2".into()),
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -40121,6 +40253,7 @@ fn phase1a_round45_remediation_contracts() {
             turn_ent.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/x&amp;y").unwrap(),
                 final_display_url: Some("https://example.org/x&amp;y".into()),
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -40143,7 +40276,10 @@ fn phase1a_round45_remediation_contracts() {
             let tampered_ok = super::validate_rendered_answer_and_footer_bounded(
                 "See [1].",
                 tampered_footer,
-                &[(1usize, "https://example.org/x&amp;y".to_owned())],
+                &[super::FooterEntry::Link(
+                    1,
+                    "https://example.org/x&amp;y".to_owned(),
+                )],
                 &turn_ent.candidates,
                 &read_ids_ent,
                 0,
@@ -40391,6 +40527,7 @@ fn phase1a_round45_remediation_contracts() {
             let cands = vec![super::Candidate {
                 page: Page::from_result("https://example.org/a1").unwrap(),
                 final_display_url: None,
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: None,
@@ -40444,6 +40581,7 @@ fn phase1a_round45_remediation_contracts() {
             turn.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a1").unwrap(),
                 final_display_url: None,
+                hidden_caption: None,
                 read: false,
                 attempted: false,
                 fetched_at: None,
@@ -40452,6 +40590,7 @@ fn phase1a_round45_remediation_contracts() {
             turn.candidates.push(super::Candidate {
                 page: Page::from_result("https://example.org/a2").unwrap(),
                 final_display_url: Some("https://example.org/a2".into()),
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -40542,6 +40681,7 @@ fn phase1a_round45_remediation_contracts() {
             turn.candidates.push(super::Candidate {
                 page: pipe_page,
                 final_display_url: None,
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -40552,6 +40692,7 @@ fn phase1a_round45_remediation_contracts() {
             turn.candidates.push(super::Candidate {
                 page: caret_page,
                 final_display_url: None,
+                hidden_caption: None,
                 read: true,
                 attempted: true,
                 fetched_at: Some(
@@ -40579,7 +40720,10 @@ fn phase1a_round45_remediation_contracts() {
                 "R60-F04: Rust footer renderer MUST match marked's encodeURI href encoding: {rendered_raw_pipe}"
             );
             let read_ids: std::collections::HashSet<u32> = [1].into_iter().collect();
-            let raw_entries = vec![(1usize, "https://example.org/a|b".to_owned())];
+            let raw_entries = vec![super::FooterEntry::Link(
+                1,
+                "https://example.org/a|b".to_owned(),
+            )];
             let mismatch_ok = super::validate_rendered_answer_and_footer_bounded(
                 "Checked [1].",
                 "\n\n已读取来源\n[1] [https://example.org/a|b](<https://example.org/a|b>)",
@@ -40804,6 +40948,7 @@ fn phase1a_round63_pure_logic_contracts() {
             turn.candidates.push(Candidate {
                 page: Page::from_result("https://example.org/a1").unwrap(),
                 final_display_url: None,
+                hidden_caption: None,
                 fetched_at: None,
                 published_hint: None,
                 attempted: false,
@@ -40812,6 +40957,7 @@ fn phase1a_round63_pure_logic_contracts() {
             turn.candidates.push(Candidate {
                 page: Page::from_result("https://example.org/a2").unwrap(),
                 final_display_url: None,
+                hidden_caption: None,
                 fetched_at: Some(chrono::Local::now().fixed_offset()),
                 published_hint: None,
                 attempted: true,
@@ -41444,6 +41590,7 @@ fn phase1a_round63_pure_logic_contracts() {
         turn.candidates.push(Candidate {
             page: Page::from_result("https://news.example.org/post").unwrap(),
             final_display_url: None,
+            hidden_caption: None,
             fetched_at: Some(chrono::Local::now().fixed_offset()),
             published_hint: None,
             attempted: true,
@@ -41483,6 +41630,7 @@ fn phase1a_round63_pure_logic_contracts() {
         odata_turn.candidates.push(Candidate {
             page: Page::from_result("https://news.example.org/Products('Milk')").unwrap(),
             final_display_url: None,
+            hidden_caption: None,
             fetched_at: Some(chrono::Local::now().fixed_offset()),
             published_hint: None,
             attempted: true,
@@ -41953,6 +42101,8 @@ fn phase1a_round63_remediation_contracts(cx: &mut TestAppContext) {
             .update_window(win, |_, _, cx| {
                 app.update(cx, |s, cx| {
                     assert!(s.host.server.is_none() && s.host.peers.is_empty());
+                    s.set_task_mode(crate::host::coordinator::TaskMode::ChatOnly);
+                    s.set_quick_task_mode(crate::host::coordinator::TaskMode::Auto);
                     let dest = s.active_endpoint().unwrap();
                     s.send_quick(
                         "今日A股大盘如何",
@@ -42006,6 +42156,17 @@ fn phase1a_round63_remediation_contracts(cx: &mut TestAppContext) {
         );
         let mini_tid = app.read_with(cx, |s, _| {
             assert!(s.host.server.is_none() && s.host.peers.is_empty());
+            let task = s
+                .host
+                .coordinator
+                .latest_task_for_thread(&mini_thread)
+                .unwrap();
+            assert_eq!(task.surface, ResearchSurface::Mini);
+            assert_eq!(task.mode, crate::host::coordinator::TaskMode::Auto);
+            assert_eq!(
+                s.host.task_mode,
+                crate::host::coordinator::TaskMode::ChatOnly
+            );
             let db = s.local.as_ref().unwrap();
             let tid = db.host_id(&mini_thread, false).unwrap();
             let hist = db.host_history(tid).unwrap();
@@ -42020,9 +42181,7 @@ fn phase1a_round63_remediation_contracts(cx: &mut TestAppContext) {
             assert!(
                 reply.contains("今日核实 [1]。")
                     && reply.contains("已读取来源")
-                    && reply.contains(
-                        "[https://finance.example.org/market/\\[redacted\\]](<https://finance.example.org/market/%5Bredacted%5D>) （抓取于 "
-                    ),
+                    && reply.contains("A股收盘播报 · finance.example.org · 路径已隐藏 （抓取于 "),
                 "Section 5: extension-absent Mini final answer missing grounded citation: {reply}"
             );
             tid
@@ -42036,6 +42195,7 @@ fn phase1a_round63_remediation_contracts(cx: &mut TestAppContext) {
             app.update(cx, |s, cx| {
                 assert!(s.host.server.is_none() && s.host.peers.is_empty());
                 s.page(AppPage::Chat, w, cx);
+                s.set_task_mode(crate::host::coordinator::TaskMode::Auto);
                 s.fresh(w, cx);
                 s.set_input("你帮我搜索网页获取相关背景知识啊".into(), w, cx);
                 s.submit_reviewed(false, w, cx, None, crate::Delivery::Automatic);
@@ -42099,9 +42259,7 @@ fn phase1a_round63_remediation_contracts(cx: &mut TestAppContext) {
             assert!(
                 reply.contains("今日核实 [1]。")
                     && reply.contains("已读取来源")
-                    && reply.contains(
-                        "[https://finance.example.org/market/\\[redacted\\]](<https://finance.example.org/market/%5Bredacted%5D>) （抓取于 "
-                    ),
+                    && reply.contains("A股收盘播报 · finance.example.org · 路径已隐藏 （抓取于 "),
                 "Section 5: extension-absent Main final answer missing grounded citation: {reply}"
             );
         });

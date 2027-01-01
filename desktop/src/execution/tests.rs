@@ -146,7 +146,10 @@ echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"syntheti
 echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'"#,
     );
     let req = Prepared::inspect(Mode::Agent, &exe, dir.path(), "", "test", "").unwrap();
-    assert_eq!(req.execute(&stop).unwrap(), "text-only")
+    assert!(
+        req.execute(&stop).is_err(),
+        "a denied request cannot be reported as completed"
+    )
 }
 
 #[test]

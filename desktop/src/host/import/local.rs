@@ -81,8 +81,11 @@ pub(in crate::host) fn selected_attachment(
     path: &Path,
     database: &Path,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if !database.is_absolute() || !allowed(path, database, Kind::KnowledgeFile) {
+    if !database.is_absolute() {
         return Err(INVALID.into());
+    }
+    if !allowed(path, database, Kind::KnowledgeFile) {
+        return Err("未添加附件。所选位置或文件名受限，请从普通文档目录选择可分享的文件。".into());
     }
     selected(path)
 }
@@ -337,6 +340,16 @@ mod minutes_tests {
         io::{Cursor, Write},
     };
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn restricted_attachment_explains_the_location_without_exposing_the_path() {
+        let fixture = fixture_project();
+        let root = fixture.path().canonicalize().unwrap();
+        let path = root.join("AppData").join("private-note.txt");
+        let error = super::selected_attachment(&path, &root.join("database")).unwrap_err();
+        assert!(error.contains("位置或文件名受限"));
+        assert!(!error.contains("AppData") && !error.contains("private-note"));
+    }
 
     #[test]
     fn minutes_file_accepts_only_complete_protected_text_and_passive_docx() {

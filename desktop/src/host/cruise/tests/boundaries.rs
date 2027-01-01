@@ -141,7 +141,8 @@ fn prepared() -> browser::Browser {
             "rows":[
             {"id":1,"role":"link","label":"Intro","state":"ready","can_click":true,"can_type":false,"ambiguous":false,"exact_label":true,"article_url":ARTICLE},
             {"id":2,"role":"textbox","label":"Search","state":"empty","can_click":true,"can_type":true,"ambiguous":false,"exact_label":true},
-            {"id":3,"role":"link","label":"More","state":"ready","can_click":true,"can_type":false,"ambiguous":false,"exact_label":true}
+            {"id":3,"role":"link","label":"More","state":"ready","can_click":true,"can_type":false,"ambiguous":false,"exact_label":true},
+            {"id":4,"role":"button","label":"Submit","state":"ready","can_click":true,"can_type":false,"ambiguous":false,"exact_label":true}
             ]}),
         ),
     ] {
@@ -153,6 +154,97 @@ fn prepared() -> browser::Browser {
         rx.try_recv().unwrap().unwrap();
     }
     b
+}
+
+#[test]
+fn all_supported_reads_two_sites_without_listing_or_form_submit_permission() {
+    let example = scope_case("scope.all");
+    let db = Store::memory();
+    for tier in example["given"]["tiers"].as_array().unwrap() {
+        let tier = Tier::parse(tier).unwrap();
+        let mut state = State::default();
+        let ask = scoped_request(&state, tier, json!({"kind":example["given"]["scope"]}));
+        state.request(binding(), &ask).unwrap();
+        assert!(state.ticket(&binding()).is_none());
+        assert!(state.review_decision(state.revision, true, Some(&binding())));
+        let ticket = state.ticket(&binding()).unwrap();
+        let mut preflight = state
+            .preflight_snapshot(1, Some(ticket), Some(&binding()))
+            .unwrap();
+        for source in [
+            None,
+            Some("http://example.org"),
+            Some("null"),
+            Some("https://example.org/path"),
+            Some("chrome://settings"),
+        ] {
+            assert!(!state.within_scope(source, None));
+            assert!(!preflight.try_consume_rule(Tier::Browser, false, source, None));
+            assert!(!preflight.permits_protocol(source));
+        }
+        assert_eq!(
+            preflight.permits_protocol(Some(ORIGIN)),
+            tier == Tier::Protocol
+        );
+        assert!(!preflight.try_consume_rule(Tier::Browser, true, Some(ORIGIN), Some(ORIGIN)));
+        assert!(!preflight.try_consume_rule(
+            Tier::Browser,
+            false,
+            Some(ORIGIN),
+            Some("http://example.org")
+        ));
+        assert!(preflight.try_consume_rule(Tier::Browser, false, Some(ORIGIN), None));
+        for (name, args, expected) in [
+            ("list_tabs", json!({}), json!("confirm")),
+            (
+                "get_page_text",
+                json!({"tabId":4}),
+                example["expect"]["read"].clone(),
+            ),
+            (
+                "get_page_text",
+                json!({"tabId":5}),
+                example["expect"]["read"].clone(),
+            ),
+            (
+                "create_tab",
+                json!({"url":format!("{ORIGIN}/")}),
+                json!("confirm"),
+            ),
+            (
+                "click",
+                json!({"tabId":4,"snapshot_id":SNAP,"element_id":4}),
+                example["expect"]["submit"].clone(),
+            ),
+            (
+                "fill_form",
+                json!({"tabId":4,"fields":[{"text":"Search","value":"phrase"}]}),
+                json!("confirm"),
+            ),
+        ] {
+            let (events, _rx) = prepared()
+                .dispatch_scoped(
+                    1,
+                    "normal",
+                    name,
+                    args,
+                    Some(Authority {
+                        state: &mut state,
+                        live: binding(),
+                        db: &db,
+                        ticket,
+                    }),
+                )
+                .unwrap_or_else(|err| panic!("{tier:?}: {name}: {err}"));
+            let want = if expected == "automatic" {
+                "tool.execute"
+            } else {
+                "security.confirmation.request"
+            };
+            assert_eq!(events[0].1["type"], want, "{tier:?}: {name}");
+        }
+        assert_eq!(state.active.unwrap().remaining, LIMIT - 2);
+    }
 }
 
 #[test]
@@ -363,6 +455,8 @@ fn switching_provider_or_delivering_a_second_panel_connection_resets_a_live_gran
                 approve_live(s, peer, cx);
                 if provider == Provider::Responses {
                     s.select_provider(provider, w, cx);
+                    assert!(s.current_cruise_ticket(peer).is_some());
+                    s.apply_test_provider(provider, w, cx);
                     assert_eq!(s.host.cruise.tier(), Tier::Off);
                     assert!(s.current_cruise_ticket(peer).is_none());
                     assert!(!s.host.tools);

@@ -38,7 +38,7 @@ impl TaskStatus {
 
     /// Only tasks with a live, potentially resumable or cancellable active runtime
     /// are considered active. Destroyed `AwaitingLoginEscalation` notices are terminal
-    /// (the user must start a new turn in `我的 Chrome`) (`P1-13`).
+    /// (the user must start a new turn in `当前页`) (`P1-13`).
     pub(crate) const fn is_active(self) -> bool {
         matches!(self, Self::Running | Self::Paused | Self::HumanTakeover)
     }

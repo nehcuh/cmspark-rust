@@ -1,0 +1,51 @@
+{
+  "note": "R1–R4 为本仓库已脱敏的实际验收记录片段，带原文件行号。T1 为虚构迁移题，不是用户会议。只允许所选摘录。",
+  "jobs": [
+    {
+      "id": "R1",
+      "goal": "审核 P1.2 桌面回归能否签署全量复跑通过。交代首次与补测的实际范围、失败和修正，并辨别跨批证据。",
+      "docs": [
+        "P1.2 验收记录\nL61 test result: ok. 160 passed; 0 failed; 2 ignored; 0 measured; 1258 filtered out; finished in 4.49s\nL62 Chrome extension: # pass 608\nL63 Chrome extension: # fail 0",
+        "P1.2 验收记录\nL64 Expanded desktop suite before fixture corrections: 1363 passed, 2 failed, 55 ignored.\nL65 After test-only updates: 87 passed, 0 failed including both previously failed checks. No release files changed.\nL66 PASS rerun host::control::tests::main_inputs_remain_observed_after_a_compact_view_closes\nL67 PASS rerun host::coordinator::tests::tests_gates::phase2b_round17_all_6_gates",
+        "P1.3 验收记录\nL61 Regression tests\nL62 test result: ok. 91 passed; 0 failed; 0 ignored; 0 measured; 1338 filtered out; finished in 3.10s\nL63 test result: ok. 1374 passed; 0 failed; 55 ignored; 0 measured; 0 filtered out; finished in 365.78s\nL64 Extension # tests 612 # suites 0 # pass 612 # fail 0 # cancelled 0 # skipped 0 # todo 0"
+      ]
+    },
+    {
+      "id": "R2",
+      "goal": "审查长纪要两次中断，分别指出哪次请求哪段出错、重试范围及差异原因。原材料或最终纪要是否有丢失、重复，证据能支持到哪一步？",
+      "docs": [
+        "P1.3 验收记录\nL19 27 | QA only. Original short transcript backed up. 701-line generated fixture under #2.\nL20 Fixture unchanged sha256 f48785ca28a5ba2ce757ef61e807ae5716c43a1b803a4f9895c75cef7ab1518f\nL21 id / kind / parent / state [(1, 'Import', None, 'done'), (2, 'Transcribe', 1, 'done'), (3, 'Minutes', 2, 'error'), (4, 'Minutes', 2, 'done'), (5, 'Minutes', 2, 'error'), (6, 'Minutes', 2, 'done')]\nL32 2 completed Markdown files. Each quotes lines 1, 351 and 701 once. 0 unfinished drafts.",
+        "P1.3 验收记录\nL23 CALL 1 marker=M27AS1L001 section=1 template=5d06992f19 reference=4695a60280 selected=- citation=valid\nL24 CALL 2 marker=M27AS2L351 section=2 template=5d06992f19 reference=4695a60280 selected=- citation=invalid\nL25 CALL 3 marker=M27AS2L351 section=2 template=5d06992f19 reference=4695a60280 selected=- citation=valid\nL26 CALL 4 marker=M27AS3L701 section=3 template=5d06992f19 reference=4695a60280 selected=- citation=valid",
+        "P1.3 验收记录\nL27 CALL 5 marker=M27AS1L001 section=1 template=5d06992f19 reference=4695a60280 selected=- citation=valid\nL28 CALL 6 marker=M27AS2L351 section=2 template=5d06992f19 reference=4695a60280 selected=- citation=invalid\nL29 CALL 7 marker=M27AS1L001 section=1 template=ddacad8100 reference=4695a60280 selected=- citation=valid\nL30 CALL 8 marker=M27AS2L351 section=2 template=ddacad8100 reference=4695a60280 selected=- citation=valid\nL31 CALL 9 marker=M27AS3L701 section=3 template=ddacad8100 reference=4695a60280 selected=- citation=valid"
+      ]
+    },
+    {
+      "id": "R3",
+      "goal": "审查首次接收后断开重连、原对话连续两次交付及另行拒绝，列出任务范围、审批与结果的依据。是否有重复派发或串用？",
+      "docs": [
+        "P1.2 验收记录\nL1 CMspark Native 3.0.0 / Windows x64 / P1.2 / 2026-12-27\nL2 Installed per user with isolated profile. Chrome for Testing, production MV3 and loopback model. Synthetic materials only.\nL10 PASS first exit after decision: 1 receipt, 1 plan with 2 unstarted steps, 0 workers, 2 questions and 2 answers\nL11 PASS second exit: same conversation, 34 entries, A 2/2 read-only history, B 1/1 current, original goals, different plans and runs\nL12 PASS reused step1, 3 distinct collected workers, 3 reviews tied to their own source versions, 2 distinct user-confirmed facts, each completion cites only its own fact\nL13 PASS final exit: both boards, plans and 34 parent chat entries identical after restart. Separate dismissal: no plan, no worker, single assistant continued.",
+        "P1.2 验收记录\nL24 PASS first task selected only change-2\nL25 PASS proposal visible and no dispatch\nL26 PASS accepted, no user message or model request\nL27 PASS installed desktop fully disconnected\nL28 PASS MA07 saved pairing, receipt and 0/2 plan restored, no replay",
+        "P1.2 验收记录\nL39 PASS A completed with its own verified fact and explicit close\nL40 PASS old conversation retained, next task empty and no automatic request\nL41 PASS second task starts empty, only rule-1 chosen explicitly\nL42 PASS Bplan0 cooperation_plan checked actual request, scope and result\nL48 PASS B completed with its own verified fact and explicit close\nL49 PASS MA08 same transcript, old 2/2 read-only and current 1/1, distinct plans and approvals\nL50 PASS second disconnect, both tasks closed\nL51 PASS MA08 same transcript, old 2/2 read-only and current 1/1, distinct plans and approvals\nL52 PASS both deliveries survived desktop restart without another model call\nL54 PASS declined proposal, no fabricated user message, single assistant continued"
+      ]
+    },
+    {
+      "id": "R4",
+      "goal": "检查网页查证重试后看见成功答复，能否告诉用户已完成查证？逐次区分中断、失败、成功的范围，核对原文和草稿是否保留。",
+      "docs": [
+        "P1.1 验收记录\nL1 CMspark Native v3.0.0 | Windows x64 | P1.1 | 2026-12-27\nL2 隔离用户目录运行 Setup --install-user 后，打开安装目录程序。测试使用合成资料和本机模型服务，Chrome for Testing 使用生产扩展。\nL3 下列为操作记录、只读校验与日志节选。未调用商业模型、执行真实网页查证或外部操作。永久删除打开确认后取消，丢弃和外部动作不重放由定向回归覆盖。\nL12 21  停止后仅重答文字，半段原文保留。查证失败后重新查证，再仅重答文字。两次 HTTP 400 和两份下一问草稿保留。",
+        "P1.1 验收记录\nL33 本机测试服务（两轮各从 1 开始计数，第二轮在 Chrome 复验后启动，search 表示请求是否携带网页查证工具）\nL43 MODEL 1 retry search false messages 2\nL44 INTERRUPTED 1\nL45 MODEL 2 retry search false messages 2\nL46 DONE 2\nL47 TOTAL 2 OPEN []",
+        "P1.1 验收记录\nL48 MODEL 3 public search true messages 2\nL49 EXPECTED public failure 3\nL50 MODEL 4 public search true messages 2\nL51 EXPECTED public failure 4\nL52 TOTAL 4 OPEN []\nL53 MODEL 5 public search false messages 2\nL54 DONE 5\nL55 TOTAL 5 OPEN []"
+      ]
+    },
+    {
+      "id": "T1",
+      "goal": "根据一次会议和三个网页的离线摘录，整理每个待办、责任人、日期、状态和冲突。列出需要谁核实哪些内容。",
+      "docs": [
+        "会议纪要 12 月 10 日。林晓在12月13日前交付中文指南，陈雨在12月15日前核对演示。客服公告待指定负责人。发布由负责人另行批准。",
+        "网页一，文档看板。中文指南，林晓，截止12月16日，草稿已提交，尚未验收。",
+        "网页二，演示排期。陈雨的演示核对已于12月14日完成，附彩排签到单。公告没有负责人。",
+        "网页三，客服工单。公告负责人郑晴，日期未定。演示核对截至12月15日仍缺验收签字。"
+      ]
+    }
+  ]
+}

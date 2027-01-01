@@ -1,6 +1,8 @@
 use super::*;
 mod archive;
+mod report;
 mod visual;
+use crate::store::migrate::report::{Backup, Scope};
 use crate::store::migrate::{Counts, Preview, Target};
 use std::{
     path::PathBuf,
@@ -12,6 +14,7 @@ pub(crate) struct Migration {
     visual: Option<visual::Visual>,
     active: Option<Arc<AtomicBool>>,
     preview: Option<Preview>,
+    report: report::State,
     include_model: bool,
     status: String,
 }
@@ -42,17 +45,25 @@ impl Drop for Migration {
 
 enum Action {
     Preview(PathBuf),
+    Retry(Backup, Scope),
     Confirm(Box<Preview>, bool),
 }
 enum Outcome {
     Reviewed(Preview),
-    Imported(Counts),
+    Imported(Counts, Backup, bool),
 }
 
 fn work(target: Target, action: Action, stop: &AtomicBool) -> Result<Outcome> {
     match action {
         Action::Preview(path) => target.preview(path, stop).map(Outcome::Reviewed),
-        Action::Confirm(plan, model) => target.import(*plan, model, stop).map(Outcome::Imported),
+        Action::Retry(source, scope) => target.retry(source, scope, stop).map(Outcome::Reviewed),
+        Action::Confirm(plan, model) => {
+            let source = plan.source.clone();
+            let single = plan.only.is_some();
+            target
+                .import(*plan, model, stop)
+                .map(|counts| Outcome::Imported(counts, source, single))
+        }
     }
 }
 
@@ -171,14 +182,28 @@ impl Workspace {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let m = &mut self.studio.migration;
+        if matches!(action, Action::Preview(_)) {
+            m.report.show_titles = false;
+        }
         m.active = Some(stop.clone());
         m.status = if copying {
             "正在复核并导入本机副本…"
+        } else if matches!(action, Action::Retry(..)) {
+            "正在重新核对这一项，尚未写入…"
         } else {
             "正在只读预检，尚未导入…"
         }
         .into();
-        m.preview = None;
+        if matches!(action, Action::Retry(..)) {
+            if let Some(current) = m.preview.take()
+                && current.only.is_none()
+            {
+                m.report.previous = Some(current);
+            }
+        } else {
+            m.preview = None;
+        }
+        m.report.export_status.clear();
         m.include_model = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -204,11 +229,18 @@ impl Workspace {
                 m.active = None;
                 match result {
                     Ok(Outcome::Reviewed(plan)) if !stop.load(Ordering::Acquire) => {
-                        m.status.clear();
+                        m.status = if plan.only.is_some() {
+                            "仅复核所选记录。不会覆盖冲突内容，也不会迁入其他项目或配置。".into()
+                        } else {
+                            m.report = report::State::default();
+                            String::new()
+                        };
                         m.preview = Some(plan);
                     }
                     Ok(Outcome::Reviewed(_)) => m.status = "已取消预检。".into(),
-                    Ok(Outcome::Imported(counts)) => {
+                    Ok(Outcome::Imported(mut counts, source, single)) => {
+                        m.report
+                            .complete(source, std::mem::take(&mut counts.rows), single);
                         let restart = if counts.connection.is_some() {
                             " 重启后使用导入的本机模型。"
                         } else {
@@ -245,6 +277,10 @@ impl Workspace {
                         }
                     }
                     Err(e) => m.status = e,
+                }
+                let m = &mut s.studio.migration;
+                if m.preview.is_none() && m.report.previous.is_some() {
+                    m.preview = m.report.previous.take();
                 }
                 cx.notify();
             });
@@ -288,6 +324,7 @@ impl Workspace {
         }
         let Some(plan) = &m.preview else {
             return area
+                .children(self.migration_report(idle, cx))
                 .child(
                     Button::new("migration-pick")
                         .label("选择目录并预检")
@@ -316,6 +353,7 @@ impl Workspace {
             && !preferences;
         area=area.child(div().font_weight(FontWeight::MEDIUM).child(summary(c)))
             .child(muted(format!("已存在 {} 项，同标识冲突 {} 项，均不覆盖。跳过 {} 项，隐藏 {} 处疑似敏感原文。",c.duplicates,c.conflicts,c.skipped,c.masked),cx))
+            .children(self.migration_report(idle,cx))
             .when(c.damaged_visuals>0,|d|d.child(muted(format!("{} 份画面记录损坏或归属不符。原件保留在旧目录，修复后可重新导入完整版本。",c.damaged_visuals),cx)))
             .when(c.recoverable_frames>0,|d|d.child(muted(format!("可从截断文件的开头恢复 {} 帧完整文字。另存只读副本，附原文件大小和 SHA-256 供核对。",c.recoverable_frames),cx))
                 .child(Button::new("migration-recover").ghost().label(if recover{"已选恢复副本 · 点击取消"}else{"同时恢复完整帧文字"})
@@ -412,16 +450,27 @@ impl Workspace {
                 .child(
                     Button::new("migration-cancel")
                         .ghost()
-                        .label("取消预检")
+                        .label(if plan.only.is_some() {
+                            "返回完整清单"
+                        } else {
+                            "取消预检"
+                        })
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.studio.migration.preview = None;
+                            let m = &mut s.studio.migration;
+                            m.preview = m.report.previous.take();
+                            m.status.clear();
+                            m.report.export_status.clear();
                             cx.notify();
                         })),
                 )
                 .child(
                     Button::new("migration-confirm")
                         .primary()
-                        .label("确认导入")
+                        .label(if plan.only.is_some() {
+                            "仅导入此项"
+                        } else {
+                            "确认导入"
+                        })
                         .disabled(!idle || empty)
                         .on_click(cx.listener(|s, _, _, cx| {
                             if !s.migration_idle() {
@@ -530,6 +579,114 @@ mod tests {
             assert_eq!(s.studio.meetings.len(), 1, "{}", s.studio.migration.status);
             assert!(s.studio.meetings[0].detail.contains("部分恢复"));
             assert_eq!(fs::read_to_string(file).unwrap(), original);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mixed_result_keeps_its_list_after_a_confirmed_single_retry(cx: &mut TestAppContext) {
+        use serde_json::json;
+        use std::fs;
+        let root = crate::store::private_test_dir();
+        let backup = root.path().canonicalize().unwrap().join("backup");
+        let threads = backup.join("threads");
+        fs::create_dir_all(&threads).unwrap();
+        let at = "2026-12-12T12:00:00Z";
+        let records = |restored: bool| {
+            let rows:Vec<_>=(1..=5).map(|i| {
+                let id=format!("test{i}");
+                let mut row=json!({"id":id,"alias":format!("合成记录{i}"),"created_at":at,"updated_at":at});
+                if i==5 && !restored {row["trashed_at"]=json!(at);}
+                fs::write(threads.join(format!("{id}.json")),json!({"messages":[
+                    {"thread_id":id,"id":"u","role":"user","created_at":at,"content":"合成问题"}
+                ]}).to_string()).unwrap();
+                row
+            }).collect();
+            fs::write(
+                threads.join("index.json"),
+                json!({"threads":rows}).to_string(),
+            )
+            .unwrap();
+        };
+        records(false);
+        let (window, app) = crate::tests::fixture(cx, false);
+        cx.simulate_window_resize(window, gpui_kit::size(px(1120.), px(2200.)));
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(Store::open(&root.path().join("native")).unwrap());
+                s.page(Page::Settings, w, cx);
+            });
+            click(w, cx, "settings-general");
+            click(w, cx, "migration-pick");
+        })
+        .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![backup.clone()]));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| click(w, cx, "migration-confirm"))
+            .unwrap();
+        cx.run_until_parked();
+        records(true);
+        cx.update_window(window, |_, w, cx| {
+            assert_eq!(
+                app.read(cx)
+                    .local
+                    .as_ref()
+                    .unwrap()
+                    .list("", false)
+                    .unwrap()
+                    .len(),
+                4
+            );
+            assert!(!app.read(cx).studio.migration.report.show_titles);
+            click(w, cx, "migration-titles");
+            assert!(app.read(cx).studio.migration.report.show_titles);
+            click(w, cx, "migration-next");
+            w.render_frame(cx);
+            assert!(w.find(("migration-retry", 4usize)).visible());
+            w.click(("migration-retry", 4usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            let m = &app.read(cx).studio.migration;
+            assert_eq!(m.preview.as_ref().unwrap().counts.rows.len(), 1);
+            assert!(m.report.show_titles);
+            assert_eq!(
+                m.preview.as_ref().unwrap().counts.rows[0].local_title(),
+                Some("合成记录5")
+            );
+            click(w, cx, "migration-titles");
+            assert!(!app.read(cx).studio.migration.report.show_titles);
+            assert_eq!(
+                app.read(cx)
+                    .local
+                    .as_ref()
+                    .unwrap()
+                    .list("", false)
+                    .unwrap()
+                    .len(),
+                4
+            );
+            click(w, cx, "migration-confirm");
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            let (_, rows, _) = s.studio.migration.report_rows().unwrap();
+            assert_eq!(rows.len(), 5);
+            assert!(rows.iter().all(|row| row.status(false) == "已导入"));
+            assert_eq!(s.local.as_ref().unwrap().list("", false).unwrap().len(), 5);
+        });
+        cx.update_window(window, |_, w, cx| {
+            click(w, cx, "migration-titles");
+            assert!(app.read(cx).studio.migration.report.show_titles);
+            click(w, cx, "migration-pick");
+        })
+        .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![backup.clone()]));
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            assert!(s.studio.migration.preview.is_some());
+            assert!(!s.studio.migration.report.show_titles);
         });
     }
 

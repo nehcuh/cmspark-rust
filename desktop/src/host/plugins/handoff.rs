@@ -9,7 +9,7 @@ enum Stage {
     Manual(&'static str, String),
     Preparing(Cancel, async_channel::Receiver<Result<Review>>),
     Ready(Review),
-    Applying(Cancel, async_channel::Receiver<Result<usize>>),
+    Applying(Cancel, async_channel::Receiver<Result<(usize, String)>>),
 }
 pub(super) struct Handoff {
     pub(super) thread: String,
@@ -119,7 +119,10 @@ impl Handoff {
                 s.notice = "已分享核对过的交互启动命令，没有启动程序。".into();
             }
             Stage::Ready(review) => {
-                let (cancel,rx)=spawn(move|stop|review.apply(stop)).inspect_err(|_|{
+                let (cancel,rx)=spawn(move|stop|{
+                    let files = review.reviewed_files();
+                    review.apply(stop).map(|count| (count, files))
+                }).inspect_err(|_|{
                     s.host.send(self.peer,json!({"type":"acp.apply_diff.denied","session_id":self.owner.to_string(),"thread_id":self.thread,"error":BUSY}));
                 })?;
                 self.stage = Stage::Applying(cancel, rx);
@@ -298,9 +301,9 @@ impl Workspace {
                 };
                 let mut frame = json!({"type":"acp.apply_diff.result","session_id":q.owner.to_string(),"thread_id":q.thread,"ok":result.is_ok()});
                 self.notice = match result {
-                    Ok(count) => {
+                    Ok((count, files)) => {
                         frame["applied_count"] = json!(count);
-                        format!("已应用 {count} 个文件的改动，请核对工作区。")
+                        format!("已应用 {count} 个文件的改动，请核对工作区。\n{files}")
                     }
                     Err(e) => {
                         frame["error"] = json!("未全部完成，请在桌面检查工作区。");
@@ -309,8 +312,13 @@ impl Workspace {
                 };
                 let applied = frame["ok"] == true;
                 self.host.send(q.peer, frame);
-                if let Some(old) = self.host.plugins.previous.as_ref() {
+                if let Some(old) = self.host.plugins.previous.as_ref().filter(|previous| {
+                    previous.session.id == q.owner
+                        && previous.session.peer == q.peer
+                        && previous.session.thread == q.thread
+                }) {
                     let mut event = old.session.frame("acp.session.event", "closed");
+                    event["acp_phase"] = json!(if applied { "completed" } else { "failed" });
                     event["pending_diffs"] = json!([]);
                     event["handback"] = json!(if applied {
                         "已应用桌面核准的改动，请检查本机文件。"

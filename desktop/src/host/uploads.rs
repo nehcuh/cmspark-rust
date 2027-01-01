@@ -102,6 +102,9 @@ enum Source {
 }
 
 pub(crate) struct Parsed {
+    // Each local item retains its exact text length (0 for a picture) and
+    // source fingerprint so removal never needs to open the path again.
+    pub(crate) parts: Vec<(usize, [u8; 32])>,
     pub names: Vec<String>,
     pub text: String,
     pub digest: String,
@@ -491,7 +494,7 @@ fn check(stop: &AtomicBool) -> Result<()> {
 
 // Match Companion's file-chunker.ts estimator exactly, including the UTF-16
 // length for supplementary characters. The byte cap still applies separately.
-fn token_estimate(body: &str) -> usize {
+pub(super) fn token_estimate(body: &str) -> usize {
     body.chars()
         .map(|c| match c {
             '一'..='鿿' | '㐀'..='䶿' => 6,
@@ -621,11 +624,13 @@ fn parse_files<'a>(
     let mut names = vec![];
     let mut text = String::new();
     let mut images = vec![];
+    let mut parts = Vec::new();
     let mut budget = picture::Budget::default();
     let mut context = Context::new(&SHA256);
     context.update(b"cmspark.attachments.v1");
     for input in files {
         check(stop)?;
+        let before = text.len();
         let local = matches!(input, Input::Local(..));
         let (name, mime, data) = input.read()?;
         check(stop)?;
@@ -663,10 +668,22 @@ fn parse_files<'a>(
             text.push_str(&attachment);
             text.push('\n');
         }
+        if local {
+            let mut hash = Context::new(&SHA256);
+            for field in [name.as_bytes(), mime.as_bytes(), data.as_slice()] {
+                hash.update(&(field.len() as u64).to_be_bytes());
+                hash.update(field);
+            }
+            parts.push((
+                text.len() - before,
+                hash.finish().as_ref().try_into().unwrap(),
+            ));
+        }
         names.push(name);
     }
     check(stop)?;
     Ok(Parsed {
+        parts,
         names,
         text,
         digest: hex::encode(context.finish()),

@@ -1,12 +1,45 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import React from "react"
-import { pairingCodeKind, WSClient, type PairingFailureReason } from "../src/background/ws-client"
-import { PairingCode, pairingFailureMessage } from "../src/sidepanel/components/PairingCode"
+import { pairingCodeKind, pairingFailureMessage, WSClient, type PairingFailureReason } from "../src/background/ws-client"
+import { PairingCode, pairingRecovery, needsWorkerReload } from "../src/sidepanel/components/PairingCode"
 import { tokens, workspacePalette } from "../src/sidepanel/ui/tokens"
 
 const legacy = "ab".repeat(32)
 const code = "cmspark-rust-v1." + legacy
+
+test("cross-version recovery separates first pairing, saved native and Companion connections, and unreadable storage", () => {
+  const first = pairingRecovery({ paired: false })
+  assert.equal(first.paired, false)
+  assert.match(first.hint, /配对并复制.*顶部「配对」.*粘贴一次.*配对新扩展/)
+  const saved = pairingRecovery({ paired: true, desktop: "rust", port: 23401 })
+  assert.equal(saved.paired, true)
+  assert.match(saved.hint, /自动恢复.*未开启时点「重连扩展」.*无需重新粘贴/)
+  assert.match(pairingRecovery({ paired: true, desktop: "legacy" }).hint, /启动已配对的旧版桌面端/)
+  for (const response of [undefined, {}, { unavailable: true, paired: false }]) {
+    const unknown = pairingRecovery(response)
+    assert.equal(unknown.paired, null)
+    assert.match(unknown.hint, /重新检查/)
+  }
+  // An extension replaced on disk can be refused before or after WebSocket open.
+  for (const reason of ["unreachable", "handshake_rejected"]) {
+    assert.match(pairingFailureMessage(reason), /更换扩展.*旧版.*先更新桌面端/)
+  }
+  assert.match(pairingFailureMessage("unreachable"), /打开桌面端.*配对并复制.*重连扩展.*重装扩展.*配对新扩展.*更换扩展/)
+  assert.doesNotMatch(pairingFailureMessage("unreachable"), /端口|127\.0\.0\.1/)
+})
+
+test("only a mismatched registration in this extension needs a reload", () => {
+  const saved = (globalThis as any).chrome
+  ;(globalThis as any).chrome = {runtime:{id:"fixture"}}
+  try {
+    const expected = "chrome-extension://fixture/index.new.js"
+    assert.equal(needsWorkerReload(expected, "chrome-extension://fixture/index.old.js"), true)
+    assert.equal(needsWorkerReload(expected, expected), false)
+    assert.equal(needsWorkerReload(expected, "chrome-extension://foreign/index.old.js"), false)
+    assert.equal(needsWorkerReload(expected), false)
+  } finally { (globalThis as any).chrome = saved }
+})
 
 test("the password field uses the same complete native and legacy grammar as the socket probe", () => {
   for (const text of [code, code + ".1024", code + ".23401", code + ".65535"]) assert.equal(pairingCodeKind(text), "native")
@@ -47,19 +80,19 @@ function fixture(place: "banner" | "settings", paired = false) {
     react.useEffect=effect
   }
 }
-test("switching an active connection requires confirmation before replacing the endpoint", () => {
-  const f = fixture("settings", true)
-  try {
-    assert.equal(f.paste(code), false)
-    assert.equal(f.outgoing.length, 0)
-    f.field.value = code
-    f.button.onClick()
-    assert.equal(f.outgoing.length, 1)
-    assert.equal(f.field.value, "")
-  } finally { f.restore() }
-})
-
 for (const place of ["banner","settings"] as const) {
+  test(place + " keeps a saved pairing until the user confirms the switch, even while offline", () => {
+    const f = fixture(place, true)
+    try {
+      assert.equal(f.paste(code), false)
+      assert.equal(f.outgoing.length, 0)
+      f.field.value = code
+      f.button.onClick()
+      assert.equal(f.outgoing.length, 1)
+      assert.equal(f.field.value, "")
+    } finally { f.restore() }
+  })
+
   test(place + " pastes only a complete native code once, never submits a prefix during typing or exposes diagnostics", () => {
     const f=fixture(place)
     try {
@@ -123,8 +156,8 @@ test("Phase 3A: PairingCode maps structured failure reasons clearly without ever
     assert.equal(f.feedback.at(-1), undefined)
 
     const reasons: Array<[PairingFailureReason, string]> = [
-      ["unreachable", "无法连接到桌面端本机端口"],
-      ["handshake_rejected", "撤销并换码"],
+      ["unreachable", "配对新扩展"],
+      ["handshake_rejected", "更换扩展"],
       ["storage_read_error", "读取扩展本地存储失败"],
       ["storage_error", "本地存储写入失败"],
       ["busy", "正在处理配对或重连"],
@@ -140,7 +173,7 @@ test("Phase 3A: PairingCode maps structured failure reasons clearly without ever
       assert.ok(latest.text.includes(expected), `reason=${reason} text=${latest.text}`)
       assert.ok(!latest.text.includes(legacy), "must never echo secret")
     }
-    assert.ok(pairingFailureMessage(undefined).includes("撤销并换码"))
+    assert.ok(pairingFailureMessage(undefined).includes("复制配对码"))
   } finally {
     f.restore()
   }
@@ -174,13 +207,19 @@ test("Phase 3A: WSClient.setSecret distinguishes unreachable, handshake_rejected
     }
   }
   const runtime: { id: string; lastError?: { message: string } } = { id: "ext-test-id" }
+  const previous = { wsSharedSecret: code + ".23402" }
+  let writes = 0
   ;(globalThis as any).WebSocket = ProbeSocket
   ;(globalThis as any).chrome = {
     runtime,
     storage: {
       local: {
-        get(_k: unknown, cb: (r: Record<string, string>) => void) { cb({}) },
-        set(_kv: unknown, cb?: () => void) { cb?.() },
+        get(_k: unknown, cb: (r: Record<string, string>) => void) { cb(previous) },
+        set(kv: object, cb?: () => void) {
+          writes++
+          if (!runtime.lastError) Object.assign(previous, kv)
+          cb?.()
+        },
       },
     },
     alarms: { create() {}, clear() {} },
@@ -207,6 +246,8 @@ test("Phase 3A: WSClient.setSecret distinguishes unreachable, handshake_rejected
     ProbeSocket.last!.open()
     ProbeSocket.last!.close()
     assert.deepEqual(await p3, [false, "handshake_rejected"])
+    assert.equal(writes, 0)
+    assert.deepEqual(await client.pairingStatus(), { paired: true, desktop: "rust", port: 23402 })
 
     // 4. storage_error (legacy auth succeeds, then chrome.storage.local.set fails with runtime.lastError)
     const p4 = new Promise<[boolean, PairingFailureReason | undefined]>(resolve =>
@@ -220,6 +261,8 @@ test("Phase 3A: WSClient.setSecret distinguishes unreachable, handshake_rejected
     sock4.onmessage?.({ data: JSON.stringify({ type: "auth.ok" }) })
     assert.deepEqual(await p4, [false, "storage_error"])
     delete runtime.lastError
+    assert.equal(writes, 1)
+    assert.deepEqual(await client.pairingStatus(), { paired: true, desktop: "rust", port: 23402 })
   } finally {
     ;(globalThis as any).WebSocket = prevWs
     ;(globalThis as any).chrome = prevChrome

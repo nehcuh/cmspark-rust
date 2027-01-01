@@ -50,6 +50,7 @@ function chunkByArgv(execPath, fixedArgs, files) {
 
 const requested = process.argv.slice(2)
 const files = requested.length > 0 ? requested : collectTestFiles(TESTS_DIR)
+if (!requested.length) files.push("scripts/chrome-build.test.mjs")
 if (files.length === 0) {
   console.error(`[extension run-tests] No compiled test files found under ${TESTS_DIR}`)
   process.exit(1)

@@ -1,7 +1,7 @@
 //! Journal only state and locally minted file names. A crashed job is never
 //! replayed. In particular a missing browser acknowledgement cannot imply failure.
 use super::{Connection, Result, Store, db_error, params};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -245,6 +245,16 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
         transcript INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE,
         snapshot TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS native_minutes_drafts (
+        transcript INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE,
+        run INTEGER NOT NULL, binding TEXT NOT NULL,
+        total INTEGER NOT NULL CHECK(total BETWEEN 2 AND 96),
+        verified INTEGER NOT NULL DEFAULT 0 CHECK(verified BETWEEN 0 AND total),
+        sections TEXT NOT NULL DEFAULT '[]'
+      );
+      CREATE TRIGGER IF NOT EXISTS retire_published_minutes_draft
+        AFTER UPDATE OF state ON native_jobs WHEN NEW.kind='Minutes' AND NEW.state='done'
+        BEGIN DELETE FROM native_minutes_drafts WHERE transcript=NEW.parent AND run=NEW.id; END;
       UPDATE native_jobs SET state='interrupted', detail='运行意外中断，请先核对结果。' WHERE state='running';
     ").map_err(db_error)?;
     // Older importers minted plain .webm names for both complete recordings
@@ -262,14 +272,18 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     tx.commit().map_err(db_error)
 }
 
-fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+pub(super) fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     let name: String = row.get(1)?;
     let kind = Kind::parse(&name).ok_or(rusqlite::Error::InvalidQuery)?;
     let date = DateTime::from_timestamp(row.get(3)?, 0)
         .ok_or(rusqlite::Error::InvalidQuery)?
-        .with_timezone(&Local)
-        .format("%m/%d  %H:%M")
-        .to_string();
+        .with_timezone(&Local);
+    let date = if date.year() == Local::now().year() {
+        date.format("%m/%d  %H:%M")
+    } else {
+        date.format("%Y/%m/%d  %H:%M")
+    }
+    .to_string();
     Ok(Job {
         id: row.get(0)?,
         kind,

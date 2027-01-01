@@ -9,6 +9,7 @@
 
 import { useEffect, useState, type CSSProperties } from "react"
 import { useAgentStore } from "../store/agentStore"
+import { taskScope } from "../utils/task-scope"
 import { tokens } from "../ui/tokens"
 import { useContextPanelHostOptional } from "./ContextPanelHost"
 
@@ -88,6 +89,7 @@ export function SceneStatusRow({ secondary = false }: { secondary?: boolean } = 
     if (!state.activeThreadId || !info.packId) return
     chrome.runtime.sendMessage({
       type: "pack.unapply",
+      ...taskScope(state),
       thread_id: state.activeThreadId,
       user_gesture: true,
     })

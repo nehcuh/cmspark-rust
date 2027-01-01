@@ -110,11 +110,12 @@ impl<'a> Session<'a> {
             diagnostic: Default::default(),
             child,
             stdout,
-            buffer: vec![],
-            total: 0,
+            output: Default::default(),
             until: Instant::now() + Duration::from_secs(180),
             stop,
             reaped: false,
+            handshake: None,
+            prompt_activity: None,
         };
         nonblocking(&s.stdout)?;
         nonblocking(&s.stderr)?;

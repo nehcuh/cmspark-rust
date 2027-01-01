@@ -183,10 +183,10 @@ test("NetSecSettingsSection isolates unrelated errors, preserves draft on failur
   const initialListId = sent[0].msg.id
 
   // 1. Enable channel failure clears busy and reports error in role="alert" without fake progress text
-  nextResponse = { ok: false, error: "Companion 未连接" }
+  nextResponse = { ok: false, error: "桌面端未连接" }
   flatten(tree).find(n => n.type === "button" && textOf(n) === "开启").props.onClick()
   tree = render()
-  assert.match(textOf(findAlert(tree)), /Companion 未连接/)
+  assert.match(textOf(findAlert(tree)), /桌面端未连接/)
   assert.doesNotMatch(textOf(tree), /已发送开启请求/)
   assert.equal(flatten(tree).find(n => n.type === "button" && textOf(n) === "开启").props.disabled, false)
 
@@ -455,6 +455,7 @@ test("CodingHandoffSettingsSection isolates unrelated errors, handles timeout un
   const native = { nativeReview: true, acpEnabled: true, acpAgents: [
     { id:"review", display_name:"Review", command:"", enabled:true, source:"config" },
   ] }
+  assert.match(textOf(render({...native,acpAgents:[]})), /设置 → ACP 智能体.*允许扩展查看名称.*保存连接/)
   sent.length = 0
   tree = render(native)
   assert.match(textOf(tree), /桌面已分享的编程助手/)
@@ -462,6 +463,7 @@ test("CodingHandoffSettingsSection isolates unrelated errors, handles timeout un
   flatten(tree).find(n => n.type === "input").props.onChange()
   assert.equal(sent[0].type, "acp.toggle_enabled")
   assert.equal(sent[0].enabled, false)
+  assert.match(textOf(findStatus(render(native))), /待审批.*本次更改/)
   emit({ type:"acp.list", enabled:false, agents:[] })
   assert.equal(listeners.size, 1)
   emit({ type:"acp.list", id:sent[0].id, enabled:false, agents:native.acpAgents })

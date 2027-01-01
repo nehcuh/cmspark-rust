@@ -184,7 +184,7 @@ export function UserEnvSection({ active = true, onFooterSave }: { active?: boole
       return Promise.resolve({ status: "failed", detail: "环境变量正在保存中，请稍候。" })
     }
     if (!connected) {
-      const detail = "未连接到 Companion，环境变量草稿已保留。"
+      const detail = "未连接到桌面端，环境变量草稿已保留。"
       setLocalError(detail)
       return Promise.resolve({ status: "failed", detail })
     }
@@ -207,7 +207,7 @@ export function UserEnvSection({ active = true, onFooterSave }: { active?: boole
             window.clearTimeout(timer)
             pending.current = null
             setBusy(false)
-            const detail = chrome.runtime.lastError?.message || response?.error || "未连接到 Companion，请重试。"
+            const detail = chrome.runtime.lastError?.message || response?.error || "未连接到桌面端，请重试。"
             setLocalError(detail)
             resolve({ status: "failed", detail })
           }
@@ -216,7 +216,7 @@ export function UserEnvSection({ active = true, onFooterSave }: { active?: boole
         window.clearTimeout(timer)
         pending.current = null
         setBusy(false)
-        const detail = "未连接到 Companion，请重试。"
+        const detail = "未连接到桌面端，请重试。"
         setLocalError(detail)
         resolve({ status: "failed", detail })
       }
@@ -326,13 +326,13 @@ export function UserEnvSection({ active = true, onFooterSave }: { active?: boole
             ? "变量加密保存在本机。请到桌面端保存程序连接时按名称复制，更新或删除原变量后请同步更换连接密钥。"
             : state.userEnv?.scope === "storage_only"
               ? "变量加密保存在本机。当前平台还不能将变量绑定到程序连接。"
-              : <>用于 skill 与 shell 命令（如 <code>DATAYES_TOKEN</code>）。仅保存在本机 Companion，</>}
+              : <>用于 skill 与 shell 命令（如 <code>DATAYES_TOKEN</code>）。仅保存在桌面端，</>}
           <b>不会发送给大模型</b>。设置后列表只显示「已配置」，永不回显明文。
         </div>
 
         {!connected && (
           <div style={{ ...helpStyle, color: tokens.danger, marginTop: 8 }}>
-            未连接 Companion，无法管理环境变量。请先配对并启动 Companion。
+            未连接桌面端，无法管理环境变量。请先配对并启动桌面端。
           </div>
         )}
 

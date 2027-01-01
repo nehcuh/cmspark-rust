@@ -155,7 +155,7 @@ impl Workspace {
         {
             return;
         }
-        self.host.web_draft = None;
+        self.clear_page_review();
         self.notice.clear();
         self.scan_applications(self.id(), None, self.input.clone(), w, cx);
     }

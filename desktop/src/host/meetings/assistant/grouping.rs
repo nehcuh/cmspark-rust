@@ -178,6 +178,8 @@ impl Workspace {
                 neural,
                 ..Grouping::new()
             });
+            let peer = p.peer;
+            self.send_asr_state(peer);
             self.notice.clear();
         } else {
             self.notice = "请在当前转写开始前允许临时声学分组。".into();

@@ -3,6 +3,7 @@
 // user toggle per-thread enable mode (auto/all/manual) plus open the add/edit form.
 
 import { useState } from "react"
+import { taskSelection } from "../utils/task-scope"
 import { useAgentStore } from "../store/agentStore"
 import type { McpServerMeta, McpSelectionMode } from "../types"
 import { tokens } from "../ui/tokens"
@@ -54,8 +55,7 @@ export function McpPanel() {
     dispatch({ type: "SET_MCP_SELECTION_MODE", mode })
     if (state.activeThreadId) {
       chrome.runtime.sendMessage({
-        type: "thread.update",
-        threadId: state.activeThreadId,
+        ...taskSelection(state),
         updates: { mcp_selection_mode: mode },
       })
     }
@@ -89,8 +89,7 @@ export function McpPanel() {
     dispatch({ type: "TOGGLE_MCP_SERVER", serverName: name })
     if (state.activeThreadId) {
       chrome.runtime.sendMessage({
-        type: "thread.update",
-        threadId: state.activeThreadId,
+        ...taskSelection(state),
         updates: { active_mcp_server_ids: next },
       })
     }

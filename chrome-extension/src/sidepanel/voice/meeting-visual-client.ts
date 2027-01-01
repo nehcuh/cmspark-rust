@@ -98,8 +98,8 @@ export function visualRequest<T>(meetingId: string, action: string, reply: strin
       }
       chrome.runtime.onMessage.addListener(listener)
       void chrome.runtime.sendMessage(message).then(ack => {
-        if (ack?.ok === false || ack?.sent === false) finish("未能发送，请检查 Companion 连接。")
-      }, () => finish("Companion 连接已中断。"))
-    } catch { finish("Companion 连接不可用。") }
+        if (ack?.ok === false || ack?.sent === false) finish("未能发送，请检查桌面端连接。")
+      }, () => finish("桌面端连接已中断。"))
+    } catch { finish("桌面端连接不可用。") }
   })
 }

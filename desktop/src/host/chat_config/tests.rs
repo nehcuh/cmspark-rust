@@ -62,11 +62,14 @@ fn paired_chat_handoff_preserves_drafts_and_requires_desktop_actions(cx: &mut Te
         assert!(w.try_find("task-models").is_none());
         w.click("extension-select-provider", cx);
         w.render_frame(cx);
+        app.update(cx, |s, cx| {
+            s.handle_host(peer, json!({"type":"config.get","id":"draft"}), w, cx)
+        });
         assert_eq!(
             read(&mut socket)["config"]["native_chat"]["protocol"],
-            "responses"
+            "local"
         );
-        assert_eq!(app.read(cx).connection_state.provider, Provider::Responses);
+        assert_eq!(app.read(cx).form_provider(), Provider::Responses);
         assert_eq!(w.find("models").disabled(), Some(true));
         app.update(cx, |s, cx| {
             assert!(s.key.read(cx).value().is_empty());
@@ -77,7 +80,7 @@ fn paired_chat_handoff_preserves_drafts_and_requires_desktop_actions(cx: &mut Te
         w.render_frame(cx);
         w.click("authorize-model", cx);
         w.render_frame(cx);
-        assert!(app.read(cx).approved(cx));
+        assert!(app.read(cx).form_approved(cx));
         assert_ne!(w.find("models").disabled(), Some(true));
         if !w.find("save").visible() {
             let delta = px(280.) - w.find("save").bounds().top();
@@ -183,8 +186,12 @@ fn all_remote_protocols_share_the_approved_endpoint_without_changing_local_defau
                 ("gemini",Provider::Gemini),
             ] {
                 let model = format!("model-{protocol}");
+                let previous = s.chosen.clone();
                 s.select_provider(provider, w, cx);
-                assert_eq!(read(&mut socket)["config"]["native_chat"]["ready"], false);
+                s.handle_host(peer, json!({"type":"config.get","id":"read-active"}), w, cx);
+                let during = read(&mut socket);
+                assert_eq!(during["id"], "read-active");
+                assert_eq!(during["config"]["native_chat"]["model_name"], previous);
                 s.key.update(cx, |k,cx| k.set_value("fixture-secret", w, cx));
                 s.model.update(cx, |m,cx| m.set_value(model.clone(), w, cx));
                 s.toggle_approval(w, cx);

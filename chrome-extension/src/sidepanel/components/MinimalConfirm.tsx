@@ -9,6 +9,8 @@ import { composerFocusTarget, isVisibleFocusTarget } from "../navigation/focus-r
 import { tokens, riskColorDark, riskLabel } from "../ui/tokens"
 import { canOfferThreadTrust, canOfferComputerSessionTrust } from "../utils/apps-utils"
 import { resolveStopTargetId } from "../utils/thread-busy"
+import { browserReviewLabel } from "../../shared/browser-inline-review"
+import { BrowserInlineReview } from "./BrowserInlineReview"
 
 /** Darker red ink for compact confirm on soft dangerSurface (~WCAG AA at 11px). */
 const COMPACT_DANGER_INK = "#b91c1c"
@@ -133,7 +135,7 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
   // A newer head increments the generation and the stale cleanup does not steal
   // focus back. Mounting with an empty queue must not focus the composer.
   useEffect(() => {
-    if (!request || request.browser_task_window) return
+    if (!request || request.browser_task_window || request.browser_inline_review) return
     const generation = ++focusGeneration.current
     const previous = document.activeElement
     if (
@@ -157,7 +159,7 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
 
   // R2: Escape → deny current head
   useEffect(() => {
-    if (!request || request.cockpit_only) return
+    if (!request || request.cockpit_only || request.browser_inline_review) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault()
@@ -169,6 +171,9 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
   }, [request?.confirmation_id, respond])
 
   if (!request) return null
+  if (browserReviewLabel(request)) return (
+    <BrowserInlineReview key={request.confirmation_id + request.nonce_challenge} request={request} />
+  )
   if (request.cockpit_only) return (
     <div role="status" data-minimal-confirm="" style={{display:"flex", gap:8, alignItems:"center", padding:"6px 10px"}}>
       <span style={{flex:1, minWidth:0, fontSize:12, color:tokens.text, overflowWrap:"anywhere"}}>{request.browser_task_window ? "任务窗口等你核对" : request.tool_name+" 等待核对"}</span>
@@ -404,7 +409,7 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
           <span>
             <strong>本线程内自动批准同类（{familyLabel}）</strong>
             <span style={{ color: tokens.darkMuted, display: "block" }}>
-              仍受白名单/任务授权约束；30 分钟无人工批准或最长 8 小时或 Companion 重启后失效。默认不勾选。
+              仍受白名单/任务授权约束；30 分钟无人工批准或最长 8 小时或桌面端重启后失效。默认不勾选。
             </span>
           </span>
         </label>

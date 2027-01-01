@@ -18,17 +18,27 @@ impl Overlay {
             || !self.owns(cx)
             || self.input_busy()
             || self.projects.is_some()
-            || self.has_files(cx)
+            || self.input.read(cx).is_composing()
         {
             return;
         }
-        // When starting a new chat with an empty draft, explicitly clear the
-        // GPUI editor undo stack via `set_value("")` before `reset()` may clear
-        // `draft_taints` so Ctrl+Z cannot restore deleted private text (R3-P0-01).
-        if self.input.read(cx).value().is_empty() {
-            self.input.update(cx, |i, cx| i.set_value("", w, cx));
+        let Some(owner) = self.workspace.upgrade() else {
+            return;
+        };
+        let current = self.input.read(cx).value().to_string();
+        match owner.update(cx, |app, _| {
+            if app.studio.quick.draft != current {
+                app.studio.quick.edit_draft(current);
+            }
+            app.switch_quick("", None)
+        }) {
+            Ok(draft) => self.input.update(cx, |i, cx| i.set_value(draft, w, cx)),
+            Err(error) => {
+                self.error = error;
+                cx.notify();
+                return;
+            }
         }
-        let _ = self.workspace.update(cx, |app, _| app.studio.quick.reset());
         self.reset_agent();
         self.thread.clear();
         self.error.clear();
@@ -46,6 +56,11 @@ impl Overlay {
     ) -> Div {
         let locked = self.waiting || self.input_busy() || self.projects.is_some();
         let t = cx.theme();
+        let has_other_draft = self.quick
+            && self
+                .workspace
+                .upgrade()
+                .is_some_and(|owner| owner.read(cx).studio.quick.parked(""));
         h_flex()
             .flex_none()
             .gap_2()
@@ -73,17 +88,26 @@ impl Overlay {
                     })
                     .child(title),
             )
-            .when(self.quick && !self.thread.is_empty(), |v| {
-                v.child(
-                    Button::new("quick-new")
-                        .small()
-                        .ghost()
-                        .icon(icon("square-pen"))
-                        .label("新对话")
-                        .disabled(locked || running || self.has_files(cx))
-                        .on_click(cx.listener(|s, _, w, cx| s.new_chat(w, cx))),
-                )
-            })
+            .when(
+                self.quick && (!self.thread.is_empty() || has_other_draft),
+                |v| {
+                    v.child(
+                        Button::new("quick-new")
+                            .small()
+                            .ghost()
+                            .icon(icon("square-pen"))
+                            .label(if self.thread.is_empty() {
+                                "切换草稿"
+                            } else if has_other_draft {
+                                "回到草稿"
+                            } else {
+                                "新对话"
+                            })
+                            .disabled(locked || running || self.input.read(cx).is_composing())
+                            .on_click(cx.listener(|s, _, w, cx| s.new_chat(w, cx))),
+                    )
+                },
+            )
             .child(
                 Button::new("quick-expand")
                     .small()
@@ -91,7 +115,7 @@ impl Overlay {
                     .icon(icon("external-link"))
                     .accessibility_label("在主窗口继续")
                     .tooltip("在主窗口继续这段对话")
-                    .disabled(locked)
+                    .disabled(locked || self.input.read(cx).is_composing())
                     .on_click(cx.listener(|s, _, w, cx| s.expand_into_main(w, cx))),
             )
             .child(
@@ -115,12 +139,18 @@ impl Overlay {
             )
     }
 
-    fn send_button(&self, running: bool, cx: &Context<Self>) -> Button {
-        Button::new("overlay-send")
+    fn send_button(&self, running: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let ticket = self.running_ticket(cx);
+        let key = gpui_kit::hash(&(&self.thread, ticket));
+        let button = Button::new("overlay-send")
             .primary()
             .rounded(px(10.))
             .disabled(
-                self.waiting || !self.owns(cx) || self.projects.is_some() || self.input_busy(),
+                self.waiting
+                    || !self.owns(cx)
+                    || self.projects.is_some()
+                    || self.input_busy()
+                    || (!running && self.input.read(cx).is_composing()),
             )
             .when_else(
                 self.quick,
@@ -142,11 +172,17 @@ impl Overlay {
             .on_click(cx.listener(move |s, _, w, cx| {
                 if s.quick && running {
                     // Drain Enter queued for the running turn before stopping it.
-                    cx.defer_in(w, |s, w, cx| s.submit(true, None, w, cx));
-                } else {
+                    cx.defer_in(w, move |s, w, cx| {
+                        if ticket.is_some() && s.running_ticket(cx) == ticket {
+                            s.submit(true, None, w, cx);
+                        }
+                    });
+                } else if s.running_ticket(cx) == ticket {
                     s.submit(running, None, w, cx);
                 }
-            }))
+            }));
+        // Do not transfer the pressed state from Stop to Send or the next turn.
+        div().id(("overlay-action", key as usize)).child(button)
     }
 
     fn actions(&self, running: bool, width: Pixels, cx: &Context<Self>) -> Div {
@@ -294,6 +330,10 @@ impl Overlay {
                     .child(self.send_button(running, cx)),
             );
         }
+        let recovery_hint = self
+            .workspace
+            .upgrade()
+            .and_then(|owner| owner.read(cx).studio.quick.recovery_hint());
         let files = self.workspace.upgrade().and_then(|owner| {
             owner
                 .read(cx)
@@ -301,7 +341,7 @@ impl Overlay {
                 .quick
                 .files
                 .as_ref()
-                .map(|batch| (batch.names.len(), batch.names.join("、")))
+                .map(|batch| (batch.selection, batch.names.clone()))
         });
         let locked = self.waiting || self.input_busy() || self.projects.is_some();
         let dark = t.is_dark();
@@ -327,6 +367,17 @@ impl Overlay {
                     .border_color(crate::ui::border_control(dark))
                     .rounded(px(20.))
                     .bg(t.background)
+                    .when_some(recovery_hint, |v, hint| {
+                        v.child(
+                            div()
+                                .id("quick-draft-restored")
+                                .test_support()
+                                .px_2()
+                                .text_size(px(12.))
+                                .text_color(t.primary)
+                                .child(hint),
+                        )
+                    })
                     .when(self.import.is_some(), |v| {
                         v.child(
                             div()
@@ -336,43 +387,85 @@ impl Overlay {
                                 .child("正在读取附件…"),
                         )
                     })
-                    .when_some(files, |v, (count, names)| {
-                        let list = names.clone();
-                        v.child(
+                    .when(
+                        self.workspace
+                            .upgrade()
+                            .is_some_and(|o| o.read(cx).studio.quick.has_missing()),
+                        |v| {
+                            v.child(
+                                Button::new("quick-without-files")
+                                    .small()
+                                    .ghost()
+                                    .label("不再附上这些文件")
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        if s.owns(cx) {
+                                            let _ = s.workspace.update(cx, |a, cx| {
+                                                a.studio.quick.dismiss_missing();
+                                                a.checkpoint_mini_later(cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
+                    .when_some(files, |v, (version, names)| {
+                        let mut tray = v_flex()
+                            .id("quick-file-names")
+                            .max_h(px(96.))
+                            .overflow_y_scroll();
+                        for (index, name) in names.into_iter().enumerate() {
+                            let text = format!("移除 {name}");
+                            tray = tray.child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_none()
+                                    .px_1()
+                                    .child(icon("paperclip"))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .child(name),
+                                    )
+                                    .child(
+                                        Button::new(("quick-remove", index))
+                                            .small()
+                                            .ghost()
+                                            .icon(icon("x"))
+                                            .accessibility_label(text.clone())
+                                            .tooltip(text)
+                                            .disabled(locked || running)
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.remove_file(version, index, cx)
+                                            })),
+                                    ),
+                            );
+                        }
+                        v.child(tray).child(
                             h_flex()
-                                .rounded(px(8.))
-                                .bg(t.muted)
-                                .pl_2()
-                                .gap_2()
-                                .child(icon("paperclip").text_color(t.primary))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(t.primary)
-                                        .child(format!("{count} 份 · 本轮仅对话")),
-                                )
-                                .child(
-                                    div()
-                                        .id("quick-file-names")
-                                        .tooltip(move |w, cx| {
-                                            component::tooltip::Tooltip::new(list.clone())
-                                                .build(w, cx)
-                                        })
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .child(names),
-                                )
+                                .justify_between()
+                                .child(div().text_size(px(12.)).child("附件仅限本轮对话"))
                                 .child(
                                     Button::new("quick-clear-files")
-                                        .small()
                                         .ghost()
-                                        .icon(icon("x"))
-                                        .tooltip("移除本轮全部附件")
-                                        .accessibility_label("移除全部附件")
-                                        .disabled(self.waiting || self.input_busy())
-                                        .on_click(cx.listener(|s, _, _, cx| s.clear_files(cx))),
+                                        .small()
+                                        .label("全部移除")
+                                        .disabled(locked || running)
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            if s.workspace.upgrade().is_some_and(|o| {
+                                                o.read(cx)
+                                                    .studio
+                                                    .quick
+                                                    .files
+                                                    .as_ref()
+                                                    .is_some_and(|f| f.selection == version)
+                                            }) {
+                                                s.clear_files(cx)
+                                            }
+                                        })),
                                 ),
                         )
                     })

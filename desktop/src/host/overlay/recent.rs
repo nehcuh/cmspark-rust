@@ -30,6 +30,11 @@ impl Workspace {
         {
             return Err("主窗口有草稿".into());
         }
+        if db.host_id(thread, false).is_ok_and(|id| {
+            self.studio.edits.files.contains_key(&id) || self.studio.edits.missing.contains_key(&id)
+        }) {
+            return Err("主窗口有待发附件".into());
+        }
         db.quick_target(thread)
     }
 }
@@ -135,7 +140,7 @@ impl Overlay {
             || self.projects.is_some()
             || self.running(cx)
             || !self.owns(cx)
-            || !self.input.read(cx).value().is_empty()
+            || self.input.read(cx).is_composing()
             || self.recent_page != choice.page
             || self.recent_filter.read(cx).value().as_str() != choice.query
         {
@@ -145,22 +150,35 @@ impl Overlay {
             return;
         };
         let app = owner.read(cx);
-        if app.studio.quick.thread != self.thread
-            || !app.studio.quick.draft.is_empty()
-            || app.studio.quick.files.is_some()
-            || !choice.current(app, cx)
-        {
+        if app.studio.quick.thread != self.thread || !choice.current(app, cx) {
             self.error = "对话已变化，请重新选择。".into();
             cx.notify();
             return;
         }
         match &choice.target {
             QuickTarget::Chat(expected) => {
-                owner.update(cx, |s, _| {
-                    s.studio
-                        .quick
-                        .resume(choice.row.thread.clone(), expected.clone())
+                if self.thread == choice.row.thread {
+                    self.back(w, cx);
+                    return;
+                }
+                let current = self.input.read(cx).value().to_string();
+                let result = owner.update(cx, |s, _| {
+                    // Change events may still be queued behind a click. Snapshot
+                    // the actual committed editor text before changing owners.
+                    if s.studio.quick.draft != current {
+                        s.studio.quick.edit_draft(current);
+                    }
+                    s.switch_quick(&choice.row.thread, Some(expected.clone()))
                 });
+                let draft = match result {
+                    Ok(draft) => draft,
+                    Err(error) => {
+                        self.error = error;
+                        cx.notify();
+                        return;
+                    }
+                };
+                self.input.update(cx, |i, cx| i.set_value(draft, w, cx));
                 self.reset_agent();
                 self.thread.clone_from(&choice.row.thread);
                 self.last_size = 0;
@@ -313,7 +331,7 @@ impl Overlay {
             .enumerate()
         {
             let current = row.thread == self.thread;
-            let enabled = !draft && !busy && tail.is_ok();
+            let enabled = !busy && !self.input.read(cx).is_composing() && tail.is_ok();
             let reason = match &tail {
                 Err(e) => e.as_str(),
                 Ok(QuickTarget::Workspace(reason)) => *reason,
@@ -321,6 +339,9 @@ impl Overlay {
             };
             let title = row.title.split_whitespace().collect::<Vec<_>>().join(" ");
             let mut subtitle = timestamp(row.updated);
+            if app.is_some_and(|s| s.studio.quick.parked(&row.thread)) {
+                subtitle = format!("有草稿 · {subtitle}");
+            }
             if !reason.is_empty() {
                 subtitle = format!("{reason}  ·  {subtitle}");
             }
@@ -414,7 +435,7 @@ impl Overlay {
         let note = if !split && !self.error.is_empty() {
             self.error.clone()
         } else if draft {
-            "请先处理未发送的草稿或附件，再切换对话。".into()
+            "切换时按对话保留草稿和附件，不会发送。".into()
         } else if busy {
             "当前操作结束后可切换对话。".into()
         } else {

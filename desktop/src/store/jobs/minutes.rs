@@ -4,6 +4,7 @@ use super::{Job, Kind, Result, Store, db_error, params};
 use crate::runtime::MinutesContext;
 use rusqlite::OptionalExtension;
 use std::collections::HashSet;
+mod drafts;
 
 const DEFAULT_TEMPLATE: &str = "native.minutes.template.1";
 const INVALID: &str = "无法读取这份纪要资料，请重新选择。";

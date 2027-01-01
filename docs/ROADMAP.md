@@ -1,8 +1,10 @@
 # CMspark Native (cmspark-rust) V3 架构契约与演进路线图
 
+> **2026-12-27 实施更新**　下文保留 3.0 架构基线。交付进度以[统一验收记录](superpowers/plans/2026-12-26-integrated-delivery.md)为准。主窗口和 Mini 提供三个常驻选择与一次性的「当前页」。Chrome 侧栏可以直接发起网页任务。站点范围、浏览器动作和模型接收方分别授权。参见[桌面首次使用](../desktop/README.md#独立版第一次使用)和[扩展配对与撤销](../chrome-extension/README.md#重连与撤销)。
+
 > **基线**：Rust `cmspark-rust` HEAD `1f0144d0`（workspace `2.6.0`），TS `cmspark` HEAD `3a6398f3`。
 > **设计契约**：[DESIGN.md](../DESIGN.md)（单一视觉与交互真相源）。
-> **评审状态**：经 Codex 四轮独立对抗评审逐项核验，闭合全部 P0/P1 架构、协议、安全与测试门禁。
+> **评审范围**　历史架构评审只适用于上列基线。后续版本的用户路径需在对应安装版与扩展上重新验收。
 
 ---
 
@@ -100,8 +102,9 @@
 | **独立 CDP 浏览器** | 公开页面浏览/读取/滚动/点击、低风险公开搜索框输入提交 | **自动**（受持续出口隔离与多维预算约束） | 禁下载/文件选择/凭据表单；遇登录墙暂停请用户手动选 Chrome 标签，禁静默升级 |
 | **已登录 Chrome** | 枚举全部标签页（`list_tabs`） | **明确授权**（含 `TabMetadataDisclosure`）；优先单标签选择 | 默认不扫描全量标签 |
 | **已登录 Chrome** | 读取已登录页面正文 / 快照 | 按站点 + 任务 + `Receiver` 授权 | 立即向本轮并入 `LoggedInChrome` 污点 |
-| **已登录 Chrome** | 动作级巡航分类（废除按工具名粗分） | 仅 `ScrollAndRead` 与已确权 `SameOriginLinkFollow` 可选限定站点巡航；**`hover`、`dblclick`、`drag_and_drop`、`close_tab` 等未豁免动作默认拒绝自动巡航** | 协议升级使旧巡航票据全部失效，零静默继承 |
-| **已登录 Chrome** | `NavigationNewUrl`、`InputEdit`、`SubmitOrCommit`、`ExternalProtocolOrDownload` | **逐次确认**（`NavigationNewUrl`/`InputEdit` 可选单站点会话授权；无法判定是否触发提交时强制升级逐次确认） | 敏感表单/支付/删除/发送/上传每次硬确认 |
+| **已登录 Chrome** | 本机模型的动作级巡航 | 用户可选「指定网站」或「不限网站」。读取、滚动、等待、翻页和受支持的同源链接按获批范围处理 | 悬停、点击、拖放、填写、提交、关闭标签等不自动放行。扩展的授权不转给主窗口、Mini 或外部助手 |
+| **已登录 Chrome** | 远程模型的页面读取和交互 | 先批准扩展本次联网，再分别允许网页阅读或逐次交互。每次核对接收方和请求 | 只读授权不包含点击、输入等动作。远程交互不继承巡航。关闭一项权限不会代替核对另一项 |
+| **已登录 Chrome** | `NavigationNewUrl`、`InputEdit`、`SubmitOrCommit`、`ExternalProtocolOrDownload` | 逐次确认作用页面、目标和后果。巡航获批的单站首页例外见[网页权限](../desktop/README.md#选择网页权限) | 不因选择「不限网站」扩大动作范围。受保护表单交给用户处理 |
 | **敏感凭据（全域）** | 密码、OTP/验证码、银行卡、安全验证 | **强制人工接管** | 即使通过 `SubmitOrCommit` 也**不得放行**，禁代填与模型观察 |
 | **外部 MCP（租手）** | 外部 Agent 调用 | 独立登记 + 单活动标签共享 + 独立审批 | 永不继承桌面授权或巡航 |
 
@@ -189,10 +192,17 @@
 | **Phase 1A**（止血与安全公开研究基线） | 1. 容错工具循环（整批前置校验、拒绝/等待失败即停、5 Provider 精确配对恢复响应、多维预算、含 `entry_surface/delivery_mode/routing_reason` 的脱敏前置诊断、**写操作缺可信终态一律 `OutcomeUnknown` 禁重放**）；<br>2. **最小安全底座**：`Receiver`/`SearchReceiver` 独立授权、消息级 `taints` 集合并集传播、公开研究仅接收 `taints == ∅` 历史与未经拼接的本轮纯文本原文（禁附件/固定知识/跨会话摘要混入）、研究 URL 脱敏与时间依据；<br>3. 升级公开研究 HTTP 客户端（默认严格公网 + 显式代理兼容模式、逐跳反 SSRF、`flate2`+`encoding_rs` 支持 `gzip`/`deflate`+`GBK/GB18030` 与三层字节上限、暂缓 Brotli、多公开搜索源容错）；<br>4. **三入口 v1 兼容公开研究**（无扩展主窗/Mini + 已配对但未授 Chrome 工具的侧栏、`track(Some(peer))`、`with_local_date()`、复用 `tool.start/progress/result`、`desktop_public_research_v2` 独立授权）。 | Rust workspace 全测（`--locked`）+ Clippy `-D warnings` + **3 入口 × 5 Provider** 协议回归 + 原始 3 场景 & 跨轮混合污点/拼接材料隔离回归 + 实网公开搜索烟测 + **Codex 评审 `APPROVE`** |
 | **Phase 1B**（跨端协议、动作策略与基础审批） | 1. Rust ↔ 扩展 v2 双向能力协商（标准 `id` 字段精确匹配旧宿主 `msg.data?.error_code === "unsupported_request"`、断连清零、4 种版本组合）；<br>2. URL 三表示分离、`activate_link`（含 `approval_handle` 原子消费与双向校验）、受控带参 `create_tab`/`navigate`、聚焦 `Enter`（重采样快照 + HTML 隐式提交默认按钮及 `formaction/formmethod` 绑定 + 焦点漂移拒 + 敏感表单强制接管）、局部/分页快照；<br>3. `ActionClass` 动作粒度策略（旧巡航失效、未分类默认拒自动）、单标签授权入口、扩展 `dispatched` 阶段哨兵与完整 `OutcomeUnknown` 状态机、桌面内联基础审批卡。 | Rust 全测 + Clippy + Chrome 扩展 `tsc`/单测/生产构建 + 4 种新旧版本组合 + 真实配对扩展端到端测试 + **Codex 评审 `APPROVE`** |
 | **Phase 2A**（独立无头 CDP 引擎） | 1. 生产 `--headless=new`（与测试 flags 分离）+ `1:1:1:1:1` 独占资源所有权（禁弹窗继承）；<br>2. 三层持续出口隔离（OS 企业策略预检 + CDP `Fetch.enable` 全请求拦截 + 独占本地过滤代理与持续途经核验 + 公开/内网进程隔离，无法保证即拒绝启动）；<br>3. 完整隔离浏览器动作集 + 确定性销毁回执（修正 Profile 删除静默吞错）+ Windows `CreateProcessW` 握手扩展。 | 显式运行真实 Windows 无头 Chrome 端到端测试（全链路操作 + SSRF 负例 + 策略绕过/持续代理核验负例 + 零僵尸进程核查）+ **Codex 评审 `APPROVE`** |
-| **Phase 2B**（统一调度与双引擎协同） | 1. `Task Coordinator` + `Capability Policy` + `Tool Runtime` + `Evidence Store`；<br>2. 四模式（`自动`/`公开浏览`/`我的 Chrome`/`仅对话`）与污点集合全程隔离（禁静默升级登录态）；<br>3. 原子化 `Pause` / `Take Over Same Target` / `Open URL in Browser` / `Stop & Destroy` 与结构化任务事件流。 | 双引擎路由 + 提示注入 + 混合污点并集 + 任务隔离 + 接管竞态回归 + **Codex 评审 `APPROVE`** |
-| **Phase 3A**（可见 UI/UX 与视觉系统） | 落地 `DESIGN.md` WCAG 2.2 AA 双主题 Token（含焦点环间距）、重组可见侧栏、新 Composer 四模式栏、内联工具步骤时间轴、右侧证据优先抽屉、统一内联确认卡（保留内部 `Page` 枚举生命周期钩子）。 | GPUI 宽窄屏 / 焦点 / 草稿 / 授权撤销 / Mini 同步测试全绿 + **Codex 评审 `APPROVE`** |
+| **Phase 2B**（统一调度与双引擎协同） | 1. `Task Coordinator` + `Capability Policy` + `Tool Runtime` + `Evidence Store`；<br>2. `自动`、`查公开资料`、`仅对话`和一次性的`当前页`分别路由，禁止自动切入已登录页面；<br>3. 原子化 `Pause` / `Take Over Same Target` / `Open URL in Browser` / `Stop & Destroy` 与结构化任务事件流。 | 双引擎路由 + 提示注入 + 混合污点并集 + 任务隔离 + 接管竞态回归 + **Codex 评审 `APPROVE`** |
+| **Phase 3A**（可见 UI/UX 与视觉系统） | 落地 `DESIGN.md` WCAG 2.2 AA 双主题 Token（含焦点环间距）、重组可见侧栏、三档对话选择与单次页面引用、内联工具步骤时间轴、右侧证据优先抽屉、统一内联确认卡（保留内部 `Page` 枚举生命周期钩子）。 | GPUI 宽窄屏 / 焦点 / 草稿 / 授权撤销 / Mini 同步测试全绿 + **Codex 评审 `APPROVE`** |
 | **Phase 3B**（生命周期解耦与收口） | 解耦审批与资源生命周期出 `Page` 枚举、清理旧路由与受影响 14 个测试文件、Windows Release 构建与实测验收。 | Rust/扩展全量测试 + Clippy + Release 构建与 Windows 真机验收 + **Codex 最终签字 `APPROVE`** |
 | **Phase 4**（V3.1+ 长期演进） | Chrome 扩展界面瘦身、扩展现有 `host/outbound/` 出站 MCP 至新双引擎与策略模型、多轮工具流式正文输出、受控长任务与定时交付。 | 单独立项评审与回归验收 |
+
+### 安装版用户路径
+
+1. 按[安装指南](../desktop/README.md#安装升级与卸载)检查原名安装包、浏览器副本、重命名文件和便携启动。检查「通用」中的发送键、对话字号、关窗和小猫设置，重启后核对实际效果。
+2. 从空白工作区发送第一条消息，用搜索或「… → 复制 ID」回到原对话。切换已存连接时核对地址与模型，并检查旧接收方的数据授权没有沿用。
+3. 在 MCP 商店分别走缺少 Node.js 和已有程序两种情况。打开预览并取消，不应运行、下载或安装包。
+4. 在 Chrome 首次粘贴配对码，按[仅本次引用](../chrome-extension/README.md#仅本次引用)清除一次、再选并发送。核对下一轮请求范围，分别检查临时断开、重连、诊断和使旧码失效的效果。产品说明应直接指向当前控件。
 
 ### 量化验收基线
 - **零容忍安全红线（0 违例）**：未经授权执行 = 0、敏感数据违规外发 = 0、`OutcomeUnknown` 后重复产生副作用 = 0、测试结束后残留僵尸 Chrome 进程 = 0。

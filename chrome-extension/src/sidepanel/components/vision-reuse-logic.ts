@@ -37,10 +37,10 @@ export const VISION_COPY = {
   collapseAdvanced: "收起高级配置",
   overwriteConfirm:
     "当前视觉配置与默认不同。使用主模型将覆盖 Base URL / Model；" +
-    "Key 仅在视觉 Key 未配置/占位时由 Companion 继承主 Key（已有专用视觉 Key 不会被覆盖）。确定？",
+    "Key 仅在视觉 Key 未配置/占位时由桌面端继承主 Key（已有专用视觉 Key 不会被覆盖）。确定？",
   needsKeyPaste:
-    "主模型 API Key 未在界面显示（仅 Companion 已保存或为掩码）。已写入 URL/Model；" +
-    "保存时 Companion 会在端点匹配且视觉 Key 占位时继承主 Key。",
+    "主模型 API Key 未在界面显示（仅桌面端已保存或为掩码）。已写入 URL/Model；" +
+    "保存时桌面端会在端点匹配且视觉 Key 占位时继承主 Key。",
   postReuseTestHint: "保存后可通过「测试模型连接」验证图片输入。",
   fallbackPassthrough:
     "视觉轨会把截断 base64 塞进说明；只有主模型走原生看图时才能看见像素",

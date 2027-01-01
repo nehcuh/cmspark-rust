@@ -6,13 +6,14 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Profiles {
     pub(super) selected: Option<Profile>,
-    rows: Vec<Profile>,
+    pub(super) rows: Vec<Profile>,
     editor: Option<Editor>,
     removing: Option<uuid::Uuid>,
     saving: bool,
 }
 
 struct Editor {
+    update: bool,
     require_key: bool,
     target: Target,
     description: String,
@@ -47,10 +48,14 @@ impl Tools {
     }
 
     pub(crate) fn cancel(&mut self) {
+        self.access.reset();
         self.picker = None;
+        self.setup = None;
+        self.reconnect = None;
+        self.chooser = None;
         self.hub = None;
-        self.npm_hint = None;
         self.pending = None;
+        self.agent.cancel_review();
         #[cfg(target_os = "macos")]
         {
             self.terminal = None;
@@ -81,7 +86,7 @@ impl Tools {
                 agent: mode == Mode::Agent,
                 program: self.program.clone().ok_or("请先选择程序")?,
                 root: self.directory.clone().ok_or("请先选择工作目录")?,
-                args: self.arguments.read(cx).value().to_string(),
+                args: self.launch_arguments(cx)?,
             }),
         }
     }
@@ -93,6 +98,7 @@ impl Tools {
         cx: &mut Context<Workspace>,
     ) {
         self.cancel();
+        self.npm = None;
         self.program = None;
         self.directory = None;
         self.http = entry.as_ref().is_some_and(Profile::http);
@@ -111,12 +117,19 @@ impl Tools {
         for input in [&self.endpoint, &self.arguments] {
             input.update(cx, |v, cx| v.set_value("", w, cx));
         }
+        if self.profiles.selected != entry {
+            self.agent.transcript.clear_carry();
+        }
+        if let Some(profile) = entry.as_ref().filter(|p| p.mode() == Mode::Agent) {
+            self.agent.recipient = Some(profile.clone());
+        }
+        self.access.bind(entry.as_ref());
         self.profiles.selected = entry;
         cx.notify();
     }
 }
 
-fn diff_preview(summary: &str, dark: bool) -> gpui_kit::StyledText {
+pub(super) fn diff_preview(summary: &str, dark: bool) -> gpui_kit::StyledText {
     use gpui_kit::{HighlightStyle, StyledText, rgb};
     let mut offset = 0;
     let colors = summary.split_inclusive('\n').filter_map(|line| {
@@ -142,20 +155,23 @@ fn diff_preview(summary: &str, dark: bool) -> gpui_kit::StyledText {
 impl Workspace {
     pub(super) fn plugin_card(&self, cx: &Context<Self>) -> Option<Div> {
         let (id, summary, ready, run) = self.plugin_review()?;
+        let agent = self.plugin_agent_summary();
+        let details = self.studio.tools.expanded_request == Some(id);
+        let summary = agent.filter(|_| !details).unwrap_or(summary);
         let diff = self.shows_diff();
         let (title, approve, deny, description) = self.handoff_review().or_else(||self.report_review()).or_else(||self.mcp_review()).or_else(||self.workspace_read_review()).unwrap_or(if run {
-            ("Chrome 请求运行 ACP","仅运行这次","拒绝","本次只批准一轮。程序拥有当前账户权限，可能访问其他目录或联网。反向文件和终端请求会被拒绝，输出只在桌面显示。")
+            ("Chrome 请求运行 ACP","仅运行这次","拒绝","仅批准本轮。读取指定文件的请求需在桌面另行核对，写入和终端请求会被拒绝。程序本身仍可访问其他目录或联网。结果正文只在桌面显示。")
         } else {
             ("Chrome 请求更改工具设置","批准更改","拒绝","请核对连接和启动参数。本次只更新设置，不授予自动执行权限。")
         });
         Some(
             v_flex()
                 .gap_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(self.review_heading(title, id, agent.is_some(), cx))
                 .child(
                     div()
-                        .id("plugin-review")
-                        .max_h(px(if diff { 300. } else { 180. }))
+                        .id(("plugin-review", gpui_kit::hash(&(id, details)) as usize))
+                        .max_h(px(if diff || run { 300. } else { 180. }))
                         .overflow_y_scroll()
                         .bg(cx.theme().muted)
                         .p_3()
@@ -212,6 +228,32 @@ impl Workspace {
                 ),
         )
     }
+    pub(in crate::ui) fn open_agent_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_tool_mode(Mode::Agent, w, cx);
+        let tools = &mut self.studio.tools;
+        let mut agents = tools
+            .profiles
+            .rows
+            .iter()
+            .filter(|p| p.mode() == Mode::Agent && !p.disabled);
+        let first = agents.next().cloned();
+        let entry = if agents.next().is_none() {
+            first
+        } else {
+            let name = tools.agent.transcript.last_agent_name();
+            tools
+                .profiles
+                .rows
+                .iter()
+                .find(|p| p.mode() == Mode::Agent && !p.disabled && Some(p.name.as_str()) == name)
+                .cloned()
+        };
+        if let Some(entry) = entry {
+            tools.select(Some(entry), w, cx);
+            tools.agent.task.update(cx, |input, cx| input.focus(w, cx));
+        }
+    }
+
     pub(crate) fn load_profiles(&mut self) {
         let Some(db) = &self.local else { return };
         let profiles = &mut self.studio.tools.profiles;
@@ -225,6 +267,7 @@ impl Workspace {
             .is_some_and(|p| !profiles.rows.contains(p))
         {
             profiles.selected = None;
+            self.studio.tools.agent.transcript.clear_carry();
             self.studio.tools.cancel();
         }
     }
@@ -235,6 +278,7 @@ impl Workspace {
         let result = tools.destination(cx).and_then(|target| {
             let (description, binding) = target.review()?;
             Ok(Editor {
+                update: tools.setup.as_ref().and_then(|s| s.replaceable()).is_some(),
                 require_key: false,
                 target,
                 description,
@@ -252,7 +296,29 @@ impl Workspace {
         });
         match result {
             Ok(editor) => {
+                let setup = tools.setup.take();
                 tools.cancel();
+                if let Some(state) = &setup
+                    && let Some(original) = &state.original
+                {
+                    let label = if state.replaceable().is_some() {
+                        original.name.clone()
+                    } else {
+                        let stem = original.name.chars().take(36).collect::<String>();
+                        (2..=34)
+                            .map(|i| format!("{stem}-{i}"))
+                            .find(|n| {
+                                !tools
+                                    .profiles
+                                    .rows
+                                    .iter()
+                                    .any(|p| p.name.eq_ignore_ascii_case(n))
+                            })
+                            .unwrap_or_default()
+                    };
+                    editor.name.update(cx, |v, cx| v.set_value(label, w, cx));
+                }
+                tools.setup = setup;
                 tools.profiles.editor = Some(editor);
             }
             Err(e) => self.notice = e,
@@ -404,6 +470,43 @@ impl Workspace {
     ) {
         let Some(db) = &self.local else { return };
         let remove = secret.is_none();
+        if !remove && let Some(setup) = &self.studio.tools.setup {
+            let old = setup.original.as_ref();
+            if !self.agent_setup_current()
+                || self.studio.quitting
+                || self.studio.runtime.busy(Service::Tools)
+                || old.is_some_and(|p| !profile::list(db).is_ok_and(|rows| rows.contains(p)))
+            {
+                self.notice = "连接或当前项目已变化，未保存。请返回并重新核对。".into();
+                cx.notify();
+                return;
+            }
+            if let Some(p) = old.filter(|p| p.name.eq_ignore_ascii_case(&entry.name)) {
+                if !self
+                    .studio
+                    .tools
+                    .profiles
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.update)
+                {
+                    self.notice = "名称已被原连接使用，请换一个名称。".into();
+                    cx.notify();
+                    return;
+                }
+                match profile::replace_local_agent(db, p, &entry) {
+                    Err(e) => {
+                        self.notice = e;
+                        cx.notify();
+                    }
+                    Ok(()) => {
+                        self.studio.tools.profiles.editor = None;
+                        self.finish_profile(entry, false, Ok(()), cx);
+                    }
+                }
+                return;
+            }
+        }
         let profiles = &mut self.studio.tools.profiles;
         if profiles.saving || self.studio.quitting {
             return;
@@ -459,12 +562,18 @@ impl Workspace {
         match result {
             Ok(()) => {
                 let shared = entry.shared;
+                if !remove && entry.mode() == Mode::Agent {
+                    self.studio.tools.agent.recipient = Some(entry.clone());
+                }
                 state.selected = (!remove).then_some(entry);
+                let resumed = self.studio.tools.setup.take().is_some();
                 if shared {
                     self.profiles_changed(db);
                 }
                 self.notice = if remove {
                     "连接已删除。"
+                } else if resumed {
+                    "连接已保存。核对问题后再发送。"
                 } else {
                     "连接已保存，运行时仍需逐次批准。"
                 }
@@ -473,6 +582,9 @@ impl Workspace {
             Err(e) => self.notice = e,
         }
         self.load_profiles();
+        if self.dedicated_agent() {
+            self.persist_agent_draft(cx);
+        }
         cx.notify();
     }
 
@@ -583,13 +695,51 @@ impl Workspace {
             return Some(muted("正在更新系统凭据库…", cx));
         }
         let editor = state.editor.as_ref()?;
+        let update = editor.update;
         let env = matches!(editor.target, Target::Program { .. });
         let secure = env
             || matches!(&editor.target,Target::HttpsOrLoopback{url} if url.starts_with("https://"));
-        Some(v_flex().gap_2()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("保存本机连接"))
-            .child(div().id("profile-review").max_h(px(128.)).overflow_y_scroll().child(editor.description.clone()))
-            .child(muted("名称、地址和启动参数存入本机数据库，请勿在这些位置填写密钥。分享名称后，扩展可发起审批请求。每次运行仍需单独批准。",cx))
+        let mut form = v_flex()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(if update {
+                format!("更新本机连接 · {}", editor.name.read(cx).value())
+            } else {
+                "保存本机连接".to_string()
+            }))
+            .child(
+                div()
+                    .id("profile-review")
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .child(editor.description.clone()),
+            );
+        if update {
+            form = form
+                .child(muted(
+                    "仅更新此连接的程序、工作目录和启动参数。保存后回到草稿，不会发送。",
+                    cx,
+                ))
+                .child(
+                    h_flex().child(
+                        Button::new("profile-copy")
+                            .small()
+                            .ghost()
+                            .label("另存为新连接…")
+                            .tooltip("保留原配置，或单独设置凭据和共享")
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if let Some(e) = &mut s.studio.tools.profiles.editor {
+                                    e.update = false;
+                                    e.name.update(cx, |v, cx| {
+                                        v.set_value("", w, cx);
+                                        v.focus(w, cx);
+                                    });
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+                );
+        } else {
+            form = form.child(muted("名称、地址和启动参数存入本机数据库，请勿在这些位置填写密钥。分享名称后，扩展可发起审批请求。每次运行仍需单独批准。",cx))
             .when(editor.require_key,|panel|panel.child(muted("此连接需要独立凭据，请在下方填写。原服务的密钥不会被复制。",cx)))
             .child(Input::new(&editor.name).aria_label("连接名称"))
             .when(env,|v|v.child(Input::new(&editor.variable).aria_label("凭据变量名")))
@@ -605,13 +755,43 @@ impl Workspace {
                         cx.notify();
                     }))))
             .when(editor.shared && matches!(editor.target, Target::Program {agent:false,..}), |v|v.child(muted(
-                "开启扩展工具后，在对话中手动选择此连接，本机模型可申请查询目录或调用。每次运行和发送结果都需分别确认。",cx)))
-            .child(h_flex().gap_2().justify_between()
-                .child(Button::new("profile-cancel").label("取消").on_click(cx.listener(|s,_,_,cx|{
-                    s.studio.tools.cancel();cx.notify();
-                })))
-                .child(Button::new("profile-save").label("保存连接").primary()
-                    .on_click(cx.listener(|s,_,_,cx|s.save_profile(cx))))))
+                "开启扩展工具后，在对话中手动选择此连接，本机模型可申请查询目录或调用。每次运行和发送结果都需分别确认。",cx)));
+        }
+        Some(
+            form.child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .child(
+                        Button::new("profile-cancel")
+                            .label("取消")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if s.studio.tools.setup.is_some() {
+                                    s.studio.tools.profiles.editor = None;
+                                } else {
+                                    s.studio.tools.cancel();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("profile-save")
+                            .label(if update {
+                                "更新连接"
+                            } else {
+                                "保存连接"
+                            })
+                            .primary()
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                let setup = s.studio.tools.setup.is_some();
+                                s.save_profile(cx);
+                                if setup && s.dedicated_agent() && s.studio.tools.setup.is_none() {
+                                    s.studio.tools.agent.task.update(cx, |v, cx| v.focus(w, cx));
+                                }
+                            })),
+                    ),
+            ),
+        )
     }
 
     pub(super) fn profile_button(&self, cx: &Context<Self>) -> Button {

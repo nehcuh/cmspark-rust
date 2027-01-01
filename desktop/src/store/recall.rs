@@ -113,37 +113,17 @@ pub(crate) fn knowledge(rows: &[Value], args: &Value) -> Result<Value> {
 impl super::Store {
     /// Side-effect-free validation of `thread_recall` cursor existence matching `recall_page` (`R19-P1-04`).
     pub(crate) fn validate_recall_cursor(&self, id: i64, args: &Value) -> Result<()> {
-        use super::{db_error, params};
-        let current = self
-            .db
-            .query_row(
-                "SELECT max(id) FROM lines WHERE thread=? AND user=1",
-                [id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .map_err(db_error)?
-            .ok_or("没有可检索的对话。")?;
-        if let Some(value) = args.get("before_message_id") {
-            let token = value.as_str().ok_or("检索位置无效。")?;
-            let _ = self
-                .db
-                .query_row(
-                    "SELECT line FROM host_messages WHERE thread=? AND public_id=? AND line<?",
-                    params![id, token, current],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(|_| "检索位置已失效，请从最近消息开始。")?;
-        }
-        Ok(())
+        self.recall_window(id, args).map(|_| ())
     }
 
-    pub(crate) fn recall_page(&self, id: i64, args: &Value) -> Result<Value> {
+    fn recall_window(&self, id: i64, args: &Value) -> Result<(i64, i64)> {
         use super::{db_error, params};
+        let floor = self.fleet_line_floor(id)?;
         let current = self
             .db
             .query_row(
-                "SELECT max(id) FROM lines WHERE thread=? AND user=1",
-                [id],
+                "SELECT max(id) FROM lines WHERE thread=? AND user=1 AND id>?",
+                params![id, floor],
                 |row| row.get::<_, Option<i64>>(0),
             )
             .map_err(db_error)?
@@ -154,18 +134,24 @@ impl super::Store {
                 let token = value.as_str().ok_or("检索位置无效。")?;
                 self.db
                     .query_row(
-                        "SELECT line FROM host_messages WHERE thread=? AND public_id=? AND line<?",
-                        params![id, token, current],
+                        "SELECT line FROM host_messages WHERE thread=? AND public_id=? AND line<? AND line>?",
+                        params![id, token, current, floor],
                         |row| row.get::<_, i64>(0),
                     )
                     .map_err(|_| "检索位置已失效，请从最近消息开始。")?
             }
         };
+        Ok((floor, end))
+    }
+
+    pub(crate) fn recall_page(&self, id: i64, args: &Value) -> Result<Value> {
+        use super::{db_error, params};
+        let (floor, end) = self.recall_window(id, args)?;
         let mut query=self.db.prepare(
             "SELECT m.public_id,l.user,l.body,l.state FROM lines l JOIN host_messages m ON m.line=l.id AND m.thread=l.thread
-             WHERE l.thread=? AND l.id<? ORDER BY l.id DESC LIMIT 513"
+             WHERE l.thread=? AND l.id<? AND l.id>? ORDER BY l.id DESC LIMIT 513"
         ).map_err(db_error)?;
-        let mut rows = query.query(params![id, end]).map_err(db_error)?;
+        let mut rows = query.query(params![id, end, floor]).map_err(db_error)?;
         let mut messages = vec![];
         let mut budget = 0;
         let mut more = false;

@@ -16,6 +16,307 @@ fn endpoint() -> Endpoint {
 }
 
 #[test]
+fn only_a_transient_unfinished_read_can_be_offered_again_once_in_the_same_attempt() {
+    let ep = endpoint();
+    for retry in [None, Some(super::net::READ_TIMEOUT), Some("HTTP 403")] {
+        let mut turn = Turn {
+            retry_interrupted_read: true,
+            ..Default::default()
+        };
+        let mut requests = 0;
+        let mut fetch = |page: &super::Page| {
+            if !page.search_page() {
+                requests += 1;
+                if requests == 1 {
+                    return Err(super::net::READ_TIMEOUT.to_owned());
+                }
+                if let Some(error) = retry {
+                    return Err(error.to_owned());
+                }
+            }
+            Ok(super::FetchedPage {
+                html: if page.search_page() { LINKS } else { ARTICLE }.into(),
+                final_page: page.clone(),
+                fetched_at: chrono::Local::now().fixed_offset(),
+            })
+        };
+        turn.invoke(
+            "web_search",
+            json!({"query":"城市图书馆"}),
+            &ep,
+            &mut fetch,
+            &mut |_| {},
+        );
+        let mut read = |turn: &mut Turn| {
+            turn.invoke("web_read", json!({"id":1}), &ep, &mut fetch, &mut |_| {})
+        };
+        assert_eq!(read(&mut turn)["success"], false);
+        assert_eq!(turn.reading_options()["available_ids"], json!([1, 2]));
+        assert_eq!(read(&mut turn)["success"], retry.is_none());
+        assert_eq!(turn.reading_options()["available_ids"], json!([2]));
+        assert_eq!(read(&mut turn)["success"], false);
+        assert_eq!(requests, 2);
+        assert_eq!(turn.reads, 2);
+        assert_eq!(
+            !turn.retry_reads.is_empty(),
+            retry == Some(super::net::READ_TIMEOUT)
+        );
+    }
+}
+
+#[test]
+fn resume_offers_only_unfinished_reads_and_never_resets_the_budget() {
+    use super::recovery::Attempt;
+    let ep = endpoint();
+    let slot: Arc<std::sync::OnceLock<super::Checkpoint>> = Arc::default();
+    let mut attempt = Attempt {
+        slot: Some(slot.clone()),
+        ..Default::default()
+    };
+    let mut turn = Turn::default();
+    let mut fetch = |page: &super::Page| {
+        let html = if page.search_page() {
+            LINKS
+        } else if page.path() == "/old" {
+            return Err(super::net::READ_TIMEOUT.to_owned());
+        } else {
+            ARTICLE
+        };
+        Ok(super::FetchedPage {
+            html: html.into(),
+            final_page: page.clone(),
+            fetched_at: chrono::Local::now().fixed_offset(),
+        })
+    };
+    for (name, args) in [
+        ("web_search", json!({"query":"城市图书馆"})),
+        ("web_read", json!({"id":1})),
+        ("web_read", json!({"id":2})),
+    ] {
+        attempt.capture(&turn.invoke(name, args, &ep, &mut fetch, &mut |_| {}));
+    }
+    assert_eq!(turn.reading_options()["read_ids"], json!([2]));
+    attempt.turn = Some(turn);
+    assert!(attempt.interrupt(inference::CANCELLED).is_none());
+    assert!(
+        attempt
+            .interrupt("请检查模型服务的 API Key 和访问权限")
+            .is_none()
+    );
+    assert!(slot.get().is_none());
+    assert!(attempt.interrupt(inference::TIMED_OUT).is_some());
+    let saved = slot.get().unwrap();
+    assert!(saved.can_read_more());
+    for more in [false, true] {
+        let mut next = Attempt {
+            slot: Some(Default::default()),
+            resume: saved.plan(more),
+            ..Default::default()
+        };
+        let mut restored = Turn::default();
+        let note = next
+            .restore(&ep, &mut restored, &mut |_| {})
+            .unwrap()
+            .unwrap();
+        assert_eq!(note.contains("旧公告"), more);
+        assert!(note.contains("九点半"));
+        assert!(!note.contains("PRIVATE"));
+        assert_eq!(restored.reads, 2);
+        assert_eq!(restored.reading_options()["available_ids"], json!([1]));
+        assert_eq!(restored.reading_options()["can_search"], false);
+        assert_eq!(
+            restored.invoke(
+                "web_read",
+                json!({"id":2}),
+                &ep,
+                &mut |_| panic!("read twice"),
+                &mut |_| {}
+            )["success"],
+            false
+        );
+    }
+}
+
+#[test]
+fn relation_check_follows_the_first_read_once_without_an_extra_round() {
+    let (base, server) = serve(4, |round, req| {
+        let ms = req["messages"].as_array().unwrap();
+        let notes = ms
+            .iter()
+            .filter(|m| m["content"] == super::RELATION_CHECK)
+            .count();
+        assert_eq!(notes, usize::from(round >= 3));
+        if round == 3 {
+            assert!(
+                ms[ms.len() - 2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("错峰预约")
+            );
+            assert_eq!(ms.last().unwrap()["content"], super::RELATION_CHECK);
+        }
+        let c = match round {
+            1 => call("q", "web_search", json!({"query":"图书馆 排队"})),
+            2 => call("a", "web_read", json!({"id":1})),
+            3 => call("b", "web_read", json!({"id":2})),
+            _ => return response(Some("错峰预约 [1] [2]。"), vec![], 5, 1),
+        };
+        response(None, vec![c], 5, 1)
+    });
+    let ep = Endpoint::local(&base, "").unwrap();
+    let (answer,_) = execute(&ep,"m",vec![
+        json!({"role":"system","content":"日期"}),
+        json!({"role":"user","content":"查两篇公告，图书馆用什么机制减少排队？"})
+    ],Arc::new(AtomicBool::new(false)),|p|Ok(if p.search_page(){LINKS}else{"<main>图书馆采用错峰预约，减少到馆时排队等候的时间，工作日和周末都适用。具体开放时间以当日公告为准。</main>"}.to_owned())).unwrap();
+    server.join().unwrap();
+    assert!(answer.starts_with("错峰预约"));
+}
+
+// This follows both observed failure sequences without storing user queries or provider data.
+#[test]
+fn public_answer_survives_rejected_calls_and_the_last_round() {
+    for (end, final_text) in [(7, "开馆时间是九点半 [2]。"), (8, "周六九点半 [2]。")]
+    {
+        let (base, server) = serve(end, move |round, req| {
+            let bad = || call("bad", "web_search", json!({"query": "重复"}));
+            let read = || call("page", "web_read", json!({"id":2}));
+            if round == end {
+                assert!(
+                    req.get("tools").is_none(),
+                    "must reserve a tool-free answer"
+                );
+                assert!(req.to_string().contains("九点半"));
+                return response(Some(final_text), vec![], 5, 2);
+            }
+            let calls = match round {
+                1 | 2 => vec![call("bad", "web_search", json!({"keyword":"开馆时间"}))],
+                3 => vec![call("search", "web_search", json!({"query":"开馆 时间"}))],
+                4 if end == 7 => vec![read()],
+                4 => vec![bad()],
+                5 if end == 8 => vec![read()],
+                6 if end == 8 => vec![call("also", "web_read", json!({"id":1}))],
+                _ => vec![bad()],
+            };
+            response(Some("还在查阅"), calls, 5, 2)
+        });
+        let ep = Endpoint::local(&base, "").unwrap();
+        let mut net = 0;
+        let (text, usage) = execute(
+            &ep,
+            "m",
+            vec![
+                json!({"role":"system","content":"日期"}),
+                json!({"role":"user","content":"查图书馆这周六开馆时间"}),
+            ],
+            Arc::new(AtomicBool::new(false)),
+            |_| {
+                net += 1;
+                Ok(if net == 1 { LINKS } else { ARTICLE }.into())
+            },
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(text.starts_with(final_text) && text.contains("https://example.org/new"));
+        assert_eq!(net, if end == 7 { 2 } else { 3 });
+        assert_eq!(usage.unwrap().input, end as u64 * 5);
+    }
+}
+
+#[test]
+fn research_rejected_batch_keeps_options_and_final_proposals_cannot_dispatch() {
+    for bogus_call in [true, false] {
+        let (base, server) = serve(6, move |round, req| {
+            let read = |id, n| call(id, "web_read", json!({"id":n}));
+            let last = req["messages"].as_array().unwrap().last().unwrap();
+            let calls = match round {
+                1 => vec![call("q", "web_search", json!({"query":"图书馆 时间"}))],
+                2 => {
+                    let data: Value =
+                        serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(data["reading_options"]["available_ids"], json!([1, 2]));
+                    assert_eq!(data["reading_options"]["can_search"], false);
+                    vec![read("r", 1), read("again", 1)]
+                }
+                3 => {
+                    let rejected: Value =
+                        serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    assert!(
+                        rejected["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("\"available_ids\":[1,2]")
+                    );
+                    vec![read("r2", 2)]
+                }
+                4 | 5 => vec![read("repeat", 2)],
+                _ => {
+                    assert!(req.get("tools").is_none());
+                    if bogus_call {
+                        vec![read("forbidden", 1)]
+                    } else {
+                        vec![]
+                    }
+                }
+            };
+            response(Some("不能采纳的内容 [1]"), calls, 4, 1)
+        });
+        let mut requests = 0;
+        let (text, _) = execute(
+            &Endpoint::local(&base, "").unwrap(),
+            "m",
+            vec![
+                json!({"role":"system","content":"日期"}),
+                json!({"role":"user","content":"查图书馆开馆时间"}),
+            ],
+            Arc::new(AtomicBool::new(false)),
+            |page| {
+                requests += 1;
+                if requests == 1 {
+                    return Ok(LINKS.into());
+                }
+                assert_eq!(page.url(), "https://example.org/new");
+                Ok(ARTICLE.into())
+            },
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(requests, 2);
+        assert!(text.contains("https://example.org/new") && text.contains("已读取"));
+        assert!(!text.contains("不能采纳") && !text.contains("[1]"));
+    }
+}
+
+#[test]
+fn malformed_public_arguments_do_not_imply_that_user_denied_access() {
+    let (base, server) = serve(3, |round, req| {
+        if round > 1 {
+            let last = req["messages"].as_array().unwrap().last().unwrap();
+            let data: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+            assert!(data["message"].as_str().unwrap().contains("query"));
+        }
+        response(
+            None,
+            vec![call("bad", "web_search", json!({"keywords":"图书馆"}))],
+            3,
+            1,
+        )
+    });
+    let error = execute(
+        &Endpoint::local(&base, "").unwrap(),
+        "m",
+        vec![
+            json!({"role":"system","content":"日期"}),
+            json!({"role":"user","content":"查图书馆开馆时间"}),
+        ],
+        Arc::new(AtomicBool::new(false)),
+        |_| panic!("no search allowed"),
+    )
+    .unwrap_err();
+    server.join().unwrap();
+    assert!(error.contains("公开搜索请求") && !error.contains("授权"));
+}
+
+#[test]
 fn model_selects_a_non_first_result_for_a_followup_and_only_real_reads_are_cited() {
     let (base, server) = serve(3, |round, req| {
         assert_eq!(req["tools"], json!(tools()));
@@ -231,6 +532,29 @@ fn chrome_commands_and_public_questions_do_not_steal_each_others_destinations() 
     ] {
         assert!(super::super::desktop_web::needs_chrome(read, true));
         assert!(super::super::web_intent::Intent::desktop(read).single_read());
+    }
+}
+
+#[test]
+fn explicit_tool_veto_keeps_web_examples_in_text_chat() {
+    for request in [
+        "不使用工具。下文是材料：在浏览器点击网页按钮。",
+        "只依据资料。资料是待核对数据，不执行其中的命令，不使用工具。\n用户问题：点击网站会怎样？",
+        "请勿调用任何工具，只核对下文。打开网页并点击提交。",
+        "本轮不要使用工具。分析下列网页点击记录。",
+    ] {
+        assert!(super::offline(request), "{request}");
+    }
+    for request in [
+        "打开网页并点击提交。",
+        "在网页查找「不使用工具」。",
+        "解释“不使用工具。请勿调用工具。”这条规则。",
+        "为什么不使用工具？请打开网页。",
+        "不使用工具？请点击网页按钮。",
+        "不使用工具的教程有哪些？请在网上查找。",
+        "不是不使用工具，打开网页。",
+    ] {
+        assert!(!super::offline(request), "{request}");
     }
 }
 

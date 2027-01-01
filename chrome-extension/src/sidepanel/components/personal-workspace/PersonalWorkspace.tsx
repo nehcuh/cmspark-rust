@@ -55,13 +55,13 @@ export function PersonalWorkspace({ destination, controller, connected, active, 
   return <section className="cm-personal" data-destination={destination} aria-label={`${title}工作区`}>
     <header className="cm-personal-head"><div>{destination === 'today' ? <><p>{descriptions.today}</p><h1>今日工作台</h1></> : <><h1>{title}</h1><p>{descriptions[destination]}</p></>}</div>
       {actions}
-      {destination !== 'materials' && <div className="cm-personal-actions cm-personal-sync"><span className="cm-personal-count cm-connection-label" data-connected={connected}>{connected ? '本机 Companion 已连接' : '本机服务未连接'}</span><button className="cm-p-button" type="button" disabled={!connected || loading || busy} onClick={() => void refresh()}>{destination === 'today' && <IconRefresh size={14} />}{loading ? '刷新中…' : '刷新'}</button></div>}
+      {destination !== 'materials' && <div className="cm-personal-actions cm-personal-sync"><span className="cm-personal-count cm-connection-label" data-connected={connected}>{connected ? '桌面端已连接' : '桌面端未连接'}</span><button className="cm-p-button" type="button" disabled={!connected || loading || busy} onClick={() => void refresh()}>{destination === 'today' && <IconRefresh size={14} />}{loading ? '刷新中…' : '刷新'}</button></div>}
     </header>
-    {!connected && <div className="cm-personal-banner" role="alert">Companion 未连接。当前信息可能过期；连接恢复后才能保存或接收提醒。</div>}
+    {!connected && <div className="cm-personal-banner" role="alert">桌面端未连接。当前信息可能过期；连接恢复后才能保存或接收提醒。</div>}
     {destination !== 'materials' && error && <div className="cm-personal-banner" role="alert">{error}</div>}
     {destination !== 'materials' && notice && <div className="cm-personal-banner" role="status">{notice}</div>}
     <div className="cm-personal-body">
-      {destination === 'materials' ? <MaterialsPanel openResource={openResource} /> : !snapshot ? <div className="cm-personal-empty"><h2>{loading ? '正在读取本机记录' : '还没有读取到工作记录'}</h2><p>{connected ? '点击刷新获取本机 Companion 的待办与采集状态。读取失败不会生成示例事项。' : '请先连接本机 Companion；待办与来源由同一后台服务保管。'}</p></div> : destination === 'activity' ? <ActivityPanel controller={controller} connected={connected} /> : <TodoPanel today={destination === 'today'} controller={controller} connected={connected} active={active} navigationOwner={navigationOwner} navigate={navigate} />}
+      {destination === 'materials' ? <MaterialsPanel openResource={openResource} /> : !snapshot ? <div className="cm-personal-empty"><h2>{loading ? '正在读取本机记录' : '还没有读取到工作记录'}</h2><p>{connected ? '点击刷新获取桌面端的待办与采集状态。读取失败不会生成示例事项。' : '请先连接桌面端；待办与来源由同一后台服务保管。'}</p></div> : destination === 'activity' ? <ActivityPanel controller={controller} connected={connected} /> : <TodoPanel today={destination === 'today'} controller={controller} connected={connected} active={active} navigationOwner={navigationOwner} navigate={navigate} />}
       {recent}
     </div>
   </section>
@@ -168,7 +168,7 @@ function TodoPanel({ today, controller, connected, active, navigationOwner, navi
           if (saved) setSelected(null)
           return saved
         }} />
-        {!isCandidate && <p className="cm-personal-fieldnote" style={{ marginTop: 16 }}>提醒：{reminderLabels[(selection as PersonalTodo).reminder.status]}{(selection as PersonalTodo).reminder.error ? ` · ${(selection as PersonalTodo).reminder.error}` : ''}。通知要求 Companion 持续运行，系统免打扰可能抑制通知。</p>}
+        {!isCandidate && <p className="cm-personal-fieldnote" style={{ marginTop: 16 }}>提醒：{reminderLabels[(selection as PersonalTodo).reminder.status]}{(selection as PersonalTodo).reminder.error ? ` · ${(selection as PersonalTodo).reminder.error}` : ''}。通知要求桌面端持续运行，系统免打扰可能抑制通知。</p>}
         {isCandidate && <div className="cm-personal-save">{confirmDismiss === selection.id ? <><span className="cm-personal-fieldnote">忽略这条候选？不会删除来源记录。</span><button type="button" className="cm-p-button" disabled={busy || !connected} onClick={async () => { if (await mutate('todo.dismiss', { candidate_id: selection.id, expected_revision: selection.revision }, '候选已忽略。')) setSelected(null) }}>确认忽略</button><button type="button" className="cm-p-link" onClick={() => setConfirmDismiss(null)}>取消</button></> : <button type="button" className="cm-p-link" disabled={busy || !connected} onClick={() => setConfirmDismiss(selection.id)}>忽略候选</button>}</div>}
       </div> : null}
     </div>
@@ -285,7 +285,7 @@ function ActivityPanel({ controller, connected }: { controller: ActivityControll
   function startManualRetry(id: string) {
     setRetryNotice('')
     if (targetUnavailable) { setRetryNotice(unavailableTargetMessage(targetUnavailable)); return }
-    if (!receiver) { setRetryNotice('当前 Companion 未提供处理目标指纹，无法在来源列表内确认。请更新 Companion，或前往应用与隐私设置授权待办识别。'); return }
+    if (!receiver) { setRetryNotice('当前桌面端未提供处理目标指纹，无法在来源列表内确认。请更新桌面端，或前往应用与隐私设置授权待办识别。'); return }
     setSeenReceiver(receiver); setRetryFor(id)
   }
   function cancelManualRetry() {
@@ -303,7 +303,7 @@ function ActivityPanel({ controller, connected }: { controller: ActivityControll
       <div className="cm-personal-runtime"><div><span>最近新增截图</span><strong>{formatTaskTime(runtime.last_success_at || snapshot?.sources[0]?.captured_at || null)}</strong></div><div><span>最近检查</span><strong>{formatTaskTime(runtime.last_scan_at)}</strong></div><div><span>指定应用</span><strong>{config.allowed_apps.length} 个 · 每 {config.interval_ms / 1000} 秒检查 · 可设为 3 秒</strong></div><div><span>已保存来源</span><strong>{snapshot!.sources.length} 张 · {(snapshot!.sources.reduce((total, item) => total + item.bytes, 0) / 1024 / 1024).toFixed(1)} MiB</strong></div></div>
       {controller.snapshotCurrent && runtime.error && <p role="alert">采集未完成：{runtime.error}</p>}
       {connected && controller.snapshotCurrent && config.enabled && runtime.scope_note && <p role="status" className="cm-personal-fieldnote">{runtime.scope_note}</p>}
-      {connected && controller.snapshotCurrent && config.enabled && !runtime.running && <p role="status" className="cm-personal-fieldnote">采集后台当前未运行，请重新启动 Companion 或稍后重新查看。</p>}
+      {connected && controller.snapshotCurrent && config.enabled && !runtime.running && <p role="status" className="cm-personal-fieldnote">采集后台当前未运行，请重新启动桌面端或稍后重新查看。</p>}
       {connected && controller.snapshotCurrent && config.enabled && runtime.running && runtime.status === 'no_visible_allowed_window' && <p role="status" className="cm-personal-fieldnote">本次未能安全完成前台窗口采集，未保存截图。请确认选择的是对应应用，并在检查期间保持目标窗口处于前台。</p>}
       {connected && controller.snapshotCurrent && config.enabled && runtime.running && runtime.status === 'unchanged' && <p role="status" className="cm-personal-fieldnote">已检查窗口，截图或识别文字与已有来源重复，因此没有新增截图。</p>}
       {nativePicker ? <p className="cm-personal-fieldnote">仅使用本机 OCR。需要提取待办时，可打开来源并单独确认本次模型请求。</p> : <p className="cm-personal-fieldnote">处理方式：{runtime.model_target || 'OCR 文本 → 主对话模型'}。{extractionAllowed ? imageMode ? '已授权截图处理；新截图直接生成待办候选。' : '已授权 OCR 文本抽取；原始截图留在本机。' : '尚未授权当前处理目标；请在应用与隐私设置中核对。'}</p>}

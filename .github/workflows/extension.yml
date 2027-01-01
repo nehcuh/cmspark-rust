@@ -20,17 +20,26 @@ jobs:
       - name: Test and build the optional client
         working-directory: chrome-extension
         run: |
+          set -euo pipefail
+          # Reserve the upper half of the Chrome build range for CI.
+          build=$((32768 + GITHUB_RUN_NUMBER))
+          (( build > 32768 && build <= 65535 )) || { echo "Chrome CI build number out of range" >&2; exit 1; }
           npm ci
           npm audit --omit=dev
           npm test
-          npm run build
+          CMSPARK_CHROME_BUILD="$build" npm run build
+          echo "CMSPARK_CHROME_BUILD=$build" >> "$GITHUB_ENV"
       - name: Check version and AAC source revision
         id: aac
         run: |
           set -euo pipefail
           version=$(bash scripts/version.sh)
           out=chrome-extension/build/chrome-mv3-prod
-          jq -e --arg version "$version" '.version == $version and .manifest_version == 3 and .name == "CMspark Browser Agent"' "$out/manifest.json"
+          jq -se --arg version "$version" --arg build "$CMSPARK_CHROME_BUILD" '
+            length == 1 and (.[0] |
+              .version_name == $version and .version == ($version + "." + $build) and
+              .manifest_version == 3 and .name == "CMspark Browser Agent")
+          ' "$out/manifest.json"
           revision=$(cat chrome-extension/scripts/aac-ffmpeg-revision.txt)
           [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
           grep -F "https://github.com/nehcuh/cmspark-rust/releases/download/v$version/ffmpeg-$revision.tar.gz" "$out/licenses/aac-encoder/SOURCE.txt"

@@ -9,6 +9,7 @@ use crate::{
     },
 };
 use rusqlite::{OptionalExtension, params};
+use std::collections::BTreeMap;
 
 pub(crate) enum Start {
     Trial(Batch),
@@ -35,10 +36,118 @@ impl Dispatch {
 pub(crate) struct Receipt {
     pub job: Job,
     pub trial: bool,
+    pub expected: usize,
     pub drafts: Vec<(usize, String)>,
 }
 
+// Presentation only. Neither titles nor a historical receipt confer a lease.
+pub(crate) struct ScheduleDetails {
+    pub name: String,
+    pub revision: u64,
+    pub linked: bool,
+    pub latest: Option<(u64, &'static str)>,
+}
+
 impl Store {
+    // Include the resolved excerpts and stable source identities. A changed
+    // rolling source may still run under its original live grant, but an old
+    // trial is not evidence of reviewing that new material for a new booking.
+    fn trial_inputs(&self, plan: u64, batch: &Batch) -> Result<Vec<u8>> {
+        let method = self.delivery_method(plan)?;
+        // A rolling source can gain a new revision while its bounded excerpt
+        // remains identical. Include the live seals as well as the saved links.
+        let versions = method
+            .as_ref()
+            .map(|m| self.resolve_method(m))
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|material| material.link)
+            .collect::<Vec<_>>();
+        let bytes = serde_json::to_vec(&(method, versions, batch)).map_err(|_| CHANGED)?;
+        Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .to_vec())
+    }
+
+    pub(crate) fn verify_trial_inputs(
+        &self,
+        plan: u64,
+        run: u64,
+        receiver: &crate::store::taints::Receiver,
+        batch: &Batch,
+    ) -> Result<()> {
+        if !self.current_trial(plan, run) {
+            return Err("清单版本或最新运行已变化，请重新试跑。".into());
+        }
+        let Some((target, inputs)) = self
+            .db
+            .query_row(
+                "SELECT receiver,inputs FROM native_trial_inputs WHERE job=?",
+                [run],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+        else {
+            return Err("旧记录无法核对接收方和材料，请重新试跑。".into());
+        };
+        if target != receiver.fingerprint() {
+            return Err("接收模型或地址已变化，请先用当前模型试跑。".into());
+        }
+        if inputs != self.trial_inputs(plan, batch)? {
+            return Err("清单或材料版本已变化，请核对并重新试跑。".into());
+        }
+        Ok(())
+    }
+
+    /// Load titles and run types without opening draft bodies or material
+    /// excerpts. A cleared latest run must not expose an older trial.
+    pub(crate) fn schedule_details(&self) -> Result<BTreeMap<u64, ScheduleDetails>> {
+        let mut stmt = self.db.prepare(
+            "SELECT s.plan, p.rev,
+              COALESCE(CASE WHEN json_valid(m.method) THEN json_extract(m.method,'$.name') END,
+                       CASE WHEN json_valid(p.body) THEN substr(json_extract(p.body,'$.goal'),1,64) END,''),
+              CASE WHEN json_valid(m.method) THEN COALESCE(json_array_length(m.method,'$.links'),0) ELSE 0 END,
+              j.id, r.job IS NOT NULL, r.due IS NULL
+             FROM native_schedules s JOIN native_plans p ON p.job=s.plan
+             LEFT JOIN delivery_methods m ON m.plan=s.plan
+             LEFT JOIN native_draft_heads h ON h.plan=s.plan
+             LEFT JOIN native_once_claims plain ON plain.plan=s.plan
+             LEFT JOIN native_schedule_runs occurrence ON occurrence.plan=s.plan AND occurrence.due=s.due
+                  AND occurrence.revision=s.revision AND s.state IN ('starting','interrupted')
+             LEFT JOIN native_jobs j ON j.id=CASE WHEN s.state IN ('starting','interrupted')
+                    THEN COALESCE(occurrence.job,plain.job) ELSE h.latest END
+                    AND j.parent=s.plan AND j.kind='Draft' AND j.state!='running'
+             LEFT JOIN native_schedule_runs r ON r.job=j.id AND r.plan=s.plan"
+        ).map_err(db_error)?;
+        stmt.query_map([], |row| {
+            let kind = if !row.get::<_, bool>(5)? {
+                "清单草稿"
+            } else if row.get::<_, bool>(6)? {
+                "试跑"
+            } else {
+                "定时交付"
+            };
+            Ok((
+                row.get(0)?,
+                ScheduleDetails {
+                    name: row
+                        .get::<_, String>(2)?
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    revision: row.get(1)?,
+                    linked: row.get::<_, usize>(3)? > 0,
+                    latest: row.get::<_, Option<u64>>(4)?.map(|id| (id, kind)),
+                },
+            ))
+        })
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_error)
+    }
+
     /// Claim, authorize freshly resolved method provenance against the exact
     /// target receiver, create the job and register its output in one
     /// transaction. On error no worker starts and no appointment can be left
@@ -77,6 +186,23 @@ impl Store {
         let job = self.start_job(Kind::Draft, Some(id), "")?;
         if approved.separate() {
             self.register_dispatch(job.id, id, revision, approved, &run_taints)?;
+            if matches!(approved.start, Start::Trial(_)) {
+                tx.execute(
+                    "INSERT INTO native_trial_inputs(job,receiver,inputs) VALUES(?,?,?)",
+                    params![
+                        job.id,
+                        receiver.fingerprint(),
+                        self.trial_inputs(id, &resolved)?
+                    ],
+                )
+                .map_err(db_error)?;
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO native_once_claims(plan,job) VALUES(?,?)",
+                params![id, job.id],
+            )
+            .map_err(db_error)?;
         }
         tx.commit().map_err(db_error)?;
         Ok((job, resolved))
@@ -180,12 +306,12 @@ impl Store {
     }
 
     pub(crate) fn schedule_receipt(&self, id: u64) -> Result<Option<Receipt>> {
-        let Some(trial) = self
+        let Some((trial, expected)) = self
             .db
             .query_row(
-                "SELECT due IS NULL FROM native_schedule_runs WHERE job=?",
+                "SELECT due IS NULL,expected FROM native_schedule_runs WHERE job=?",
                 [id],
-                |r| r.get::<_, bool>(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(db_error)?
@@ -203,6 +329,7 @@ impl Store {
         Ok(Some(Receipt {
             job: self.job(id)?,
             trial,
+            expected,
             drafts,
         }))
     }

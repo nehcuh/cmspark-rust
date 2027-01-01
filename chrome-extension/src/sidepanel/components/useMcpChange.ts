@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from "react"
 import type { AgentState } from "../store/agentStore"
+import { taskScope } from "../utils/task-scope"
 
 type Request = { type: string; [key: string]: unknown }
 
-export function nativeMcpSelection(state: Pick<AgentState, "activeThreadId" | "mcpSelectionMode" | "activeMcpServerIds" | "mcpServers">, name: string) {
+export function nativeMcpSelection(state: Pick<AgentState, "activeThreadId" | "mcpSelectionMode" | "activeMcpServerIds" | "mcpServers"> &
+  Partial<Pick<AgentState, "threads">>, name: string) {
   const eligible = new Set(state.mcpServers.filter(s => s.transport === "stdio" && s.enabled).map(s => s.name))
   if (!state.activeThreadId || !eligible.has(name)) return
   const previous = state.mcpSelectionMode === "manual" ? state.activeMcpServerIds.filter(id => eligible.has(id)) : []
   return {
     type: "mcp.set_selection",
+    ...taskScope(state),
     thread_id: state.activeThreadId,
     expected_mcp_scope: { mode: state.mcpSelectionMode, selected: state.activeMcpServerIds },
     mcp_selection_mode: "manual",

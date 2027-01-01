@@ -99,19 +99,30 @@ fn next(socket: &mut WebSocket<Stream<'_>>) -> Result<Frame> {
     }
 }
 
-fn permitted(r: &Request, port: u16, extension: &str) -> bool {
+// Reuse a verified pairing when present. For a standalone preview the single
+// socket's extension origin must prove possession of this invitation below.
+fn permitted(r: &Request, port: u16, pinned: Option<&str>) -> Option<String> {
+    let id = r
+        .headers()
+        .get("origin")?
+        .to_str()
+        .ok()?
+        .strip_prefix("chrome-extension://")?;
     let one = |name: &str, want: &str| {
         let mut values = r.headers().get_all(name).iter();
         values.next().is_some_and(|v| v == want) && values.next().is_none()
     };
-    r.uri() == PATH
+    (crate::host::wire::valid_extension(id)
+        && pinned.is_none_or(|expected| expected == id)
+        && r.uri() == PATH
         && one("host", &format!("127.0.0.1:{port}"))
-        && one("origin", &format!("chrome-extension://{extension}"))
+        && one("origin", &format!("chrome-extension://{id}")))
+    .then(|| id.to_owned())
 }
 
 fn connect<'a>(
     listener: TcpListener,
-    extension: &str,
+    pinned: Option<&str>,
     key: &str,
     deadline: Instant,
     stop: &'a AtomicBool,
@@ -146,10 +157,12 @@ fn connect<'a>(
         deadline: deadline.min(Instant::now() + Duration::from_secs(5)),
         stop,
     };
+    let mut origin_id = None;
     let mut socket = accept_hdr_with_config(
         stream,
         |req: &Request, response: Response| {
-            if permitted(req, port, extension) {
+            if let Some(id) = permitted(req, port, pinned) {
+                origin_id = Some(id);
                 Ok(response)
             } else {
                 Err(tungstenite::http::Response::builder()
@@ -170,6 +183,7 @@ fn connect<'a>(
         .raw
         .set_read_timeout(Some(Duration::from_millis(80)))
         .map_err(|_| FAILED)?;
+    let extension = origin_id.ok_or(FAILED)?;
     let server = Uuid::new_v4().simple().to_string();
     send(&mut socket, json!({"op":"challenge","nonce":server}))?;
     let Frame::Auth { nonce, proof } = next(&mut socket)? else {
@@ -198,14 +212,14 @@ fn connect<'a>(
 
 pub(super) fn serve(
     listener: TcpListener,
-    extension: &str,
+    pinned: Option<&str>,
     key: &str,
     deadline: Instant,
     stop: &AtomicBool,
     updates: &Sender<Update>,
     commands: &Receiver<usize>,
 ) -> Result<&'static str> {
-    let mut socket = connect(listener, extension, key, deadline, stop)?;
+    let mut socket = connect(listener, pinned, key, deadline, stop)?;
     updates.try_send(Update::Bound).map_err(|_| CLOSED)?;
     socket.get_mut().deadline = Instant::now() + READ_TIME;
     let page = match next(&mut socket)? {

@@ -376,6 +376,163 @@ fn remote_read_grant_limits_schema_shows_recipient_and_revokes_pending_work(
 }
 
 #[gpui_kit::test]
+fn main_editor_submission_uses_only_the_selected_window_and_exact_typed_address(
+    cx: &mut TestAppContext,
+) {
+    let dir = private_test_dir();
+    let (server, mut socket, peer, _events) = paired(dir.path(), false);
+    let (window, app) = fixture(cx, true);
+    let (tx, events) = async_channel::bounded(20);
+    cx.update_window(window, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.page(Page::Settings, w, cx);
+            s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
+            s.settings(true, w, cx);
+            s.page(Page::Chat, w, cx);
+            s.host.server = Some(server);
+            s.host_event(connected(peer), w, cx);
+            s.toggle_host_tools();
+            let receiver = s.current_receiver().unwrap();
+            for category in [
+                crate::store::taints::DataCategory::TabMetadataDisclosure,
+                crate::store::taints::DataCategory::LoggedInChromeRead,
+            ] {
+                s.local.as_ref().unwrap().grant_receiver_category(&receiver, category).unwrap();
+            }
+            assert_eq!(s.web_ready(), Ready::Browser);
+            s.tx = tx;
+        });
+        w.render_frame(cx);
+        w.click("web-task-window", cx);
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.input("读取当前页", cx);
+        w.render_frame(cx);
+        w.click("submit", cx);
+        w.render_frame(cx);
+        assert!(!app.read(cx).sending());
+        assert_eq!(app.read(cx).input.read(cx).value().as_str(), "读取当前页");
+        assert!(app.read(cx).background_web_selected());
+        let body = "打开 https://example.com/";
+        app.update(cx, |s, cx| s.set_input(body.into(), w, cx));
+        w.render_frame(cx);
+        w.click("submit", cx);
+        w.render_frame(cx);
+        app.update(cx, |s, cx| {
+            assert!(s.sending(), "{}", s.notice);
+            assert!(!s.background_web_selected());
+            let lines = &s.local.as_ref().unwrap().lines;
+            assert_eq!(lines[0].body, body);
+            assert!(lines[1].task_window);
+            let ev = event(&events);
+            assert!(matches!(ev, Event::Tool(_)));
+            s.receive(ev,w,cx);
+            let review = next(&mut socket,"security.confirmation.request");
+            assert_eq!(review["browser_task_window"], true);
+            assert_eq!(review["browser_inline_review"], true);
+            s.handle_host(peer,approve(&review),w,cx);
+            let call = next(&mut socket,"tool.execute");
+            assert_eq!(call["params"]["task_window"], true);
+            assert_eq!(call["params"]["active"], false);
+            assert_eq!(call["params"]["url"], "https://example.com/");
+            s.handle_host(peer, json!({"type":"tool.result","tool_call_id":call["tool_call_id"],
+                "result":{"success":true,"data":{"id":11,"url":"https://example.com/","task_window":true,
+                    "dispatched":"create_tab","task_tab":{"token":uuid::Uuid::new_v4().to_string(),
+                        "target":{"kind":"browser","tab_id":11,"url":"https://example.com/",
+                            "origin":"https://example.com","path":"/","navigation_key":"b".repeat(64)}}}}}), w,cx);
+            while s.sending() {
+                let ev=event(&events);
+                assert!(!matches!(ev, Event::Tool(_) | Event::Done(_,Err(_))));
+                s.receive(ev,w,cx);
+            }
+            assert!(s.local.as_ref().unwrap().lines[1].body.contains("任务窗口"));
+            assert!(!s.web_open());
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn interrupted_panel_task_window_reopens_with_its_original_destination(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::{host::wire, store};
+    let dir = private_test_dir();
+    let (server, _socket, peer, _events) = wire::fixture::paired(dir.path(), false);
+    let (window, app) = fixture(cx, true);
+    cx.update_window(window, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.page(Page::Settings, w, cx);
+            s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
+            s.settings(true, w, cx);
+            s.page(Page::Chat, w, cx);
+            s.host.server = Some(server);
+            s.host_event(
+                wire::Update::Connect {
+                    peer,
+                    surface: "panel",
+                    client_instance_id: format!("fixture-{peer}"),
+                },
+                w,
+                cx,
+            );
+            s.toggle_host_tools();
+            let receiver = s.current_receiver().unwrap();
+            let db = s.local.as_ref().unwrap();
+            for category in [
+                store::taints::DataCategory::TabMetadataDisclosure,
+                store::taints::DataCategory::LoggedInChromeRead,
+            ] {
+                db.grant_receiver_category(&receiver, category).unwrap();
+            }
+            let thread = "panel-window-retry";
+            db.host_create(&json!({"id": thread})).unwrap();
+            let row = db.host_id(thread, false).unwrap();
+            s.host.browser.handle(
+                peer,
+                &json!({"type":"composer.lease.acquire", "thread_id":thread}),
+            );
+            let body = "打开 https://example.com/，读取正文";
+            let frame = json!({"type":"chat.create", "thread_id":thread,
+                "browser_task_window":true, "message":body, "clientMessageId":"window-1"});
+            assert!(s.host_submit(peer, &frame, cx, None).unwrap().is_none());
+            // Interrupt before any confirmation. Reopening the same thread in
+            // the main window must offer editing, never a plain-text retry.
+            s.stop(cx);
+            let db = s.local.as_mut().unwrap();
+            db.select(row).unwrap();
+            assert_eq!(db.lines.len(), 2);
+            assert_eq!(db.lines[0].body, body);
+            assert!(db.lines[1].desktop_web && db.lines[1].task_window);
+            assert!(db.begin(body, true).is_err());
+            assert!(db.last_interrupted_task_window(row).unwrap());
+            let recheck = json!({"type":"chat.create","thread_id":thread,"browser_handoff":true,
+                "browser_source":"a".repeat(64), "message":crate::host::web_intent::HANDOFF_REVIEW,
+                "clientMessageId":"handoff-1"});
+            for (key, value) in [
+                ("browser_source", json!(null)),
+                ("browser_source", json!("bad")),
+                ("browser_task_window", json!(true)),
+                ("message", json!("点击提交")),
+            ] {
+                let mut invalid = recheck.clone();
+                invalid[key] = value;
+                assert!(s.host_submit(peer, &invalid, cx, None).is_err());
+            }
+            assert!(s.host_submit(peer, &recheck, cx, None).unwrap().is_none());
+            s.stop(cx);
+            assert!(
+                !s.local
+                    .as_ref()
+                    .unwrap()
+                    .last_interrupted_task_window(row)
+                    .unwrap()
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn ordinary_chat_continues_across_web_turns_but_respects_thread_ownership_and_template(
     cx: &mut TestAppContext,
 ) {

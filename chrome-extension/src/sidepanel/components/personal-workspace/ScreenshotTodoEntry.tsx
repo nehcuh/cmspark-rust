@@ -90,7 +90,7 @@ export function ScreenshotTodoEntry({ controller, connected, active, review, con
     }
     if (!receiver) {
       setConfirming('')
-      setError('当前 Companion 未提供处理目标指纹，无法在入口内确认。请更新 Companion，或前往活动记录授权待办识别。')
+      setError('当前桌面端未提供处理目标指纹，无法在入口内确认。请更新桌面端，或前往活动记录授权待办识别。')
       return
     }
     setSeenReceiver(receiver); setConfirming(action)
@@ -183,7 +183,7 @@ export function ScreenshotTodoEntry({ controller, connected, active, review, con
             setError('')
             const saved = await mutate('activity.import', { image_base64: preview.slice(preview.indexOf(',') + 1), expected_model_target: seenReceiver, once: true }, '截图已提交。', reply => {
               if (reply.source_id) { setSourceId(reply.source_id); setPreview(''); resetConfirmation() }
-              else setError('当前 Companion 未返回截图编号，请在活动记录核对并更新 Companion。')
+              else setError('当前桌面端未返回截图编号，请在活动记录核对并更新桌面端。')
             })
             if (!saved) setError('截图尚未确认提交，请核对处理目标后重试。')
           } }) : <button type="button" className="cm-p-button cm-p-primary" disabled={unavailable || (authorized ? !target : false)} onClick={async () => {
@@ -191,7 +191,7 @@ export function ScreenshotTodoEntry({ controller, connected, active, review, con
           setError('')
           const saved = await mutate('activity.import', { image_base64: preview.slice(preview.indexOf(',') + 1), expected_model_target: target }, '截图已提交。', reply => {
             if (reply.source_id) { setSourceId(reply.source_id); setPreview(''); resetConfirmation() }
-            else setError('当前 Companion 未返回截图编号，请在活动记录核对并更新 Companion。')
+            else setError('当前桌面端未返回截图编号，请在活动记录核对并更新桌面端。')
           })
           if (!saved) setError('截图尚未确认提交，请核对工作台提示后重试。')
         }}>识别待办</button>}

@@ -14,6 +14,7 @@ export async function sendComposerUpload(
   message: {
     type: "file.upload"
     threadId: string
+    fleet_after_run_id?: string
     files: Array<{ content: string }>
     clientMessageId?: string
     uploadId?: string
@@ -57,6 +58,7 @@ export async function sendComposerUpload(
     try {
       response = await send({
         type: "file.upload.part",
+        ...(message.fleet_after_run_id && { fleet_after_run_id: message.fleet_after_run_id }),
         thread_id: message.threadId,
         upload_id: uploadId,
         ...(clientId ? { id: clientId, client_message_id: clientId } : {}),
@@ -73,7 +75,7 @@ export async function sendComposerUpload(
         const { uploadId: _inlineOmit, ...inlineMessage } = message
         return send(inlineMessage)
       }
-      throw new Error("当前 Companion 版本不支持大附件，请更新后重试")
+      throw new Error("当前桌面端版本不支持大附件，请更新后重试")
     }
     if (!response?.ok) throw new Error("附件传输中断，请重新选择后上传")
   }
@@ -188,7 +190,7 @@ export function uploadSendFailureOps(opts: {
       ops.push({
         op: "background_error_notice",
         threadId: opts.uploadThreadId,
-        content: `\u274c ${opts.swErr || "Companion 未连接，无法上传文件"}`,
+        content: `\u274c ${opts.swErr || "桌面端未连接，无法上传文件"}`,
       })
     }
     return ops
@@ -197,7 +199,7 @@ export function uploadSendFailureOps(opts: {
   if (opts.sendOutcome === "refused") return ops
   ops.push({
     op: "error_bubble",
-    content: `\u274c ${opts.swErr || "Companion 未连接，无法上传文件"}`,
+    content: `\u274c ${opts.swErr || "桌面端未连接，无法上传文件"}`,
   })
   return ops
 }

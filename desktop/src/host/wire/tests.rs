@@ -411,16 +411,51 @@ fn stage_pairing(
     )
 }
 
-fn wait_for_enrollment(rx: &async_channel::Receiver<Event>) {
+fn wait_for_enrollment(rx: &async_channel::Receiver<Event>, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if let Ok(Event::Host(Update::Enrolled(bound))) = rx.try_recv() {
-            assert_eq!(bound, ID);
+            assert_eq!(bound, expected);
             break;
         }
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn replacing_extension_keeps_old_pairing_until_new_side_panel_confirms() {
+    #[cfg(target_os = "macos")]
+    if !in_dedicated_process() {
+        return;
+    }
+    let dir = isolated();
+    let (tx, rx) = async_channel::bounded(16);
+    let old = Server::start(dir.path(), 0, ID, tx.clone()).unwrap();
+    let port = old.port();
+    let old_code = Zeroizing::new(old.pairing_key().to_owned());
+    drop(old);
+    let pending = Server::replace_extension(dir.path(), tx.clone()).unwrap();
+    assert!(pending.extension_id().is_none());
+    assert!(pending.pairing_key() != old_code.as_str());
+    drop(pending);
+    assert!(key::resume(dir.path(), ID, port).unwrap().as_str() == old_code.as_str());
+    let next = Server::replace_extension(dir.path(), tx).unwrap();
+    let (mut panel, proof, confirm) = stage_pairing(next.port(), OTHER, next.pairing_key());
+    panel.send(proof).unwrap();
+    assert_eq!(fixture::read(&mut panel)["type"], "auth.enroll");
+    assert!(key::resume(dir.path(), ID, port).is_ok());
+    panel.send(confirm).unwrap();
+    assert_eq!(fixture::read(&mut panel)["type"], "auth.ok");
+    wait_for_enrollment(&rx, OTHER);
+    assert!(key::resume(dir.path(), ID, port).is_err());
+    assert!(
+        key::resume(dir.path(), OTHER, next.port())
+            .unwrap()
+            .as_str()
+            == next.pairing_key()
+    );
+    assert_eq!(next.extension_id(), Some(OTHER));
 }
 
 #[test]
@@ -441,7 +476,7 @@ fn confirmed_pairing_can_retry_the_original_code_when_the_final_reply_is_lost() 
     lost.send(confirm).unwrap();
     // Commit is observed on the desktop channel only. Never consume auth.ok
     // or store anything on the client before losing the socket.
-    wait_for_enrollment(&rx);
+    wait_for_enrollment(&rx, ID);
     drop(lost);
     assert!(!server.expired() && server.expires_in().is_none());
     assert!(key::resume(dir.path(), ID, port).unwrap().as_str() == code.as_str());
@@ -455,7 +490,7 @@ fn confirmed_pairing_can_retry_the_original_code_when_the_final_reply_is_lost() 
     drop(server);
     // A lost UI receipt leaves no database hint. The durable pin alone must
     // restore the original port and avoid asking for enrollment a second time.
-    let resumed = Server::pair_on(dir.path(), None, tx, [0, port]).unwrap();
+    let resumed = Server::pair_on(dir.path(), None, tx, &[0, port]).unwrap();
     assert_eq!(resumed.extension_id(), Some(ID));
     assert_eq!(resumed.port(), port);
     retry();
@@ -495,7 +530,7 @@ fn first_pairing_pins_only_after_proof_and_rechecks_concurrent_origins() {
     first.send(confirm).unwrap();
     assert_eq!(fixture::read(&mut first)["type"], "auth.ok");
     assert_eq!(server.extension_id(), Some(ID));
-    wait_for_enrollment(&rx);
+    wait_for_enrollment(&rx, ID);
     second.send(competing).unwrap();
     assert!(second.read().is_err());
     assert!(connect(&format!("chrome-extension://{OTHER}")).is_none());
@@ -509,7 +544,7 @@ fn first_pairing_pins_only_after_proof_and_rechecks_concurrent_origins() {
     assert_eq!(fixture::read(&mut retry)["type"], "auth.ok");
     drop(retry);
     drop(server);
-    let resumed = Server::pair_on(dir.path(), Some(OTHER), tx, [0, port]).unwrap();
+    let resumed = Server::pair_on(dir.path(), Some(OTHER), tx, &[0, port]).unwrap();
     assert_eq!(resumed.extension_id(), Some(ID));
     assert_eq!(resumed.port(), port);
     assert!(key::resume(dir.path(), ID, port).unwrap().as_str() == resumed.pairing_key());
@@ -519,14 +554,8 @@ fn first_pairing_pins_only_after_proof_and_rechecks_concurrent_origins() {
 fn expired_or_cancelled_first_pairing_leaves_no_durable_secret() {
     let dir = isolated();
     let (tx, _rx) = async_channel::bounded(16);
-    let mut server = Server::open(
-        dir.path(),
-        0,
-        Access::First(Duration::ZERO),
-        tx.clone(),
-        None,
-    )
-    .unwrap();
+    let mut server =
+        Server::open(dir.path(), &[0], Access::First(Duration::ZERO), tx.clone()).unwrap();
     assert!(server.expired());
     assert!(server.rotate().is_err());
     drop(server);
@@ -545,11 +574,30 @@ fn automatic_port_fallback_preserves_origin_constraints() {
     let (tx, _rx) = async_channel::bounded(2);
     let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = blocked.local_addr().unwrap().port();
-    let s = Server::pair_on(dir.path(), Some(ID), tx, [port, 0]).unwrap();
+    let s = Server::pair_on(dir.path(), Some(ID), tx, &[port, 0]).unwrap();
     assert_ne!(s.port(), port);
     assert_eq!(s.extension_id(), Some(ID));
     assert!(key::resume(dir.path(), ID, s.port()).is_ok());
     assert!(key::resume(dir.path(), ID, port).is_err());
+}
+
+#[test]
+fn fresh_pairing_uses_the_second_backup_only_when_both_earlier_ports_are_busy() {
+    assert_eq!(PAIRING_PORTS, &[23401, 23402, 23403]);
+    let dir = isolated();
+    let (tx, _rx) = async_channel::bounded(2);
+    let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let a = first.local_addr().unwrap().port();
+    let b = second.local_addr().unwrap().port();
+    assert!(Server::pair_on(dir.path(), None, tx.clone(), &[a, b]).is_err());
+    let pending = Server::pair_on(dir.path(), None, tx.clone(), &[a, b, 0]).unwrap();
+    let port = pending.port();
+    assert!(![a, b].contains(&port));
+    assert!(pending.pairing_key().ends_with(&format!(".{port}")));
+    assert!(pending.extension_id().is_none());
+    assert!(Server::pair_on(dir.path(), None, tx, &[a, b, port]).is_err());
+    assert!(key::remembered(dir.path()).unwrap().is_none());
 }
 
 #[test]
@@ -563,14 +611,53 @@ fn occupied_remembered_port_cannot_silently_change_the_pairing() {
     let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = blocked.local_addr().unwrap().port();
     let original = key::load(dir.path(), ID, port).unwrap();
-    for ports in [[0, port], [port, 0]] {
-        assert!(Server::pair_on(dir.path(), None, tx.clone(), ports).is_err());
+    for ports in [[port, 0, 0], [0, port, 0], [0, 0, port]] {
+        assert!(Server::pair_on(dir.path(), None, tx.clone(), &ports).is_err());
         assert!(key::resume(dir.path(), ID, port).unwrap() == original);
     }
+    let pending = Server::replace_on(dir.path(), tx.clone(), &[port, 0]).unwrap();
+    assert_ne!(pending.port(), port);
+    assert!(pending.extension_id().is_none());
+    assert!(
+        pending
+            .pairing_key()
+            .ends_with(&format!(".{}", pending.port()))
+    );
+    drop(pending);
+    assert!(key::resume(dir.path(), ID, port).unwrap() == original);
     drop(blocked);
-    let service = Server::pair_on(dir.path(), None, tx, [0, port]).unwrap();
+    let preferred = Server::replace_on(dir.path(), tx.clone(), &[0, port]).unwrap();
+    assert_eq!(preferred.port(), port);
+    drop(preferred);
+    let service = Server::pair_on(dir.path(), None, tx, &[0, 0, port]).unwrap();
     assert_eq!(service.extension_id(), Some(ID));
     assert!(service.pairing_key() == original.as_str());
+}
+
+#[test]
+fn moving_a_bound_port_is_reversible_until_the_same_panel_confirms() {
+    let dir = isolated();
+    let (tx, rx) = async_channel::bounded(16);
+    let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let original = busy.local_addr().unwrap().port();
+    let old = key::load(dir.path(), ID, original).unwrap();
+    assert!(Server::selected_port(dir.path(), original, ID, tx.clone()).is_err());
+    let attempt = Server::selected_port(dir.path(), 0, ID, tx.clone()).unwrap();
+    assert!(attempt.moving_port());
+    assert!(pairing_socket(attempt.port(), &format!("chrome-extension://{OTHER}")).is_none());
+    drop(attempt);
+    assert!(key::resume(dir.path(), ID, original).unwrap() == old);
+    let next = Server::selected_port(dir.path(), 0, ID, tx).unwrap();
+    let (mut panel, proof, confirm) = stage_pairing(next.port(), ID, next.pairing_key());
+    panel.send(proof).unwrap();
+    assert_eq!(fixture::read(&mut panel)["type"], "auth.enroll");
+    assert!(key::resume(dir.path(), ID, original).unwrap() == old);
+    panel.send(confirm).unwrap();
+    assert_eq!(fixture::read(&mut panel)["type"], "auth.ok");
+    wait_for_enrollment(&rx, ID);
+    assert!(!next.moving_port());
+    assert!(key::resume(dir.path(), ID, original).is_err());
+    assert!(key::resume(dir.path(), ID, next.port()).unwrap().as_str() == next.pairing_key());
 }
 
 #[test]

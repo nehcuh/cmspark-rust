@@ -184,7 +184,7 @@ function TranslationPanel({ meetingId }: { meetingId?: string }) {
     <label>译为 <select value={language} onChange={event => { stop(); setLanguage(event.target.value); setResult(""); setNotice("") }}>
       {languages.map(name => <option key={name}>{name}</option>)}
     </select></label>
-    {!connected && <span role="status">Companion 未连接</span>}
+    {!connected && <span role="status">桌面端未连接</span>}
     {!receiver && <div><button className="cm-p-button" type="button" disabled={!connected || !!working || (!meetingId && !source.trim())}
       onClick={prepare}>{working || "核对翻译接收方"}</button></div>}
     {receiver && <div style={{ display: "grid", gap: 6, overflowWrap: "anywhere" }}>

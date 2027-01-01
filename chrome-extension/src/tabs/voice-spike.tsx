@@ -283,7 +283,7 @@ export default function VoiceSpikePage() {
         <h2 style={s.h2}>Privacy ack (F-S1)</h2>
         <p style={s.privacy}>
           可选麦克风：浏览器将语音转成文字。转写可能使用 Chrome 语音服务（音频可能经网络发送至浏览器厂商），
-          <b>不经过</b> CMspark Companion。本 spike 仅本地展示文本，不发送 chat。
+          <b>不经过</b> CMspark 桌面端。本 spike 仅本地展示文本，不发送 chat。
         </p>
         <label style={s.check}>
           <input

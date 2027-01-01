@@ -1,4 +1,4 @@
-//! Capability policy, four-mode routing (`自动` / `公开浏览` / `我的 Chrome` / `仅对话`),
+//! Capability policy, four-mode routing (`自动` / `公开浏览` / `当前页` / `仅对话`),
 //! strict `BTreeSet<TaintClass>` union disclosure enforcement, and prompt-injection
 //! boundary checks (`docs/ROADMAP.md` §§3.1, 3.3, 3.6, §4 Phase 2B).
 
@@ -17,14 +17,14 @@ use crate::{
 use std::collections::BTreeSet;
 use url::Url;
 
-/// Four user-facing composer execution modes (`DESIGN.md` & `docs/ROADMAP.md` §4 Phase 2B).
+/// Three composer choices and a per-message Chrome route.
 ///
 /// Mode semantics:
 /// - `Auto` (`自动`): Public research & isolated headless browser as needed; NEVER silently
 ///   escalates into logged-in Chrome (asks before touching logged-in Chrome or pauses on login wall).
 /// - `PublicBrowse` (`公开浏览`): Anonymous public research & isolated headless browser only
 ///   (`taints == ∅` strictly enforced; NEVER touches logged-in Chrome).
-/// - `MyChrome` (`我的 Chrome`): Explicitly selected/authorized logged-in Chrome tabs only
+/// - `MyChrome` (`当前页`): Explicitly selected/authorized logged-in Chrome tabs only
 ///   (immediately unions `LoggedInChrome` taint; requires receiver disclosure grants).
 /// - `ChatOnly` (`仅对话`): No web tools (model connection still operates per user config;
 ///   never mislabeled as "离线").
@@ -63,8 +63,8 @@ impl TaskMode {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Auto => "自动",
-            Self::PublicBrowse => "公开浏览",
-            Self::MyChrome => "我的 Chrome",
+            Self::PublicBrowse => "查公开资料",
+            Self::MyChrome => "当前页",
             Self::ChatOnly => "仅对话",
         }
     }
@@ -112,7 +112,7 @@ impl TrustDomain {
             Self::ChatOnly => "仅对话",
             Self::PublicResearch => "公开研究",
             Self::IsolatedCdp => "独立浏览器",
-            Self::LoggedInChrome => "我的 Chrome",
+            Self::LoggedInChrome => "已连接的 Chrome",
             Self::LocalTools => "本机工具",
         }
     }
@@ -191,7 +191,7 @@ pub(crate) enum RouteDecision {
         reason: &'static str,
     },
     /// Stop before dispatching: user explicitly requested an action that requires
-    /// escalating to `我的 Chrome` (NEVER silently escalate from `自动` or `公开浏览`!).
+    /// escalating to `当前页` (NEVER silently escalate from `自动` or `公开浏览`!).
     RequireChromeEscalation {
         reason: String,
         suggested_display_url: Option<String>,
@@ -283,11 +283,57 @@ pub(crate) fn sanitize_display_url_str(raw: &str) -> String {
     }
 }
 
+// The Chrome action parser only accepts domains. A public IPv4 URL can be
+// opened in the isolated browser without granting access to a personal tab.
+fn isolated_ipv4(prompt: &str) -> Option<String> {
+    let rest = crate::host::web_intent::open_destination(prompt)?;
+    let raw = rest.split_ascii_whitespace().next()?;
+    if raw.len() > 512 || rest.matches("://").count() != 1 {
+        return None;
+    }
+    let address = raw.strip_prefix("https://")?.split('/').next()?;
+    let ip = address.parse::<std::net::Ipv4Addr>().ok()?;
+    if ip.to_string() != address
+        || !raw["https://".len()..]
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._~-".contains(&c))
+    {
+        return None;
+    }
+    let (url, _) = validate_public_https_url(raw, &EgressPolicy::Public).ok()?;
+    (url.as_str() == raw || url.as_str() == format!("{raw}/")).then(|| url.into())
+}
+
+#[cfg(test)]
+#[test]
+fn isolated_ipv4_uses_the_public_gate_without_personal_chrome() {
+    let prompt = "打开 https://8.8.8.8/robots.txt 并阅读正文";
+    assert_eq!(
+        explicit_public_browse_url(prompt).as_deref(),
+        Some("https://8.8.8.8/robots.txt")
+    );
+    assert!(!prompt_requires_logged_in_chrome(prompt));
+    for bad in [
+        "127.0.0.1",
+        "198.18.0.95",
+        "10.0.0.1",
+        "169.254.169.254",
+        "8.8.8.8:443",
+        "8.8.8.8/?q=1",
+        "8.8.8.8/../secret",
+        "8.8.8.8/ https://example.com",
+    ] {
+        assert!(explicit_public_browse_url(&format!("打开 https://{bad}")).is_none());
+    }
+}
+
 /// Extract an explicit public HTTPS target URL from the current user turn (ONLY when
 /// the user explicitly asks to open/browse a public page, never from history or web content).
 pub(crate) fn explicit_public_browse_url(prompt: &str) -> Option<String> {
     let intent = Intent::detect(prompt)?;
-    let target = intent.target.as_ref()?;
+    let Some(target) = intent.target.as_ref() else {
+        return isolated_ipv4(prompt);
+    };
     let raw = target.address();
     // Sites that are intrinsically personal/logged-in account spaces (e.g. X bookmarks)
     // are NOT routed to anonymous isolated browsing.
@@ -317,13 +363,25 @@ pub(crate) fn prompt_requires_logged_in_chrome(prompt: &str) -> bool {
     }
     // Requests explicitly targeting current/open Chrome tabs or listing tabs (without a
     // standalone public HTTPS URL) require the user's logged-in Chrome session.
-    intent.target.is_none() && desktop_web::needs_chrome(prompt, true)
+    intent.target.is_none()
+        && isolated_ipv4(prompt).is_none()
+        && desktop_web::needs_chrome(prompt, true)
 }
 
 /// Detect whether the prompt asks for interactive public page browsing (scrolling, clicking,
 /// opening a specific public URL) rather than simple static search/read.
 pub(crate) fn prompt_prefers_isolated_cdp(prompt: &str) -> Option<String> {
     explicit_public_browse_url(prompt)
+}
+
+fn public_consent_hint(surface: ResearchSurface) -> &'static str {
+    match surface {
+        ResearchSurface::Main => {
+            "请在输入框下方开启「自动联网」（窄窗显示「联网」），核对后再发送。"
+        }
+        ResearchSurface::Mini => "请在小窗点「联网」，核对后再发送。",
+        ResearchSurface::Sidepanel => "请在桌面端「浏览器扩展」中开启「侧栏公开研究」。",
+    }
 }
 
 /// Unified host-side Capability Policy engine (`docs/ROADMAP.md` §§3.1, 3.3).
@@ -407,7 +465,7 @@ impl CapabilityPolicy {
             };
         }
 
-        // 2. `我的 Chrome` (`MyChrome`): Explicitly authorized logged-in Chrome only.
+        // 2. `当前页` (`MyChrome`): Explicitly authorized logged-in Chrome only.
         if input.mode == TaskMode::MyChrome {
             if !input.chrome_connected {
                 return RouteDecision::Deny {
@@ -418,9 +476,8 @@ impl CapabilityPolicy {
             if !input.chrome_authorized {
                 return RouteDecision::Deny {
                     code: "chrome_not_authorized",
-                    reason:
-                        "当前模型尚未获准使用 Chrome 网页工具，请先授权或改用「公开浏览」模式。"
-                            .into(),
+                    reason: "当前模型尚未获准使用 Chrome 网页工具，请先授权或改用「查公开资料」。"
+                        .into(),
                 };
             }
             // Enforce receiver disclosure for existing context taints AND prospective
@@ -440,7 +497,7 @@ impl CapabilityPolicy {
                 initial_public_url: None,
                 search_providers: Vec::new(),
                 proxy_compat: false,
-                reason: "已显式选择「我的 Chrome」模式，并完成连接与接收方外发授权校验。",
+                reason: "已选择本轮使用「当前页」，并完成连接与接收方外发授权校验。",
             };
         }
 
@@ -464,8 +521,17 @@ impl CapabilityPolicy {
                 };
             }
             if prompt_requires_logged_in_chrome(input.prompt) {
+                if crate::host::web_intent::open_destination(input.prompt).is_some_and(|s| {
+                    s.starts_with("https://") && explicit_public_browse_url(input.prompt).is_none()
+                }) && !is_logged_in_account_target(input.prompt)
+                {
+                    return RouteDecision::Deny {
+                        code: "unsupported_public_url",
+                        reason: "无法直接打开这个网址。请只提供一个公开 HTTPS 地址，去掉参数、锚点和端口号，或选择「仅对话」。".into(),
+                    };
+                }
                 return RouteDecision::RequireChromeEscalation {
-                    reason: "该请求涉及你当前已打开或需要登录的 Chrome 标签页。「公开浏览」模式不会访问你的 Chrome 登录态，如需继续请手动切换到「我的 Chrome」。".into(),
+                    reason: "该请求涉及你当前已打开或需要登录的 Chrome 标签页。「查公开资料」不会访问你的 Chrome 登录态，可在 Chrome 侧栏继续，或点「当前页」核对目标标签页。".into(),
                     suggested_display_url: None,
                 };
             }
@@ -476,8 +542,9 @@ impl CapabilityPolicy {
                 return RouteDecision::Deny {
                     code: "public_research_receiver_ungranted",
                     reason: format!(
-                        "当前模型（{}）尚未授权公开联网与独立公开浏览，请先在设置中授权。",
-                        input.receiver.model
+                        "当前模型（{}）尚未获准查询公开网页。{}",
+                        input.receiver.model,
+                        public_consent_hint(input.surface)
                     ),
                 };
             }
@@ -489,9 +556,10 @@ impl CapabilityPolicy {
                 ) {
                     return RouteDecision::Deny {
                         code: "surface_not_consented",
-                        reason:
-                            "当前入口尚未开启公开浏览授权，请先开启该入口的公开联网开关后再试。"
-                                .into(),
+                        reason: format!(
+                            "当前入口尚未开启公开浏览。{}",
+                            public_consent_hint(input.surface)
+                        ),
                     };
                 }
                 if !input.isolated_cdp_available {
@@ -523,17 +591,30 @@ impl CapabilityPolicy {
                         reason: "公开浏览模式：使用匿名公开研究检索与核验公开来源。",
                     };
                 }
-                Err(_) if input.isolated_cdp_available => {
-                    return RouteDecision::Deny {
-                        code: "search_provider_not_consented",
-                        reason: "尚未为当前入口与模型授权公开搜索服务商，请先授权公开研究，或直接提供要打开的公开 HTTPS 网址。".into(),
-                    };
-                }
                 Err(_) => {
+                    let reason = if !Self::surface_allows_isolated_cdp(
+                        input.research_consent,
+                        input.surface,
+                        input.receiver,
+                    ) {
+                        format!(
+                            "当前入口尚未开启公开搜索。{}",
+                            public_consent_hint(input.surface)
+                        )
+                    } else if input.isolated_cdp_available
+                        && input.surface != ResearchSurface::Sidepanel
+                    {
+                        "当前仅允许直连公开网址。请提供要打开的公开 HTTPS 网址，或在「浏览器扩展」中授权搜索商。".into()
+                    } else {
+                        "尚未授权公开搜索。请在桌面端「浏览器扩展」中授权搜索商。".into()
+                    };
                     return RouteDecision::Deny {
-                        code: "public_research_disabled",
-                        reason: "尚未授权当前入口与模型的公开研究服务商，请先在设置中开启并授权。"
-                            .into(),
+                        code: if input.isolated_cdp_available {
+                            "search_provider_not_consented"
+                        } else {
+                            "public_research_disabled"
+                        },
+                        reason,
                     };
                 }
             }
@@ -568,7 +649,7 @@ impl CapabilityPolicy {
 
         if prompt_requires_logged_in_chrome(input.prompt) {
             return RouteDecision::RequireChromeEscalation {
-                reason: "该请求涉及你的 Chrome 标签页或登录态页面。「自动」模式不会静默读取已登录 Chrome，请先确认切换到「我的 Chrome」并选择目标标签页。".into(),
+                reason: "该请求涉及你的 Chrome 标签页或登录态页面。「自动」模式不会静默读取已登录 Chrome，可在 Chrome 侧栏继续，或点「当前页」核对目标标签页。".into(),
                 suggested_display_url: None,
             };
         }

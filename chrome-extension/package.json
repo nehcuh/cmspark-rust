@@ -12,7 +12,7 @@
     "icons": "node scripts/generate-icons.mjs",
     "prebuild": "node scripts/generate-icons.mjs --extension-only",
     "build": "tsc --noEmit && plasmo build",
-    "postbuild": "node scripts/write-media-notice.mjs",
+    "postbuild": "node scripts/write-media-notice.mjs && node scripts/version-worker.mjs",
     "package": "plasmo package"
   },
   "dependencies": {

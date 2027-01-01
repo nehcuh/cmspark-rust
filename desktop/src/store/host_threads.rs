@@ -3,6 +3,16 @@
 use super::*;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
+    // Upgrade the previous version's interrupted lookups while their route
+    // records are still available. Missing receipts never imply a search.
+    let import_queries: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_diagnostics')
+             AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='public_query_turns')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
     db.execute_batch("
     BEGIN IMMEDIATE;
     CREATE TABLE IF NOT EXISTS host_threads(
@@ -29,6 +39,12 @@ pub(super) fn init(db: &Connection) -> Result<()> {
       line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE
     );
     CREATE TABLE IF NOT EXISTS desktop_web_turns(
+      line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS desktop_task_window_turns(
+      line INTEGER PRIMARY KEY REFERENCES desktop_web_turns(line) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS public_query_turns(
       line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE
     );
     CREATE TABLE IF NOT EXISTS host_files(
@@ -82,8 +98,17 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     INSERT INTO host_messages(line,thread,created) SELECT l.id,l.thread,t.updated FROM lines l
       JOIN threads t ON l.thread=t.id WHERE NOT EXISTS(SELECT 1 FROM host_messages m WHERE m.line=l.id);
     UPDATE host_threads SET metadata=json_set(metadata,'$.loop_state.status','stopped_user')
-      WHERE json_extract(metadata,'$.loop_state.status')='active';
-    COMMIT;").map_err(db_error)?;
+      WHERE json_extract(metadata,'$.loop_state.status')='active';").map_err(db_error)?;
+    if import_queries {
+        db.execute_batch(
+            "INSERT OR IGNORE INTO public_query_turns(line)
+             SELECT l.id FROM native_diagnostics d JOIN lines l ON l.id=d.line
+             WHERE l.user=0 AND l.state<>'' AND d.stage='route'
+               AND d.delivery_mode IN ('public_research','isolated_cdp');",
+        )
+        .map_err(db_error)?;
+    }
+    db.execute_batch("COMMIT;").map_err(db_error)?;
     #[cfg(feature = "native-runtime")]
     super::migrate::protect_legacy_imports(db).map_err(db_error)?;
     Ok(())
@@ -120,9 +145,15 @@ fn title(alias: &Value) -> Result<String> {
 }
 
 #[cfg(feature = "native-runtime")]
+mod branch;
+#[cfg(feature = "native-runtime")]
 pub(crate) mod manage;
 #[cfg(feature = "native-runtime")]
 mod protocol;
+#[cfg(feature = "native-runtime")]
+mod recycle;
+#[cfg(feature = "native-runtime")]
+pub(crate) use recycle::Recycled;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod reviews;
 #[cfg(feature = "native-runtime")]

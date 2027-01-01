@@ -1,22 +1,24 @@
 // After nvm use: CMSPARK_TEST_CHROME=/path/to/Chrome-for-Testing node
 // tests/integration/host-browser-real.mjs /absolute/path/to/the/standalone/Rust/test/binary
-// The real production extension drives the test page. The runner attaches only
-// to its own extension UI and never to the tab owned by chrome.debugger.
+// The real production extension drives the test page. The runner can type in
+// the everyday fixture while the extension operates a different window.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { createHash, createPrivateKey, X509Certificate } from "node:crypto"
 import { once } from "node:events"
-import { mkdirSync, writeFileSync, readdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, writeFileSync, readdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 import { createServer as createSecureServer } from "node:https"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { answerMini, exerciseMiniWindows, miniPaths } from "./host-mini-window.mjs"
 import { reviewThread, reviewPath, reviewModel, exerciseReview } from "./host-browser-review.mjs"
+import { expectsInline, inlineReview } from "./browser-inline-review.mjs"
+import { containsDailyDraft, localSearch, typeInOriginalTab } from "./browser-foreground.mjs"
 
 const extension = realpathSync(process.env.CMSPARK_TEST_EXTENSION ||
   fileURLToPath(new URL("../../../chrome-extension/build/chrome-mv3-prod", import.meta.url)))
@@ -59,6 +61,7 @@ async function wait(name, test) {
 
 const base = "chrome-extension://" + extensionId + "/"
 const pageEvents = []
+const windowClicks = []
 const phrase = "测试🌱"
 const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</title>' +
   '<main><h1>Local fixture</h1><section hidden>HIDDEN_SECTION</section><aside style="opacity:0">suppressed</aside><input aria-label="Search"><button>Another</button><button draggable=true>Apply</button>' +
@@ -240,6 +243,7 @@ function decide(request) {
     return { id: "call-" + issued.length, type: "function", function: { name, arguments: JSON.stringify(args) } }
   }
   if (flow.startsWith("window-")) {
+    assert(!containsDailyDraft(request), "daily draft sent to the model")
     const id = Number(request.messages[0].content.match(/标签编号 (\d+)/)?.[1])
     assert(id > 0 && id !== tabId)
     assert.match(request.messages[0].content, /仅使用该任务窗口/)
@@ -307,7 +311,18 @@ function decide(request) {
   }
   if(flow.startsWith("article-")){
     const targetOrigin=new URL(articleTarget).origin
-    assert(!JSON.stringify(request.messages).includes("ch01-") && !JSON.stringify(request.messages).includes("article_url"))
+    // No path disclosure from listing, snapshots or navigation. Only the
+    // separately reviewed page excerpt carries its displayed source URL.
+    const checked = structuredClone(request.messages)
+    if (flow === "article-open" && round === 5) {
+      const last = checked.at(-1)
+      assert.equal(last.role, "tool")
+      const receipt = JSON.parse(last.content)
+      assert.equal(receipt.data.display_url, articleTarget)
+      delete receipt.data.display_url
+      last.content = JSON.stringify(receipt)
+    }
+    assert(!JSON.stringify(checked).includes("ch01-") && !JSON.stringify(checked).includes("article_url"))
     switch(round++){
       case 0: return [tool("list_tabs")]
       case 1:
@@ -594,14 +609,22 @@ async function confirm(name, action = "allow", stage) {
     await wait("model tool " + name, () => issued.length)
     assert.equal(issued.shift(), name)
   }
-  if (!cockpit || !(await send("Target.getTargets")).targetInfos.some(t => t.targetId === cockpit.id)) {
-    cockpit = await attach("tabs/cockpit.html")
+  const inline = flow !== "outbound" && expectsInline(name, flow.startsWith("window-"))
+    ? await inlineReview(panel.read, wait, name, action) : null
+  let read, call, code, preview
+  if (inline) {
+    preview = inline.preview
+  } else {
+    if (!cockpit || !(await send("Target.getTargets")).targetInfos.some(t => t.targetId === cockpit.id)) {
+      cockpit = await attach("tabs/cockpit.html")
+    }
+    read = cockpit.read
+    call = cockpit.call
+    if(stage==="save") await wait("download review",()=>read('document.querySelector("section pre")?.innerText.includes("第 2 步")'))
+    if(stage===2) await wait("second review",()=>read('document.querySelector("section pre")?.innerText.includes("第 2 步")'))
+    code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
+    preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
   }
-  const { read, call } = cockpit
-  if(stage==="save") await wait("download review",()=>read('document.querySelector("section pre")?.innerText.includes("第 2 步")'))
-  if(stage===2) await wait("second review",()=>read('document.querySelector("section pre")?.innerText.includes("第 2 步")'))
-  const code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
-  const preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
   if (flow === "outbound") {
     assert(preview.includes("外部助手") && preview.includes("对方服务"))
     assert(!preview.includes("untrusted-test-client"))
@@ -662,6 +685,20 @@ async function confirm(name, action = "allow", stage) {
   if (name === "type") assert(preview.includes(phrase) && preview.includes("Search"))
   if (name === "click" || name === "get_element_info") {
     assert(preview.includes(flow === "fields" ? (round === 3 ? "Search" : "View") : "Apply"))
+  }
+  if (inline) {
+    const point = await wait("visible " + name, () => panel.read(`(() => {
+      const button = document.querySelector(${JSON.stringify(inline.selector)})
+      if (!button?.offsetWidth || button.disabled) return
+      button.scrollIntoView({block:"center",behavior:"instant"})
+      const r = button.getBoundingClientRect(), x = r.x+r.width/2, y = r.y+r.height/2
+      if (button.contains(document.elementFromPoint(x,y))) return { x, y }
+    })()`))
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await panel.call("Input.dispatchMouseEvent", { type, ...point, button:"left", clickCount:1 })
+    }
+    console.log("Reviewed in panel", name, action)
+    return
   }
   const click = async target => {
     const point = await wait("enabled " + target, () => read('(()=>{const input=document.querySelector("input[maxlength=\\"6\\"]");const el=' +
@@ -961,15 +998,16 @@ async function exerciseBrowser() {
       }
       if(req.url==="/change-link"){changeLink=()=>res.end(articleFinal);return}
       if(req.url==="/link-changed"){linkChanged=true;return res.end()}
+      if(req.url==="/window-click"){windowClicks.push(flow);return res.end()}
       if([articleTarget,articleRedirect,articleFinal].includes(address)) {
         articleRequests.push(address)
         if(req.headers.referer) failure=Error("The new tab leaked the source referrer")
         if(address===articleRedirect) return res.writeHead(302,{"Location":articleFinal}).end()
         res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store"})
         if(flow==="window-task") return res.end(`<!doctype html><title>Task</title><button type=button
-          onclick="setTimeout(()=>document.body.insertAdjacentHTML('beforeend','<main>WINDOW_RECEIPT</main>'),80)">Apply</button>`)
+          onclick="fetch('/window-click');setTimeout(()=>document.body.insertAdjacentHTML('beforeend','<main>WINDOW_RECEIPT</main>'),80)">Apply</button>`)
         if(flow==="window-ignored" || flow==="window-takeover") return res.end(`<!doctype html><title>Task</title>
-          <button type=button onclick="if(event.isTrusted) document.body.append('TRUSTED')">Apply</button>`)
+          <button type=button onclick="fetch('/window-click');if(event.isTrusted) document.body.append('TRUSTED')">Apply</button>`)
         return res.end('<!doctype html><title>Local docs</title><p>SYNTHETIC_ARTICLE</p>')
       }
       return res.writeHead(404).end()
@@ -993,7 +1031,7 @@ async function exerciseBrowser() {
     if (req.url === "/") return res.end(fixture)
     if (req.url === "/apply") return res.end('<!doctype html><title>Test form</title><main><button onclick="document.querySelector(\'p\').textContent=\'RESULT_APPLIED\'">Apply</button><p>Initial</p></main>')
     if (req.url === "/desktop-items") {
-      return res.end("<!doctype html><title>Saved items</title><main>" +
+      return res.end("<!doctype html><title>Saved items</title>" + localSearch + "<main>" +
         desktopItems.map(item => "<p>" + item + "</p>").join("") +
         "<p hidden>HIDDEN_ITEM_SECRET</p></main>")
     }
@@ -1118,8 +1156,12 @@ async function exerciseBrowser() {
   // Project only fixed stage/error labels. Never retain prompts, nonces, file data or raw errors.
   await panel.read(`(()=>{
     window.events=[]
+    let stopRequest
     chrome.runtime.onMessage.addListener(m=>{
       let stage
+      if (m.type==="security.confirmation.request" && m.thread_id==="stop") stopRequest=m.confirmation_id
+      if (m.type==="security.confirmation.resolved" && stopRequest && stopRequest===m.confirmation_id && m.approved===false)
+        stage="stop_resolved"
       if (m.type === "security.confirmation.request" && m.browser_task_window) stage="window:"+m.tool_name
       if (m.type === "chat.done" && m.content?.includes(${JSON.stringify(desktopItems.join(", "))})) stage = "three_items"
       if(m.type==="security.confirmation.request" && m.thread_id?.startsWith("mcp-")) stage=m.tool_name
@@ -1130,12 +1172,16 @@ async function exerciseBrowser() {
         stage=error.includes("Chrome 未确认成功")?"chrome_refused":error.includes("浏览器回执无效")?"bad_receipt":
           error.includes("请重新确认标签页")?"stale_tab":error.includes("到期")?"expired":"other_error"
       }
+      if(m.type==="security.confirmation.request" && m.browser_inline_review &&
+        (m.nonce_challenge || m.full_preview || m.code_preview)) stage="private_review_broadcast"
       events.push([m.type,m.thread_id||m.thread?.id,m.request_type,m.stop_thread,m.stop_thread_id,stage])
     })
   })()`)
+  const sendToExtension = m => panel.read("chrome.runtime.sendMessage(" + JSON.stringify(m) + ")")
   const message = async m => {
-    const answer = await panel.read("chrome.runtime.sendMessage(" + JSON.stringify(m) + ")")
+    const answer = await sendToExtension(m)
     assert.equal(answer?.ok, true)
+    return answer
   }
   // No extension ID is sent to Rust. Exercise the same password field, paste
   // handler and service-worker probe as a user, with a throwaway clipboard event.
@@ -1221,11 +1267,16 @@ async function exerciseBrowser() {
   await visit("/desktop-items")
   flow = "panel-read"
   round = 0
+  const cockpits = async () => (await send("Target.getTargets")).targetInfos
+    .filter(t => t.url === base + "tabs/cockpit.html").map(t => t.targetId)
+  const beforeRead = await cockpits()
   await writeQuestion(onPage)
   await clickUI('button[title="发送"]')
   await confirm("list_tabs")
   await confirm("get_page_text")
   await contextDone(4)
+  assert((await cockpits()).every(id => beforeRead.includes(id)), "reading must not open a cockpit")
+  assert(!await panel.read('events.some(e=>e[5]==="private_review_broadcast")'))
   assert.equal(round, 3)
   assert.equal(issued.length, 0)
   console.log("PASS ordinary question in extension finds the right loopback page and returns only visible items")
@@ -1235,17 +1286,26 @@ async function exerciseBrowser() {
   await wait("automatic passive matches on send",()=>panel.read('!!document.querySelector("[data-testid=context-skip]")'))
   assert.equal(round,3)
   assert(await panel.read('document.querySelector("[data-testid=context-submit]").closest("fieldset").innerText.includes("route-check")'))
-  await writeQuestion(windowAction)
+  await writeQuestion("")
   assert(await panel.read('!document.querySelector("[data-testid=context-skip]")'))
   console.log("PASS current-page question suggests local matches before sending and editing dismisses the choice")
   flow = "window-task"
   round = 0
   await clickUI('[data-testid=browser-window]')
   await wait("task window selected",()=>panel.read('document.querySelector("[data-testid=browser-window]")?.checked && document.body.innerText.includes("共享登录")'))
+  await writeQuestion("点击当前网页")
+  await wait("no silent switch to current page",()=>panel.read('document.querySelector("[data-testid=browser-window]")?.checked && document.body.innerText.includes("取消后台窗口") && document.querySelector(\'button[title="发送"]\')?.disabled'))
+  assert.equal(round,0)
+  await writeQuestion(windowAction)
+  assert(await panel.read('document.querySelector("[data-testid=browser-window]")?.checked'))
   await send("Target.activateTarget",{targetId:page.targetId})
   const originalWindow=await panel.read("chrome.tabs.get("+tabId+").then(t=>t.windowId)")
   await panel.read("chrome.windows.update("+originalWindow+",{focused:true})")
   const initialWindow=await panel.read("chrome.windows.getLastFocused().then(w=>w.id)")
+  assert.equal(initialWindow,originalWindow)
+  const originalTab = async () => panel.read(`chrome.tabs.get(${tabId}).then(t=>[t.active,t.windowId,t.url])`)
+  const beforeTask = await originalTab()
+  assert.deepEqual(beforeTask, [true, originalWindow, origin + "/desktop-items"])
   issued.push("create_tab")
   await clickUI('button[title="发送"]')
   for (const tool of ["create_tab","get_interactive_snapshot","click","wait_for","get_page_text"]) {
@@ -1259,17 +1319,28 @@ async function exerciseBrowser() {
         [task.windowId!==original.windowId,task.active,original.active,(await chrome.windows.get(task.windowId)).focused])`)
       assert.deepEqual(state,[true,true,true,false])
     }
-    await clickUI('[data-minimal-confirm] button')
+    assert.deepEqual(await originalTab(),beforeTask)
+    if (tool === "click") {
+      assert.deepEqual(windowClicks, [])
+      assert.equal(await panel.read("chrome.windows.getLastFocused().then(w=>w.id)"),initialWindow)
+      await typeInOriginalTab(send, page.targetId, beforeTask[2])
+    }
+    if (!expectsInline(tool, true)) await clickUI('[data-minimal-confirm]:not([data-testid=browser-inline-review]) button')
     await confirm(tool)
     await wait("approval cleared "+tool,()=>issued.length>0 || panel.read('!document.querySelector("[data-minimal-confirm]")'))
   }
   await contextDone(5)
   assert.equal(round,5)
   assert.deepEqual(articleRequests.splice(0),[articleTarget])
+  assert.deepEqual(windowClicks.splice(0),["window-task"])
+  assert.deepEqual(await originalTab(),beforeTask)
+  await typeInOriginalTab(send, page.targetId, beforeTask[2], true)
+  console.log("PASS daily tab accepts a private search draft during review, retains it and accepts continued typing")
   assert.equal(await panel.read(`chrome.debugger.getTargets().then(t=>t.some(v=>[${tabId},${articleTab}].includes(v.tabId)&&v.attached))`),false)
   await panel.read("chrome.tabs.remove("+articleTab+")")
   await send("Target.activateTarget",{targetId:page.targetId})
   console.log("PASS explicit window stays unfocused, original active tab survives, no debugger, scoped controls and async readback")
+  let expiredToken
   for (const kind of ["window-ignored","window-takeover"]) {
     await sleep(850)
     flow=kind
@@ -1282,18 +1353,37 @@ async function exerciseBrowser() {
       await wait("scoped approval "+name,()=>panel.read('events.some(e=>e[1]==='+JSON.stringify(kind)+'&&e[5]==='+JSON.stringify("window:"+name)+')'))
       if(name==="get_interactive_snapshot")
         articleTab=await wait("original working tab",()=>panel.read("chrome.tabs.query({}).then(t=>t.find(v=>v.url==="+JSON.stringify(articleTarget)+")?.id)"))
-      if(name==="click" && kind==="window-takeover") {
-        assert.equal(issued.shift(),"click")
-        await message({type:"browser.window.takeover",threadId:kind,user_gesture:true})
-        await received("chat.aborted")
-        break
+      if(name==="click") {
+        const status=()=>message({type:"browser.window.status",threadId:kind})
+        const current=await status()
+        assert.equal(current.state,"running")
+        assert(typeof current.token==="string" && current.token.length>0)
+        if(kind==="window-ignored") {
+          expiredToken=current.token
+        } else {
+          const takeover={type:"browser.window.takeover",threadId:kind,user_gesture:true}
+          assert(expiredToken && current.token!==expiredToken)
+          for(const attempt of [takeover,{...takeover,token:expiredToken}]) {
+            assert.equal((await sendToExtension(attempt))?.ok,false)
+            const after=await status()
+            assert(after.state==="running" && after.token===current.token)
+            assert.deepEqual(windowClicks,[])
+          }
+          console.log("PASS missing or previous task token cannot interrupt the active task or release its click")
+          assert.equal(issued.shift(),"click")
+          await message({...takeover,token:current.token})
+          await received("chat.aborted")
+          break
+        }
       }
-      await clickUI('[data-minimal-confirm] button')
+      if (!expectsInline(name, true)) await clickUI('[data-minimal-confirm]:not([data-testid=browser-inline-review]) button')
       await confirm(name)
     }
     if(kind==="window-ignored") await received("chat.error")
     assert.equal(round,2)
     assert.deepEqual(articleRequests.splice(0),[articleTarget])
+    assert.deepEqual(windowClicks.splice(0),kind==="window-takeover"?[]:[kind])
+    assert.deepEqual(await originalTab(),beforeTask)
     assert.equal(await panel.read("chrome.tabs.get("+articleTab+").then(t=>t.url)"),articleTarget)
     await panel.read("chrome.tabs.remove("+articleTab+")")
     await panel.read("chrome.windows.update("+originalWindow+",{focused:true})")
@@ -1356,7 +1446,19 @@ async function exerciseBrowser() {
   console.log("PASS explicit HTTPS request refused without network access, then opened in a new tab and read after separate approval")
   await panel.read("chrome.tabs.update("+tabId+",{url:"+JSON.stringify(articleSource)+"})")
   await wait("local documentation fixture",()=>panel.read("chrome.tabs.get("+tabId+").then(t=>t.url==="+JSON.stringify(articleSource)+"&&t.status==='complete')"))
-  await panel.read('(()=>{window.articleWarning=false;chrome.runtime.onMessage.addListener(m=>{if(m.type==="chat.error"&&m.thread_id==="article-redirect")window.articleWarning=String(m.error).includes("手动关闭不需要的页面")&&!String(m.error).includes("ch01-")})})()')
+  await panel.read(`(() => {
+    window.articleWarning = null
+    chrome.runtime.onMessage.addListener(m => {
+      if (m.type !== "chat.error" || m.thread_id !== "article-redirect") return
+      const error = String(m.error)
+      window.articleWarning = {
+        privatePath: error.includes("ch01-"),
+        specific: error.includes("手动关闭不需要的页面") && error.includes("勿重复操作"),
+        uncertain: m.interrupted === true && m.outcome_unknown === true &&
+          error.includes("请人工检查页面结果") && error.includes("勿自动重试")
+      }
+    })
+  })()`)
   for (const kind of ["article-denied","article-redirect","article-open","article-stale"]) {
     flow=kind
     await send("Target.activateTarget", { targetId: page.targetId })
@@ -1369,7 +1471,12 @@ async function exerciseBrowser() {
       await confirm("get_page_text")
     }
     await received(kind==="article-redirect"?"chat.error":"chat.done")
-    if(kind==="article-redirect") assert.equal(await panel.read("window.articleWarning"),true)
+    if(kind==="article-redirect") {
+      const warning = await panel.read("window.articleWarning")
+      assert(warning && !warning.privatePath && (warning.specific || warning.uncertain),
+        "a redirect must warn the user to check manually and not replay the action")
+      console.log("Redirect guidance", warning.specific ? "background tab" : "uncertain result")
+    }
     assert.equal(round,kind==="article-open"?6:kind==="article-denied"||kind==="article-stale"?4:3)
     assert.deepEqual(articleRequests.splice(0),kind==="article-open"?[articleTarget]:
       kind==="article-redirect"?[articleRedirect,articleFinal]:[])
@@ -1384,7 +1491,7 @@ async function exerciseBrowser() {
   }
   console.log("PASS document link reviewed once, denial, changed href and redirected receipt refused, background tab read only after fresh approvals")
   // Submit through the desktop composer while Chrome is on another thread.
-  // Two independent Cockpit prompts are required even with a panel cruise grant.
+  // Two independent reviews are required even with a panel cruise grant.
   await visit("/desktop-items")
   flow = "desktop-web"
   round = 0
@@ -1446,7 +1553,10 @@ async function exerciseBrowser() {
   await start()
   await confirm("list_tabs", "stop")
   await received("chat.aborted")
-  assert(await panel.read('events.some(([k,,,s,t])=>k==="security.confirmation.response"&&s&&t==="stop")'))
+  // Sender documents do not receive their own runtime messages. Verify the
+  // host resolved this exact review without granting it and stopped only once.
+  assert.equal(await panel.read('events.filter(e=>e[5]==="stop_resolved").length'), 1)
+  assert.equal(await panel.read('events.filter(([k,t])=>k==="chat.aborted"&&t==="stop").length'), 1)
   assert.equal(round, 1)
   assert.deepEqual(pageEvents, [])
   console.log("PASS stop cancels the entire task without another model request")
@@ -1762,11 +1872,24 @@ async function exerciseBrowser() {
 try {
   await exerciseBrowser()
 } catch (e) {
-  console.error("FAIL", e.message, "model rounds", round, "page events", pageEvents)
+  console.error("FAIL", flow, e.stack?.match(/host-browser-real\.mjs:\d+/)?.[0],
+    e.message, "model rounds", round, "page events", pageEvents)
+  if (panel && flow === "article-redirect") {
+    console.error("Redirect checkpoints", { requests: articleRequests.length,
+      labels: await panel.read('events.filter(e=>e[1]==="article-redirect" && e[5]).map(e=>e[5])') })
+  }
   if(panel && downloadCases.includes(flow)){
     const stages=await panel.read(`events.filter(row=>row[1]===${JSON.stringify(flow)}&&row[5]).slice(-4).map(row=>row[5])`).catch(()=>["panel_unavailable"])
+    const review=await cockpit?.read(`({
+      visible: !document.hidden,
+      hasInput: !!document.querySelector('input[maxlength="6"]'),
+      first: document.body.innerText.includes("第 1 步"),
+      second: document.body.innerText.includes("第 2 步"),
+      file: document.body.innerText.includes("browser_download"),
+      read: !!document.querySelector('[data-testid="browser-inline-review"]')
+    })`).catch(()=>undefined)
     console.error("Download checkpoints", {flow, stages, redirects:fileRequests.filter(x=>x==="/redirect.txt").length,
-      reports:fileRequests.filter(x=>x==="/report.txt").length})
+      reports:fileRequests.filter(x=>x==="/report.txt").length, review})
   }
   if (panel) console.error("Frame types", await panel.read("events.slice(-12).map(x=>x[2]||x[0])").catch(() => []))
   process.exitCode = 1
@@ -1782,5 +1905,18 @@ try {
     if (rust.exitCode !== 0) { rust.kill(); process.exitCode = 1 }
   }
   for (const server of hosts) { server.closeAllConnections(); server.close() }
-  rmSync(profile, { recursive: true, force: true, maxRetries: 3 })
+  // On Windows a final Chrome process may write to AppData after browser exit.
+  // Retry the whole directory, not just rmdir on the previously empty root.
+  for (let attempt = 0; existsSync(profile); attempt++) {
+    assert.equal(dirname(profile), realpathSync(tmpdir()))
+    assert.match(basename(profile), /^cm-browser-real-[a-zA-Z0-9]{6}$/)
+    assert(!lstatSync(profile).isSymbolicLink() && realpathSync(profile) === profile)
+    try {
+      rmSync(profile, { recursive: true, force: true, maxRetries: 3 })
+      break
+    } catch (error) {
+      if (attempt >= 4 || !["ENOTEMPTY", "EBUSY", "EPERM"].includes(error.code)) throw error
+      await sleep(250 * (attempt + 1))
+    }
+  }
 }

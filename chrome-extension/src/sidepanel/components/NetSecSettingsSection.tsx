@@ -141,7 +141,7 @@ export function NetSecSettingsSection() {
           if (channel || resp?.ok === false) {
             retirePendingOp()
             setBusy(null)
-            reportStatus(channel || resp?.error || "本对话扫描授权请求未送达，请检查 Companion 连接", "alert")
+            reportStatus(channel || resp?.error || "本对话扫描授权请求未送达，请检查桌面端连接", "alert")
           }
         },
       )
@@ -149,7 +149,7 @@ export function NetSecSettingsSection() {
       if (pendingOpRef.current?.id === id) {
         retirePendingOp()
         setBusy(null)
-        reportStatus(err instanceof Error ? err.message : "本对话扫描授权请求未送达，请检查 Companion 连接", "alert")
+        reportStatus(err instanceof Error ? err.message : "本对话扫描授权请求未送达，请检查桌面端连接", "alert")
       }
     }
   }
@@ -290,17 +290,17 @@ export function NetSecSettingsSection() {
           if (channel || resp?.ok === false) {
             retirePendingOp()
             setBusy(null)
-            reportStatus(channel || resp?.error || "网络扫描开启请求未送达，请检查 Companion 连接", "alert")
+            reportStatus(channel || resp?.error || "网络扫描开启请求未送达，请检查桌面端连接", "alert")
             return
           }
-          reportStatus("已发送开启请求，等待 Companion 确认（需 enterprise 档）", "status")
+          reportStatus("已发送开启请求，等待桌面端确认（需 enterprise 档）", "status")
         },
       )
     } catch (err) {
       if (pendingOpRef.current?.id === id) {
         retirePendingOp()
         setBusy(null)
-        reportStatus(err instanceof Error ? err.message : "网络扫描开启请求未送达，请检查 Companion 连接", "alert")
+        reportStatus(err instanceof Error ? err.message : "网络扫描开启请求未送达，请检查桌面端连接", "alert")
       }
     }
   }
@@ -341,7 +341,7 @@ export function NetSecSettingsSection() {
           if (channel || resp?.ok === false) {
             retirePendingOp()
             setBusy(null)
-            reportStatus(channel || resp?.error || "允许扫描列表请求未送达，请检查 Companion 连接", "alert")
+            reportStatus(channel || resp?.error || "允许扫描列表请求未送达，请检查桌面端连接", "alert")
           }
         },
       )
@@ -349,7 +349,7 @@ export function NetSecSettingsSection() {
       if (pendingOpRef.current?.id === id) {
         retirePendingOp()
         setBusy(null)
-        reportStatus(err instanceof Error ? err.message : "允许扫描列表请求未送达，请检查 Companion 连接", "alert")
+        reportStatus(err instanceof Error ? err.message : "允许扫描列表请求未送达，请检查桌面端连接", "alert")
       }
     }
   }

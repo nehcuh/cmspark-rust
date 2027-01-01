@@ -252,16 +252,21 @@ fn failed_credential_save_cannot_become_anonymous_and_navigation_discards_editor
     }
 }
 
-#[cfg(unix)]
 #[gpui_kit::test]
 fn continuing_a_stored_stdio_connection_does_not_start_it_or_share_an_approval(
     cx: &mut TestAppContext,
 ) {
-    use std::{fs, os::unix::fs::PermissionsExt};
-    let dir = crate::store::private_test_dir();
-    let program = dir.path().join("no-autostart");
+    use std::fs;
+    let dir = crate::execution::fixture_project();
+    let program = dir
+        .path()
+        .join(format!("no-autostart{}", std::env::consts::EXE_SUFFIX));
     fs::write(&program, "#!/bin/sh\ntouch unexpected\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let agent = profile::Profile::new(
         "agent",
         profile::Target::Program {
@@ -310,6 +315,21 @@ fn continuing_a_stored_stdio_connection_does_not_start_it_or_share_an_approval(
             assert!(t.profiles.selected.as_ref() == Some(expected));
             assert_eq!(t.mode, expected.mode());
             assert!(t.pending.is_none() && t.conversation.is_none());
+            if expected.mode() == Mode::Agent {
+                assert!(app.read(cx).dedicated_agent());
+                t.agent
+                    .task
+                    .clone()
+                    .update(cx, |v, cx| v.set_value("未发送的追问", w, cx));
+                w.render_frame(cx);
+                w.click("resources", cx);
+                w.render_frame(cx);
+                assert!(!app.read(cx).dedicated_agent());
+                assert_eq!(
+                    app.read(cx).studio.tools.agent.task.read(cx).value(),
+                    "未发送的追问"
+                );
+            }
         }
         for action in ["deny", "reset", "navigate"] {
             w.render_frame(cx);
@@ -345,6 +365,9 @@ fn continuing_a_stored_stdio_connection_does_not_start_it_or_share_an_approval(
             }
             let t = &app.read(cx).studio.tools;
             assert!(t.conversation.is_none() && t.pending.is_none());
+            let s = app.read(cx);
+            assert!(s.studio.runtime.running().is_empty());
+            assert!(s.local.as_ref().unwrap().jobs(false, 8).unwrap().is_empty());
             assert!(!dir.path().join("unexpected").exists());
         }
     })

@@ -458,7 +458,7 @@ test("both native permission surfaces review site changes before upgrading witho
     control("slot-full_protocol").onClick({ isTrusted: true })
     const review = textOf(render())
     assert.doesNotMatch(review, forbidden)
-    assert.match(review, /同源导航.*提交表单.*纯收件人.*8 小时或 300 次.*新增连接.*限定站点名单/)
+    assert.match(review, /仅支持指定网站.*同源跳转.*提交仍需确认.*空白邮件草稿.*8 小时或 300 次.*新增连接/)
     assert.equal(control("sites").value, "https://old.test")
     control("phrase").onChange({ target: { value: "我了解风险" } })
     assert.equal(control("arm-confirm").disabled, false)
@@ -570,7 +570,7 @@ function submitDraft(ui: ReturnType<typeof harness>) {
 function rejectedReceipt(ui: ReturnType<typeof harness>, mode: "ok-false" | "last-error") {
   if (mode === "last-error") ui.setLastError({ message: "Could not establish connection. Receiving end does not exist." })
   return deliverConfigSet(ui, mode === "ok-false"
-    ? { ok: false, error: "Companion 未连接，请确认菜单栏 CMspark 已启动且 Side Panel 显示已连接" }
+    ? { ok: false, error: "桌面端未连接，请打开 CMspark，在侧栏重新连接" }
     : undefined, "unknown")
 }
 
@@ -607,7 +607,7 @@ test("transport refusal does not show dangerous auto-approve as off or record su
   if (ui.checkbox(again, "自动批准所有危险操作").props.checked !== true) gaps.push("checkbox left the snapshot")
   if (ui.state().config.auto_approve_dangerous !== true) gaps.push("state.config left the snapshot")
   if (ui.state().securityAuditLog.length !== before) gaps.push("audit changed")
-  if (!textOf(ui.renderSlideout()).includes("Companion 未连接")) gaps.push("error hidden")
+  if (!textOf(ui.renderSlideout()).includes("桌面端未连接")) gaps.push("error hidden")
   assert.deepEqual(gaps, [])
 })
 
@@ -993,7 +993,7 @@ test("cruise status in composer and settings follows worker snapshots without ch
   ui.find(ui.renderPicker(), n => n.type?.name === "StopCruise", "cancel or revoke")
   socket.send({ ...status, tier:"full",pending:null, tools_enabled:true, remaining:297, sites:["https://example.org"],
     expires_at:Date.now()+60000,revision:crypto.randomUUID() }, worker)
-  assert.match(textOf(chip()), /全自动巡航/)
+  assert.match(textOf(chip()), /交互巡航/)
   ui.dispatch({ type:"OPEN_SETTINGS_SECTION",section:"privacy-autonomy" })
   ui.renderSlideout()
   const view = ui.renderSlideout()

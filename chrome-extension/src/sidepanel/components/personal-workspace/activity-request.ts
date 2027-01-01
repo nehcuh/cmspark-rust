@@ -88,9 +88,9 @@ export function requestActivity(type: string, data: Record<string, unknown> = {}
         return
       }
       Promise.resolve(chrome.runtime.sendMessage({ type, ...data, id, require_connected: true })).then(ack => {
-        if (ack?.ok === false) finish(new Error(ack.error || 'Companion 未连接。'))
+        if (ack?.ok === false) finish(new Error(ack.error || '桌面端未连接。'))
       }).catch(() => finish(new Error('连接中断，请刷新核实操作结果。')))
-    } catch { finish(new Error('Companion 连接不可用。')) }
+    } catch { finish(new Error('桌面端连接不可用。')) }
   })
 }
 export function taskComplete(todo: PersonalTodo): boolean { return todo.handling_status === 'done' && todo.feedback_status !== 'pending' }

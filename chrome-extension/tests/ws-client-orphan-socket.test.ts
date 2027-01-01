@@ -111,6 +111,27 @@ test("paired desktop approvals, meeting edits and model requests cannot queue du
   assert.deepEqual(socket.sent.map(data => JSON.parse(data)), requests)
 })
 
+test("ACP draft sends require a live authenticated socket and cannot replay after reconnect", async () => {
+  installGlobals()
+  const { client } = makeClient()
+  client.connect()
+  const socket = MockWebSocket.instances[0]!
+  socket.simulateOpen()
+  const frames = ["acp.ui_start","acp.session.prompt","acp.session.followup"].map(type => ({type, submission_id:"request"}))
+  for (const frame of frames) assert.equal(client.send(frame),false)
+  assert.equal(client.getDiag().pending,0)
+  await socket.authenticate()
+  for (const frame of frames) assert.equal(client.send(frame),false)
+  ;(client as any).native = true
+  for (const frame of frames) assert.equal(client.send(frame),true)
+  assert.equal(client.send({...frames[0],toJSON(){client.forceReconnect();return frames[0]}}),false)
+  assert.deepEqual(socket.sent.map(s => JSON.parse(s)),frames)
+  const next = MockWebSocket.instances[1]!
+  next.simulateOpen()
+  await next.authenticate()
+  assert.deepEqual(next.sent,[])
+})
+
 test("cruise never queues, crosses an authentication change or appears on a legacy connection", async () => {
   installGlobals()
   const incoming: any[] = []
@@ -284,9 +305,14 @@ test("a rejected pairing cannot claim meeting state or close the previous socket
   const same = client.desktopBrowserConnectionCurrent()
   const paired = new Promise<boolean>(resolve => client.setSecret("cmspark-rust-v1." + "cd".repeat(32) + ".31249", resolve))
   const staged = MockWebSocket.instances[1]
+  assert.equal(client.forceReconnect(), "busy", "a second panel must not interrupt the original session")
+  client.checkAndReconnect()
+  assert.equal(MockWebSocket.instances.length, 2)
+  assert.equal(same(), true)
   staged.simulateOpen()
   staged.simulateMessage({ type: "auth.ok" })
   assert.equal(await paired, false)
+  assert.deepEqual(await client.pairingStatus(), { paired: true, desktop: "legacy" })
   assert.equal(same() && client.getState() === "connected", true)
   assert.equal(before.closeCalls, 0)
   assert.equal(client.getDiag().pending, 0)

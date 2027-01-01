@@ -72,7 +72,7 @@ export function MeetingLocalRecordings({ meetingId, connected, active = true }: 
         cache.status === "fulfilled" ? cache.value : [])
       setRows(next)
       setPreview(current => current && next.some(row => row.key === current.key) ? current : null)
-      setNotice([connected ? (disk.status === "rejected" ? "无法读取会议目录。" : "") : "连接 Companion 后可查看会议目录中的录制。",
+      setNotice([connected ? (disk.status === "rejected" ? "无法读取会议目录。" : "") : "连接桌面端后可查看会议目录中的录制。",
         cache.status === "rejected" ? "无法读取浏览器保存的录屏。" : ""].join(""))
       setLoading(false)
     }
@@ -137,7 +137,7 @@ export function MeetingLocalRecordings({ meetingId, connected, active = true }: 
               bytes={row.bytes} disabled={saving} onBusyChange={setSaving} />}
           </div>}</div>
         {preview?.key === row.key && <Player key={preview.url} controls controlsList={row.audio ? undefined : "nodownload"} autoPlay preload="metadata" src={preview.url}
-          aria-label={"会议" + label + "播放器"} onError={() => setError("无法播放这份" + label + "，请检查本机文件和 Companion 连接。")} />}
+          aria-label={"会议" + label + "播放器"} onError={() => setError("无法播放这份" + label + "，请检查本机文件和桌面端连接。")} />}
       </article>
     })}
     {error && <p role="status">{error}</p>}

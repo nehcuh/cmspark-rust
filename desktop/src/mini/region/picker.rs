@@ -85,6 +85,8 @@ pub(in crate::mini) fn start(
     let send = tx.clone();
     let opened = cx.open_window(opts, move |w, cx| {
         w.set_window_title("CMspark Region");
+        #[cfg(windows)]
+        crate::menu::interactive_panel(w);
         let cancel = send.clone();
         w.on_window_should_close(cx, move |_, _| {
             cancel.close();
@@ -118,7 +120,8 @@ pub(in crate::mini) fn start(
         let _release = release;
         let result = match opened.await {
             Ok(handle) => {
-                let result = run(handle, delay, &tx, &rx, cx).await;
+                let preview = matches!(purpose, Shot::Ask | Shot::Translate | Shot::Ocr);
+                let result = run(handle, delay, preview, &tx, &rx, cx).await;
                 let _ = handle.update(cx, |_, w, _| w.remove_window());
                 result
             }
@@ -143,6 +146,7 @@ pub(in crate::mini) fn start(
 async fn run(
     handle: WindowHandle<Picker>,
     delay: Duration,
+    preview: bool,
     tx: &Sender<Result<Selection, String>>,
     rx: &Receiver<Result<Selection, String>>,
     cx: &mut AsyncApp,
@@ -184,7 +188,11 @@ async fn run(
                 return None;
             }
             s.hidden = true;
-            panel_visible(w, false).then_some((display.id(), display.visible_bounds()))
+            #[cfg(windows)]
+            let hidden = platform::hide_picker(w);
+            #[cfg(target_os = "linux")]
+            let hidden = panel_visible(w, false);
+            hidden.then_some((display.id(), display.visible_bounds()))
         })
         .ok()
         .flatten()
@@ -225,7 +233,7 @@ async fn run(
         })
         .map_err(|_| CHANGED)??;
     cx.background_executor()
-        .spawn(async move { encode(selected.rect, selected.screen, pixels).map(Some) })
+        .spawn(async move { encode(selected.rect, selected.screen, pixels, preview).map(Some) })
         .await
 }
 

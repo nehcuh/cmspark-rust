@@ -70,7 +70,7 @@ export default function Popup() {
     <style>{popupCSS}</style>
     <header><h1><Mascot size={34} />CMspark</h1>
     <p className="status" role="status" data-state={state}>{state === "checking" ? "正在检查连接" : labels[state]}</p></header>
-    {state === "disconnected" && <p className="help">从托盘启动 CMspark，或打开设置检查连接。</p>}
+    {state === "disconnected" && <p className="help">打开 CMspark 桌面端，再打开侧边栏。首次连接请在桌面端点「配对」，已配对时点「重连扩展」。</p>}
     <button className="primary" disabled={windowId === undefined} onClick={() => void openSidePanel()}><span className="glyph"><IconTabs size={21} /></span>打开侧边栏<IconChevronRight /></button>
     <nav aria-label="其他入口">
       <button onClick={async () => {

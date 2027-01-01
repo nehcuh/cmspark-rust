@@ -7,6 +7,7 @@ use crate::{
 };
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
+mod documents;
 mod market;
 
 fn subtitle(entry: &Entry) -> String {
@@ -59,12 +60,16 @@ impl Entry {
 
 impl Workspace {
     pub(super) fn open_hub(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.studio.tools.hub.is_none() {
+        if self.studio.tools.hub.as_ref().is_none_or(|h| h.knowledge) {
             self.open_hub_kind(false, w, cx);
         }
     }
 
     pub(crate) fn open_hub_kind(&mut self, skill: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.start_hub(skill, false, w, cx)
+    }
+
+    fn start_hub(&mut self, skill: bool, knowledge: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Resources || self.local.is_none() || self.studio.quitting {
             return;
         }
@@ -73,7 +78,7 @@ impl Workspace {
             .tools
             .hub
             .as_ref()
-            .is_some_and(|h| h.skill == skill)
+            .is_some_and(|h| h.skill == skill && h.knowledge == knowledge)
         {
             return;
         }
@@ -85,7 +90,9 @@ impl Workspace {
         self.studio.cancel_approvals();
         self.notice.clear();
         let query = cx.new(|cx| {
-            InputState::new(w, cx).placeholder(if skill {
+            InputState::new(w, cx).placeholder(if knowledge {
+                "搜索知识库标题"
+            } else if skill {
                 "搜索技能名称、用途或来源"
             } else {
                 "筛选本页 MCP，按名称、用途或来源"
@@ -100,7 +107,9 @@ impl Workspace {
             }
         });
         let market = self.new_market(skill, w, cx);
-        self.studio.tools.hub = Some(Hub::new(query, sub, skill, market));
+        let mut h = Hub::new(query, sub, skill, market);
+        h.knowledge = knowledge;
+        self.studio.tools.hub = Some(h);
         cx.notify()
     }
 
@@ -230,6 +239,7 @@ impl Workspace {
             return;
         };
         if !self.can_switch_tool_mode()
+            || h.knowledge
             || h.revision != revision
             || h.skill != item.is_skill()
             || h.pending.is_some()
@@ -280,26 +290,19 @@ impl Workspace {
             Kind::Skill(body) => {
                 hub::save_skill(db, body)?;
                 self.host.broadcast(db.panel_list(true)?);
-                h.review = None;
-                Ok(format!("已保存 {}，可在「已安装」中查看。", item.name))
+                h.stop();
+                h.tab = Tab::Installed;
+                h.query.update(cx, |q, cx| q.set_value("", w, cx));
+                h.show_skill(db, &item.name)?;
+                Ok(format!("已安装 {}。原文件保持不变。", item.name))
             }
             Kind::SavedSkill => {
                 if !detail {
-                    let mut preview = item.clone();
-                    preview.description = item.preview_skill(db)?;
-                    h.review = Some(Arc::new(preview));
+                    h.show_skill(db, &item.name)?;
                     return Ok(String::new());
                 }
-                if self.busy() || self.archived || self.unread_draft {
-                    return Err("请先打开可编辑的对话。".into());
-                }
-                let next =
-                    item.append_skill(db, &item.description, &self.input.read(cx).value())?;
-                let skill_taints = db.document_taints(true, &item.name)?;
-                self.page(Page::Chat, w, cx);
-                self.set_input(next, w, cx);
-                self.mark_draft_taints(&skill_taints);
-                self.draft_later(cx);
+                let saved = h.saved.clone().ok_or("请重新打开技能。")?;
+                self.append_saved_document(&saved, w, cx)?;
                 Ok(String::new())
             }
             Kind::SavedMcp(entry) => {
@@ -362,6 +365,9 @@ impl Workspace {
             return div();
         };
         let rev = h.revision;
+        if h.knowledge {
+            return self.knowledge_view(h, cx);
+        }
         let loading = h.pending.is_some();
         let mut view = v_flex()
             .gap_3()
@@ -460,13 +466,11 @@ impl Workspace {
             .when(!h.message.is_empty(), |v| {
                 v.child(muted(h.message.clone(), cx))
             });
+        if let Some(doc) = &h.saved {
+            return view.child(self.saved_document_card(doc, h.revision, cx));
+        }
         if let Some(entry) = h.review.clone() {
             let (body, warning, action) = match &entry.kind {
-                Kind::SavedSkill => (
-                    entry.description.clone(),
-                    "加入草稿后可编辑，发送前不会提交给模型。删除可前往 Chrome 侧栏的「技能」菜单。",
-                    "加入草稿",
-                ),
                 Kind::Skill(text) => (
                     text.clone(),
                     "仅保存下方文本。配对面板可以查看和选用，不自动激活或执行脚本。",
@@ -628,7 +632,7 @@ impl Workspace {
                     Kind::Mcp(Target::Program { .. }, _) => "核对程序",
                     Kind::Mcp(_, _) => "一键添加",
                     Kind::SavedMcp(_) => "使用与管理",
-                    Kind::SavedSkill => "查看",
+                    Kind::SavedSkill => "打开",
                     Kind::Restricted(_) => "手动配置",
                 }
             };

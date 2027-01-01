@@ -142,7 +142,7 @@ export function ModelCenterControls({ active, mode = "profiles", onFooterSave, o
 
   return <div style={styles.root} data-model-center={mode}>
     <p style={styles.note}>{mode === "visual" ? "选择支持图片输入的模型。每次识别前可预览所选画面、相邻转写和接收地址。" : mode === "meeting" ? "纪要模型接收你确认的逐字稿、模板和参考笔记。更换模型只影响之后生成的纪要。" : native ? "本机模型方案可供多项任务复用。截图翻译和截图提取待办请在桌面端「设置 → 任务模型」选择。" : "连接模型服务后，可在不同场景复用。一项配置包含服务地址、协议和模型名称。"}</p>
-    {!connected && <p role="status">连接 Companion 后可查看和管理模型。</p>}
+    {!connected && <p role="status">连接桌面端后可查看和管理模型。</p>}
     {connected && <>
       <button type="button" onClick={() => void run()} disabled={busy}>刷新配置</button>
       {busy && <span role="status"> 正在核对配置…</span>}

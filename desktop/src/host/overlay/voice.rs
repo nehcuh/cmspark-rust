@@ -143,7 +143,11 @@ impl Overlay {
                         cx.notify();
                         return false;
                     }
-                    if let Some(result) = session.input.poll() {
+                    // Appending replaces the whole field, including an IME preedit.
+                    // Leave the result queued until selection or cancellation.
+                    if !s.input.read(cx).is_composing()
+                        && let Some(result) = session.input.poll()
+                    {
                         s.voice = None;
                         match result {
                             Ok(text) => s.append_speech(&request.thread, &text, w, cx),
@@ -206,7 +210,10 @@ impl Overlay {
             input.set_value(draft.clone(), w, cx);
             input.focus(w, cx);
         });
-        owner.update(cx, |app, _| app.studio.quick.draft = draft);
+        owner.update(cx, |app, cx| {
+            app.studio.quick.edit_draft(draft);
+            app.checkpoint_mini_later(cx);
+        });
         self.error.clear();
     }
 }

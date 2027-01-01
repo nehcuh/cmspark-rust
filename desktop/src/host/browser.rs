@@ -4,6 +4,7 @@
 //! can only answer an existing one.
 mod calls;
 pub(crate) mod protocol_v2;
+pub(super) use calls::PageReads;
 pub(crate) use calls::PendingConfirmationView;
 
 // A browser result can never manufacture the user's decision. Only the
@@ -385,7 +386,7 @@ impl BrowserPreflightState {
             })
         });
         if req.mailto() && !protocol_permitted {
-            return Err("仅在桌面端批准「全自动+协议」后可使用邮件链接。".into());
+            return Err("仅在桌面端批准「巡航+协议」后可使用邮件链接。".into());
         }
         let opens_article = name == "navigate" && args["open_article"] == true;
         if opens_article {
@@ -488,6 +489,7 @@ struct WorkerControl {
     peer: u64,
     parent: String,
     revision: u64,
+    handback_once: Option<super::fleet::HandbackOnce>,
 }
 
 pub(super) struct Reconnect {
@@ -698,6 +700,7 @@ impl Browser {
                     peer,
                     parent: parent.to_owned(),
                     revision,
+                    handback_once: None,
                 },
             );
         }
@@ -716,6 +719,70 @@ impl Browser {
     }
     pub(super) fn forget_worker(&mut self, worker: &str) {
         self.workers.remove(worker);
+    }
+
+    pub(super) fn allow_handback_once(
+        &mut self,
+        worker: &str,
+        peer: u64,
+        parent: &str,
+        grant: super::fleet::HandbackOnce,
+    ) -> bool {
+        if self.controls_worker(worker, peer)
+            && let Some(control) = self.workers.get_mut(worker)
+            && control.parent == parent
+        {
+            control.handback_once = Some(grant);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn take_handback_once(
+        &mut self,
+        worker: &str,
+        peer: u64,
+        parent: &str,
+    ) -> Option<super::fleet::HandbackOnce> {
+        if !self.controls_worker(worker, peer) {
+            return None;
+        }
+        let control = self.workers.get_mut(worker)?;
+        if control.parent != parent {
+            return None;
+        }
+        control.handback_once.take()
+    }
+
+    pub(super) fn revoke_handbacks(&mut self) {
+        for control in self.workers.values_mut() {
+            control.handback_once = None;
+        }
+    }
+
+    pub(super) fn offer_handback(
+        &mut self,
+        op: &std::sync::Arc<std::sync::atomic::AtomicI64>,
+        receiver: &crate::store::taints::Receiver,
+    ) {
+        self.calls.offer_handback(op, receiver);
+    }
+
+    pub(super) fn prepared_handback(
+        &mut self,
+        frames: &Events,
+        peer: u64,
+        parent: &str,
+        worker: &str,
+    ) -> Option<super::fleet::Command> {
+        let [(target, frame)] = frames.as_slice() else {
+            return None;
+        };
+        if *target != peer || frame["type"] != "security.confirmation.request" {
+            return None;
+        }
+        self.calls
+            .prepared_handback(frame["confirmation_id"].as_str()?, peer, parent, worker)
     }
 
     #[cfg(test)]
@@ -1039,6 +1106,7 @@ impl Browser {
         self.calls.pending_confirmations(thread)
     }
 
+    #[cfg(test)]
     pub(super) fn resolve_desktop_confirmation(
         &mut self,
         confirmation_id: &str,
@@ -1046,8 +1114,19 @@ impl Browser {
         stop_thread: bool,
         db: Option<&crate::store::Store>,
     ) -> (Events, Option<String>) {
+        self.resolve_desktop_choice(confirmation_id, approved, stop_thread, false, db)
+    }
+
+    pub(super) fn resolve_desktop_choice(
+        &mut self,
+        confirmation_id: &str,
+        approved: bool,
+        stop_thread: bool,
+        reads: bool,
+        db: Option<&crate::store::Store>,
+    ) -> (Events, Option<String>) {
         self.calls
-            .resolve_desktop_confirmation(confirmation_id, approved, stop_thread, db)
+            .resolve_desktop_confirmation(confirmation_id, approved, stop_thread, reads, db)
     }
 
     pub(super) fn stop(&mut self, thread: &str) -> Events {
@@ -1095,6 +1174,12 @@ impl Browser {
         args: Value,
     ) -> Result<calls::Dispatch, String> {
         self.dispatch_scoped(peer, thread, tool_name, args, None)
+    }
+    pub(super) fn prepare_page_reads(&mut self, frames: &mut Events, reads: &PageReads) {
+        self.calls.prepare_page_reads(frames, reads)
+    }
+    pub(super) fn mark_inline_review(&self, frames: &mut Events) {
+        self.calls.mark_inline_review(frames);
     }
     pub(super) fn open_requested(
         &mut self,

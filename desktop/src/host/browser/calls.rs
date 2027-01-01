@@ -24,6 +24,8 @@ use std::{
 use uuid::Uuid;
 
 mod outbound;
+mod page_reads;
+pub(in crate::host) use page_reads::PageReads;
 pub(super) const MAX_ACTIVE: usize = 32;
 const EXECUTE: Duration = Duration::from_secs(15);
 const DRAIN: Duration = Duration::from_secs(30);
@@ -96,9 +98,27 @@ struct Pending {
     stage_gate: Option<Arc<Mutex<Arc<AtomicU8>>>>,
     terminal_outcome: Arc<AtomicU8>,
     remote_notice: Option<String>,
+    handback_offered: bool,
+    page_offer: Option<page_reads::Offer>,
 }
 
 impl Pending {
+    fn into_fleet(self, request: Request, reply: Sender<Reply>) -> super::super::fleet::Command {
+        super::super::fleet::Command {
+            thread: self.thread,
+            peer: self.peer,
+            tool: request.name,
+            args: request.params,
+            reply,
+            cancel: self.cancel,
+            sent: self.sent,
+            op_id: self.op_id,
+            active_clock: self.active_clock,
+            dispatch_gate: self.dispatch_gate,
+            terminal_outcome: self.terminal_outcome,
+        }
+    }
+
     fn local(&self) -> bool {
         // Drain has no work left, but still holds a real browser tab.
         self.work
@@ -131,9 +151,14 @@ impl Pending {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingConfirmationView {
+    pub can_combine_handback: bool,
+    pub can_allow_page_reads: bool,
+    pub material_handoff_step: Option<String>,
+    pub(in crate::host) peer: u64,
     pub confirmation_id: String,
     pub thread: String,
     pub tool_name: &'static str,
+    pub current_only: bool,
     pub action_class: ActionClass,
     pub display_url: Option<String>,
     pub receiver_label: Option<String>,
@@ -462,9 +487,21 @@ impl Calls {
                     })
                 );
                 Some(PendingConfirmationView {
+                    can_allow_page_reads: p.page_offer.is_some(),
+                    can_combine_handback: p.handback_offered
+                        && p.receiver.is_some()
+                        && p.remote_notice.is_none()
+                        && matches!(req.local, Some(super::library::Read::Fleet))
+                        && super::super::fleet::can_combine_handback(req.name, &req.params),
+                    material_handoff_step: req.params["approved_material_handoff"]
+                        .as_str()
+                        .and_then(|_| req.params["plan_task_id"].as_str())
+                        .map(str::to_owned),
+                    peer: p.peer,
                     confirmation_id: id.clone(),
                     thread: p.thread.clone(),
                     tool_name: req.name,
+                    current_only: req.params["current_only"] == true,
                     action_class: classify_action_class(req),
                     display_url: req.display_url.clone(),
                     receiver_label: p
@@ -478,6 +515,138 @@ impl Calls {
             })
             .collect()
     }
+    pub(super) fn offer_handback(
+        &mut self,
+        op: &Arc<AtomicI64>,
+        receiver: &crate::store::taints::Receiver,
+    ) {
+        if let Some(p) = self
+            .pending
+            .values_mut()
+            .find(|p| Arc::ptr_eq(&p.op_id, op))
+        {
+            p.handback_offered = p.receiver.as_ref() == Some(receiver)
+                && p.work.as_ref().is_some_and(|(req, _)| {
+                    req.params.get("handoff_receiver").is_none_or(|stamp| {
+                        super::super::fleet::handoff_receiver(receiver)
+                            .as_ref()
+                            .ok()
+                            == Some(stamp)
+                    })
+                });
+        }
+    }
+
+    // Only ordinary observations or a user-directed background launch may be
+    // approved in place. The same one-shot confirmation (including the nonce)
+    // remains pending until the user reviews the complete preview.
+    pub(super) fn mark_inline_review(&self, frames: &mut Events) {
+        for (peer, frame) in frames {
+            if frame["type"] != "security.confirmation.request" {
+                continue;
+            }
+            let Some(p) = frame["confirmation_id"]
+                .as_str()
+                .and_then(|id| self.pending.get(id))
+            else {
+                continue;
+            };
+            let (Some((req, _)), Some(receiver), Phase::Confirm(nonce)) =
+                (p.work.as_ref(), p.receiver.as_ref(), &p.phase)
+            else {
+                continue;
+            };
+            let launch = req.name == "create_tab"
+                && req.params["requested_url"] == true
+                && req.params["task_window"] == true
+                && req.display_url.is_some();
+            let observation = matches!(
+                req.name,
+                "list_tabs"
+                    | "get_page_text"
+                    | "get_visible_page_structure"
+                    | "get_interactive_snapshot"
+                    | "get_element_info"
+                    | "wait_for"
+                    | "scroll"
+                    | "scroll_to"
+            ) && classify_action_class(req) == ActionClass::ScrollAndRead;
+            let local = receiver.provider == crate::inference::Provider::Local.protocol();
+            if req.local.is_some()
+                || req.outbound.is_some()
+                || req.capture.is_some()
+                || req.v2_stage.is_some()
+                || req.params.get("review_comparison").is_some()
+                || local == p.remote_notice.is_some()
+                || receiver.model.is_empty()
+                || p.peer != *peer
+                || frame["thread_id"] != p.thread
+                || frame["nonce_challenge"] != nonce.as_str()
+                || req.preview.trim().is_empty()
+                || frame["full_preview"] != req.preview
+            {
+                continue;
+            }
+            if !launch && !observation {
+                // Desktop has a separate receiver label. The full-review
+                // extension window only renders the preview for these writes.
+                if local
+                    && matches!(req.name, "click" | "type" | "select_option")
+                    && frame["code_preview"] == req.preview
+                {
+                    let preview = format!(
+                        "本机模型 · {}\n本机服务可能转发到远程。\n{}",
+                        receiver.display_label(),
+                        req.preview
+                    );
+                    frame["full_preview"] = json!(preview);
+                    frame["code_preview"] = json!(preview);
+                }
+                continue;
+            }
+            let label = if local {
+                "本机模型"
+            } else {
+                "远程模型"
+            };
+            frame["browser_receiver"] = json!(format!("{label} · {}", receiver.display_label()));
+            frame["browser_inline_review"] = json!(true);
+            frame["risk_score"] = json!(35);
+            frame["risk_level"] = json!("medium");
+            if launch {
+                frame["browser_requested_url"] = json!(true);
+            }
+        }
+    }
+
+    // Only consume the just-prepared local request before any frame is emitted.
+    // No synthetic response, and the ordinary desktop/Cockpit path remains
+    // unchanged for every request without explicit one-shot consent.
+    pub(super) fn prepared_handback(
+        &mut self,
+        id: &str,
+        peer: u64,
+        parent: &str,
+        worker: &str,
+    ) -> Option<super::super::fleet::Command> {
+        let pending = self.pending.get(id)?;
+        let (req, _) = pending.work.as_ref()?;
+        if !pending.matches(peer, true)
+            || pending.thread != parent
+            || pending.expired(Instant::now())
+            || pending.remote_notice.is_some()
+            || !matches!(req.local, Some(super::library::Read::Fleet))
+            || req.name != "collect_handback"
+            || req.params != json!({"worker_id":worker})
+        {
+            return None;
+        }
+        let mut p = self.pending.remove(id)?;
+        let (req, tx) = p.work.take()?;
+        p.active_clock.end_approval();
+        Some(p.into_fleet(req, tx))
+    }
+
     /// Single-winner settlement invoked by Desktop GPUI inline approval card:
     /// shares the exact same `self.pending.remove(id)` latch as Chrome Cockpit's
     /// `security.confirmation.response` so only the first decision settles!
@@ -486,6 +655,7 @@ impl Calls {
         confirmation_id: &str,
         approved: bool,
         stop_thread: bool,
+        page_reads: bool,
         db: Option<&crate::store::Store>,
     ) -> (Events, Option<String>) {
         let Some((peer, thread, nonce, requires_image_review, requires_takeover)) =
@@ -519,6 +689,7 @@ impl Calls {
             "confirmation_id": confirmation_id,
             "approved": approved && !stop_thread,
             "stop_thread": stop_thread,
+            "allow_task_page_reads": page_reads,
             "nonce_response": nonce,
         });
         let events = self.handle_with_store(peer, "security.confirmation.response", &msg, db);
@@ -707,6 +878,8 @@ impl Calls {
                 stage_gate: None,
                 terminal_outcome: Arc::new(AtomicU8::new(crate::host::TERMINAL_NONE)),
                 remote_notice: None,
+                handback_offered: false,
+                page_offer: None,
             };
             return Ok((vec![self.issue(p, req, tx, now)], rx));
         }
@@ -730,7 +903,7 @@ impl Calls {
             if req.outbound.is_none()
                 && allowed_site
                 && let Some(rule) = automatic_rule(&req)
-                && (!rule.single_site_only || auth.state.active_sites().len() == 1)
+                && (!rule.single_site_only || auth.state.permits_single_site_home())
                 && auth
                     .state
                     .consume(peer, Some(auth.ticket), rule.tier, &auth.live)
@@ -767,12 +940,14 @@ impl Calls {
                     stage_gate: None,
                     terminal_outcome: Arc::new(AtomicU8::new(crate::host::TERMINAL_NONE)),
                     remote_notice: None,
+                    handback_offered: false,
+                    page_offer: None,
                 };
                 return Ok((vec![self.issue(p, req, tx, now)], rx));
             }
         }
         if req.mailto() && !protocol_authorized {
-            return Err("仅在桌面端批准「全自动+协议」后可使用邮件链接。".into());
+            return Err("仅在桌面端批准「巡航+协议」后可使用邮件链接。".into());
         }
         let timeout = req.deadline.saturating_duration_since(now).as_millis();
         if timeout == 0 {
@@ -1201,8 +1376,8 @@ impl Calls {
         {
             req.preview = format!("{notice}\n{}", req.preview);
         }
-        // MinimalConfirm only shows the tool name. Require the existing Cockpit
-        // review with the unabridged preview and a per-request manual code.
+        // Default to full review. The host may offer inline review only after
+        // binding the receiver and decorating any remote disclosure notice.
         let nonce = Uuid::new_v4().simple().to_string()[..6].to_ascii_uppercase();
         let id = Uuid::new_v4().to_string();
         // Stopping by confirmation ID is atomic. The UI must not send a second
@@ -1301,6 +1476,8 @@ impl Calls {
                 stage_gate,
                 terminal_outcome,
                 remote_notice,
+                handback_offered: false,
+                page_offer: None,
             },
         );
         vec![(peer, msg)]
@@ -1421,19 +1598,7 @@ impl Calls {
                         return out;
                     }
                     if matches!(req.local, Some(super::library::Read::Fleet)) {
-                        self.approved = Some(super::super::fleet::Command {
-                            thread: p.thread,
-                            peer,
-                            tool: req.name,
-                            args: req.params,
-                            reply: tx,
-                            cancel: p.cancel,
-                            sent: p.sent,
-                            op_id: p.op_id,
-                            active_clock: p.active_clock,
-                            dispatch_gate: p.dispatch_gate,
-                            terminal_outcome: p.terminal_outcome,
-                        });
+                        self.approved = Some(p.into_fleet(req, tx));
                         return out;
                     }
                     if let Some(read) = req.local {
@@ -1718,6 +1883,11 @@ impl Calls {
                     // Do NOT commit `dispatch_gate` here — `Host::commit_prepared_frames`
                     // persists the dispatch journal FIRST and atomically commits the gate
                     // right before wire send (P0-06).
+                    if let Some(offer) = p.page_offer.take()
+                        && msg["allow_task_page_reads"] == true
+                    {
+                        offer.accept(now);
+                    }
                     out.push(self.issue(p, req, tx, now));
                     out
                 } else {
@@ -2669,8 +2839,109 @@ impl Calls {
 }
 
 #[cfg(test)]
+impl super::Browser {
+    pub(in crate::host) fn expire_confirmation_for_test(&mut self, id: &str) {
+        let pending = self.calls.pending.get_mut(id).unwrap();
+        assert!(matches!(pending.phase, Phase::Confirm(_)));
+        pending.deadline = Instant::now();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_launch_needs_a_scope_check_for_this_operation_and_receiver() {
+        let mut calls = Calls::default();
+        let args = json!({"plan_id":"plan","plan_task_id":"first","plan_task_attempt":1,
+            "approved_brief":"核对首份报告"});
+        let (_, _rx) = calls.dispatch(1, "chat", "spawn_worker", args).unwrap();
+        let receiver = crate::store::taints::Receiver::new(
+            crate::inference::Provider::Local,
+            "http://127.0.0.1:1234/v1",
+            "demo",
+        );
+        calls.set_pending_receiver_for_test("chat", receiver.clone(), None, None);
+        let op = calls.pending.values().next().unwrap().op_id.clone();
+        let offered =
+            |calls: &Calls| calls.pending_confirmations(Some("chat"))[0].can_combine_handback;
+        assert!(!offered(&calls));
+        calls.offer_handback(&Arc::default(), &receiver);
+        assert!(!offered(&calls));
+        let mut other = receiver.clone();
+        other.model = "other".into();
+        calls.offer_handback(&op, &other);
+        assert!(!offered(&calls));
+        calls.offer_handback(&op, &receiver);
+        assert!(offered(&calls));
+    }
+
+    #[test]
+    fn summary_handback_needs_the_host_material_stamp_and_exact_recipient() {
+        let receiver = crate::store::taints::Receiver::new(
+            crate::inference::Provider::Local,
+            "http://127.0.0.1:1234/v1",
+            "demo",
+        );
+        let stamp = crate::host::fleet::handoff_receiver(&receiver).unwrap();
+        // A regular handoff can have the same task name and prompt text.
+        let plain = json!({"plan_id":"plan","plan_task_id":"D","plan_task_attempt":1,
+            "approved_brief":"逐项回查原件","handoff_receiver":stamp});
+        for (materials, changed_receiver, attempt, expected) in [
+            (false, false, 1, false),
+            (true, true, 1, false),
+            (true, false, 2, false),
+            (true, false, 1, true),
+        ] {
+            let mut args = plain.clone();
+            args["plan_task_attempt"] = json!(attempt);
+            if materials {
+                args["approved_material_handoff"] = json!("a".repeat(64));
+            }
+            let mut calls = Calls::default();
+            let (_, _rx) = calls.dispatch(1, "chat", "spawn_worker", args).unwrap();
+            let mut current = receiver.clone();
+            if changed_receiver {
+                current.model = "changed".into();
+            }
+            calls.set_pending_receiver_for_test("chat", current.clone(), None, None);
+            let op = calls.pending.values().next().unwrap().op_id.clone();
+            calls.offer_handback(&op, &current);
+            let view = calls.pending_confirmations(Some("chat")).pop().unwrap();
+            assert_eq!(view.can_combine_handback, expected);
+            assert_eq!(
+                view.material_handoff_step.as_deref(),
+                materials.then_some("D")
+            );
+        }
+    }
+
+    #[test]
+    fn list_tabs_confirmation_matches_dispatched_scope_even_with_identical_previews() {
+        let current = crate::host::web_intent::Intent::desktop("帮我总结当前网页");
+        for (intent, expected) in [
+            (Some(&current), "仅核对 Chrome 当前窗口的活动网页"),
+            (None, "向模型提供标签页标题和网站"),
+        ] {
+            let mut calls = Calls::default();
+            let (prompt, _rx) = calls
+                .dispatch_scoped(1, "chat", "list_tabs", json!({}), None, intent)
+                .unwrap();
+            let mut card = calls.pending_confirmations(Some("chat")).pop().unwrap();
+            card.preview.clear();
+            assert_eq!(card.effect(), expected);
+            let execute = calls.handle(
+                1,
+                "security.confirmation.response",
+                &json!({"approved":true,"confirmation_id":card.confirmation_id,
+                    "nonce_response":prompt[0].1["nonce_challenge"]}),
+            );
+            let call = &execute.last().unwrap().1;
+            assert_eq!(call["type"], "tool.execute");
+            assert_eq!(call["params"]["current_only"] == true, intent.is_some());
+        }
+    }
 
     #[test]
     fn local_approval_and_browser_limits_are_independent_but_thread_exclusion_is_shared() {

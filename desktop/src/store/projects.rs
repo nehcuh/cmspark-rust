@@ -280,7 +280,69 @@ pub(super) fn bind_new(
     Ok(())
 }
 
+const DRAFT_PROJECT: &str = "main-draft-project";
+
+pub(super) fn read_main_draft_project(db: &Connection) -> super::Result<Option<ProjectChoice>> {
+    db.query_row(
+        "SELECT v FROM preferences WHERE k=?",
+        [DRAFT_PROJECT],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(db_error)
+    .map(|v| v.and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+// Check the actual target at commit. An unrelated Mini project update between
+// drafting and sending must not interrupt this conversation.
+pub(super) fn bind_main_draft(
+    tx: &rusqlite::Transaction<'_>,
+    row: i64,
+    project: &ProjectChoice,
+) -> super::Result<()> {
+    if read_main_draft_project(tx)?.as_ref() != Some(project)
+        || !tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE id=? AND name=? AND archived_at IS NULL)",
+            params![project.0, project.1], |r| r.get::<_,bool>(0)).map_err(db_error)? {
+        return Err("所选项目已变化，请在输入框重新选择项目或改为项目外。草稿已保留。".into());
+    }
+    bind_new(tx, row, &project.0, revision(tx).map_err(db_error)?)?;
+    if tx
+        .execute("DELETE FROM preferences WHERE k=?", [DRAFT_PROJECT])
+        .map_err(db_error)?
+        != 1
+    {
+        return Err("未能更新项目归属，草稿已保留。".into());
+    }
+    Ok(())
+}
+
 impl Store {
+    pub(crate) fn set_main_project(
+        &mut self,
+        row: i64,
+        target: Option<ProjectChoice>,
+        expected: i64,
+    ) -> super::Result<()> {
+        if self.selected != row || revision(&self.db).map_err(db_error)? != expected {
+            return Err("对话或项目已变化，请重新选择。".into());
+        }
+        if row == 0 {
+            self.set(DRAFT_PROJECT, &json!(target).to_string())?;
+            self.draft_project = target;
+        } else {
+            if self.ticket_for(row).is_some() || self.ensure_parent_removable(row).is_err() {
+                return Err("当前对话有任务进行中或只供查看。".into());
+            }
+            // Unlike a handoff to Mini, this never leaves the owning editor.
+            // Its own unsent text and attachments are safe to keep in place.
+            self.quick_project_change(json!({
+                "type":"thread.project.set", "thread_id":self.public_id(row)?,
+                "project_id":target.map(|v| v.0), "expected_revision":expected,
+            }))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn quick_projects(&self) -> super::Result<(i64, Vec<ProjectChoice>)> {
         let current = revision(&self.db).map_err(db_error)?;
         let mut stmt = self

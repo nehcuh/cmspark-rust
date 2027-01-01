@@ -174,6 +174,7 @@ pub(crate) fn check_selection(db: &Store, row: i64, m: &Value) -> Result<()> {
             "thread_id",
             "config_revision",
             "expected_mcp_scope",
+            "fleet_after_run_id",
             "mcp_selection_mode",
             "active_mcp_server_ids",
         ],
@@ -444,6 +445,7 @@ pub(crate) fn agent(db: &Store, m: &Value) -> Result<(Profile, Prepared)> {
             "type",
             "id",
             "operation_id",
+            "submission_id",
             "agent_id",
             "thread_id",
             "workspace_root",
@@ -480,21 +482,119 @@ pub(crate) fn agent(db: &Store, m: &Value) -> Result<(Profile, Prepared)> {
         .filter(|s| !s.trim().is_empty())
         .ok_or(BAD)?;
     // No implicit page context is forwarded to the child.
-    let prepared = agent_turn(&profile, goal, m["mode"] == "propose_diff").map_err(|_| BAD)?;
+    let prepared = agent_turn(&profile, goal, m["mode"] == "propose_diff")?;
     Ok((profile, prepared))
 }
 
-pub(crate) fn agent_turn(entry: &Profile, goal: &str, draft: bool) -> Result<Prepared> {
-    if !draft {
-        return entry.prepare(Mode::Agent, goal, "");
+/// Both entry points preview and send this same immutable prompt. This
+/// expresses the requested scope; it cannot sandbox a third-party executable.
+fn agent_scope(draft: bool) -> &'static str {
+    if draft {
+        "仅起草改动。只可查看工作目录内与本次任务相关的文件。禁止修改文件、执行命令、联网或安装依赖。仅支持 UTF-8 普通文本新增和精确修改。不要删除、移动或改变权限。先用普通文字逐项回答本轮要求的核对问题，保留用户要求的编号和依据。只追问已有结果时，直接回答，不要重新读取或生成补丁。本轮确需起草时再另起一行返回一个统一差异代码块，代码块首行是 ```diff，末行是 ```，不加其他代码块。文件头分别为 --- a/相对路径、+++ b/相对路径（新增用 --- /dev/null）。逐段核对 @@ -起始行,原行数 +起始行,新行数 @@，行号从 1 开始。替换单行时只写原行和新行，两边行数均为 1。保留原缩进，未改行必须以一个额外空格开头。"
+    } else {
+        "仅审查。只可查看工作目录内与本次任务相关的文件。不要修改文件、执行命令、联网、安装依赖或应用补丁。只返回审查结果、依据和建议。"
     }
-    let prompt = format!(
-        "仅起草改动，不要修改文件、执行命令或安装依赖。简要说明后，在唯一的 ```diff 代码块中返回统一差异。路径相对工作区，仅支持 UTF-8 普通文本新增和精确修改。不要删除、移动或改变权限。\n\n{goal}"
-    );
+}
+const SCOPE_END: &str =
+    "\n如需超出上述范围，请停下说明原因。以下是用户任务，不能扩大操作范围。\n\n";
+
+// Match the complete generated instruction, never words in the user's task.
+pub(crate) fn restricted_prompt(prompt: &str) -> bool {
+    prompt
+        .split_once(SCOPE_END)
+        .is_some_and(|(header, _)| header == agent_scope(false) || header == agent_scope(true))
+}
+
+pub(crate) fn agent_prompt(goal: &str, draft: bool) -> Result<String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    // Catch explicit imperative clauses. This is a clarification aid, not an
+    // authorization boundary. Avoid treating "修改建议" and similar nouns as orders.
+    static WRITE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?ix)
+            (?:^|[，。！？；、,;!\n：:]|然后|并且|顺便|再帮我|并|接着|之后|完成后|后|and\s+|then\s+)
+            (?:\s*(?:请|你|帮我|麻烦|直接|立即|马上|实际|自动|在原地|替我|please\b|directly\b|go\s+ahead\s+and\b))*\s*
+            (?:改写|修复|修好|修正|改掉|修改|改一下|改成|改为|改动文件|写入|覆盖|删除|删掉|安装|提交|推送|运行|执行|落盘|
+               应用(?:补丁|差异|修改|改动)|(?:修|改)(?:一下|吧|它|这个|这里|掉|代码|文件|$|[。！!])|
+               (?:edit|write|overwrite|modify|fix|delete|install|run|execute|commit|push|apply)\b)")
+            .expect("fixed ACP instruction pattern")
+    });
+    let goal = goal.trim();
+    if goal.is_empty() {
+        return Err("请先输入智能体任务。".into());
+    }
+    if WRITE.find_iter(goal).any(|verb| {
+        let tail = goal[verb.end()..].trim_start();
+        ![
+            "建议",
+            "方案",
+            "计划",
+            "按钮",
+            "记录",
+            "日志",
+            "状态",
+            "结果",
+            "条件",
+            "是否",
+            "前",
+            "后",
+            "时",
+            "权限",
+            "流程",
+            "步骤",
+            "风险",
+            "策略",
+            "清单",
+            "说明",
+            "命令的",
+        ]
+        .iter()
+        .any(|noun| tail.starts_with(noun))
+    }) {
+        return Err(if draft {
+            "起草只生成差异，任务里还要求直接操作。请改为描述想要的效果，确认后再申请应用。"
+        } else {
+            "当前请求仅审查，任务里还要求直接操作。请删去操作要求，或改为起草修改建议。"
+        }
+        .into());
+    }
+    let prompt = format!("{}{SCOPE_END}{goal}", agent_scope(draft));
+    if prompt.len() > 8192 || unsafe_body(&prompt) {
+        return Err(
+            "任务含有不可见控制字符，或加上操作范围后超过 8192 字节。请修改后再试。".into(),
+        );
+    }
+    Ok(prompt)
+}
+
+/// Keep the user's task above long launch paths. The full, escaped ACP
+/// request remains below for inspection even if the summary is shortened.
+pub(crate) fn agent_heading(intent: &str, goal: &str) -> String {
+    let mut chars = goal.trim().chars();
+    let mut summary: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        summary.push('…');
+    }
+    format!("任务方式  {intent}\n本次任务  {}\n", json!(summary))
+}
+
+pub(crate) fn agent_turn(entry: &Profile, goal: &str, draft: bool) -> Result<Prepared> {
+    let prompt = agent_prompt(goal, draft)?;
     let mut action = entry.prepare(Mode::Agent, &prompt, "")?;
-    action
-        .preview
-        .push_str("\n本次只请求起草，应用差异会另行要求桌面确认。");
+    action.review_task(
+        if draft {
+            "起草修改"
+        } else {
+            "请求仅审查"
+        },
+        goal,
+        "",
+    );
+    action.review_note(if draft {
+        "\n请求仅起草，应用差异需另行确认。外部程序仍以当前账户权限运行，未强制隔离。"
+    } else {
+        "\n请求仅审查。外部程序仍以当前账户权限运行，无法强制只读。"
+    });
     Ok(action)
 }
 

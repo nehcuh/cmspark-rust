@@ -49,7 +49,7 @@ impl QuickTarget {
 const THREAD_SELECT: &str =
     "SELECT t.id,h.public_id,t.title,h.created,t.updated,h.trashed,h.metadata,t.pinned,
 (SELECT count(*) FROM lines WHERE thread=t.id),
-(SELECT substr(body,1,120) FROM lines WHERE thread=t.id AND body<>'' ORDER BY id DESC LIMIT 1)
+(SELECT substr(body,1,120) FROM lines WHERE thread=t.id AND state='' AND body<>'' ORDER BY id DESC LIMIT 1)
 ,p.public_id,w.run,w.label,w.paused,w.released,b.project_id,ap.pack,ap.snapshot,(SELECT pack FROM expert_use WHERE child=t.id),w.parent
 FROM threads t JOIN host_threads h ON t.id=h.thread
 LEFT JOIN native_workers w ON w.child=t.id LEFT JOIN host_threads p ON p.thread=w.parent
@@ -239,8 +239,11 @@ impl Store {
                 .db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM host_files f JOIN host_messages m ON f.line=m.line
-                WHERE m.thread=? AND (m.submission IS NOT NULL OR length(f.digest)<>70
-                   OR substr(f.digest,1,6)<>'quick:' OR substr(f.digest,7) GLOB '*[^a-f0-9]*'))",
+                JOIN host_threads h ON h.thread=m.thread
+                WHERE m.thread=? AND (m.submission IS NOT NULL OR
+                   (NOT (f.digest='branch:text-only' AND COALESCE(h.fork_origin,'') LIKE 'desktop/%')
+                   AND (length(f.digest)<>70 OR substr(f.digest,1,6)<>'quick:'
+                        OR substr(f.digest,7) GLOB '*[^a-f0-9]*'))))",
                     [id],
                     |r| r.get::<_, bool>(0),
                 )
@@ -334,10 +337,10 @@ impl Store {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT user,body FROM lines WHERE thread=? AND state='' ORDER BY id DESC LIMIT 8",
+                "SELECT user,body FROM lines WHERE thread=? AND state='' AND id>? ORDER BY id DESC LIMIT 8",
             )
             .map_err(db_error)?;
-        let mut messages=stmt.query_map([id],|r|Ok(json!({"role":if r.get::<_,bool>(0)?{"user"}else{"assistant"},"content":r.get::<_,String>(1)?}))).map_err(db_error)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(db_error)?;
+        let mut messages=stmt.query_map(params![id,self.fleet_line_floor(id)?],|r|Ok(json!({"role":if r.get::<_,bool>(0)?{"user"}else{"assistant"},"content":r.get::<_,String>(1)?}))).map_err(db_error)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(db_error)?;
         messages.reverse();
         Ok(messages)
     }
@@ -443,6 +446,7 @@ impl Store {
         }
         Ok(
             json!({"type":"thread.messages","thread_id":row["id"],"project_id":row["project_id"],"messages":messages,"trashed": !row["trashed_at"].is_null(),
+            "fleet_after_run_id":row["fleet_after_run_id"],
             "active_skill_ids":row["active_skill_ids"],"active_knowledge_ids":row["active_knowledge_ids"],
             "retired_client_message_ids":retired_client_message_ids,
             "run_status":if run.is_some(){"llm"}else{"idle"},"pending_tools":[]}),
@@ -595,6 +599,35 @@ impl Store {
         )
     }
 
+    /// Record only the intended window with the pending reply. Editing after
+    /// interruption uses the same destination and must obtain fresh approvals.
+    pub(crate) fn host_begin_task_window(
+        &mut self,
+        id: i64,
+        body: &str,
+        client: Option<&str>,
+        extra_taint: taints::TaintSet,
+        private_material: bool,
+    ) -> Result<Request> {
+        if id <= 0 {
+            return Err("thread_not_found".into());
+        }
+        self.begin_for(
+            id,
+            body,
+            false,
+            Submission {
+                private_material,
+                extra_taint,
+                client,
+                task_window: true,
+                ..Submission::desktop(crate::Delivery::Chrome)
+            },
+            false,
+            None,
+        )
+    }
+
     pub(crate) fn host_begin_public_research(
         &mut self,
         id: i64,
@@ -655,6 +688,9 @@ impl Store {
             .optional()
             .map_err(db_error)?
             .ok_or("message_not_found")?;
+        if user_row <= self.fleet_line_floor(id)? {
+            return Err("上一项任务的记录仅供查看。请在当前任务中重新提问。".into());
+        }
         let selected = match edit.filter(|v| !v.is_null()) {
             None => orig_body.as_str(),
             Some(v) if is_user => v.as_str().ok_or("invalid_edit")?,
@@ -699,16 +735,19 @@ impl Store {
         message: &str,
         edit: Option<&Value>,
     ) -> Result<String> {
-        let (body, user): (String, bool) = self
+        let (body, user, row): (String, bool, i64) = self
             .db
             .query_row(
-                "SELECT u.body,l.user FROM lines l JOIN host_messages m ON l.id=m.line JOIN lines u ON u.thread=l.thread AND u.user=1 AND u.id<=l.id WHERE m.public_id=? AND l.thread=? ORDER BY u.id DESC LIMIT 1",
+                "SELECT u.body,l.user,u.id FROM lines l JOIN host_messages m ON l.id=m.line JOIN lines u ON u.thread=l.thread AND u.user=1 AND u.id<=l.id WHERE m.public_id=? AND l.thread=? ORDER BY u.id DESC LIMIT 1",
                 params![message, id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(db_error)?
             .ok_or("message_not_found")?;
+        if row <= self.fleet_line_floor(id)? {
+            return Err("上一项任务的记录仅供查看。请在当前任务中重新提问。".into());
+        }
         match edit.filter(|v| !v.is_null()) {
             None => Ok(body),
             Some(v) if user => v
@@ -836,6 +875,22 @@ impl Store {
             )
             .map_err(db_error)?;
         let mut meta: Value = serde_json::from_str(&raw).map_err(|_| "invalid_thread")?;
+        if meta["fleet_after_run_id"] != m["fleet_after_run_id"]
+            && updates.keys().any(|key| {
+                matches!(
+                    key.as_str(),
+                    "active_knowledge_ids"
+                        | "knowledge_selection_mode"
+                        | "active_skill_ids"
+                        | "skill_selection_mode"
+                        | "active_mcp_server_ids"
+                        | "mcp_selection_mode"
+                        | "pinned_tabs"
+                )
+            })
+        {
+            return Err("STALE_KNOWLEDGE_SCOPE".into());
+        }
         if let Some(scope) = m.get("expected_knowledge_scope") {
             let current = self.host_row(id)?;
             if updates.len() != 1
@@ -897,7 +952,24 @@ impl Store {
     }
 
     pub fn host_remove(&self, public: &str, mode: &str, only_empty: bool) -> Result<Value> {
+        self.remove_checked(public, mode, only_empty, None)
+    }
+
+    pub(super) fn remove_checked(
+        &self,
+        public: &str,
+        mode: &str,
+        only_empty: bool,
+        expected: Option<&Recycled>,
+    ) -> Result<Value> {
+        self.ensure_pending_unresolved_clears_flushed()?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        if let Some(entry) = expected {
+            let current = self.recycled(Some(entry.id))?;
+            if current.first() != Some(entry) || entry.public != public {
+                return Err("回收站已变动，请重新核对这段对话。".into());
+            }
+        }
         let hard_scope = if mode == "hard" {
             let id = self.host_id(public, true)?;
             Some(Self::collect_deleted_scope_in(&tx, id)?)
@@ -921,7 +993,26 @@ impl Store {
             return Err("thread_busy".into());
         }
         let tx = &self.db;
-        if only_empty && (mode!="hard" || tx.query_row("SELECT EXISTS(SELECT 1 FROM lines WHERE thread=?1 UNION ALL SELECT 1 FROM drafts WHERE thread=?1 AND body<>'')",[id],|r|r.get::<_,bool>(0)).map_err(db_error)?) {return Err("not_empty".into());}
+        if only_empty
+            && (mode != "hard"
+                || tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM lines WHERE thread=?1
+                        UNION ALL SELECT 1 FROM acp_history WHERE thread=?1
+                        UNION ALL SELECT 1 FROM drafts WHERE thread=?1 AND body<>''
+                        UNION ALL SELECT 1 FROM mini_draft WHERE thread=?2
+                        UNION ALL SELECT 1 FROM mini_shelf WHERE thread=?2
+                        UNION ALL SELECT 1 FROM editor_reminders WHERE row_id=?1
+                        UNION ALL SELECT 1 FROM native_board WHERE owner=?1
+                        UNION ALL SELECT 1 FROM native_fleet_history WHERE owner=?1
+                        UNION ALL SELECT 1 FROM native_workers WHERE parent=?1)",
+                        params![id, public],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(db_error)?)
+        {
+            return Err("not_empty".into());
+        }
         let reply = match mode {
             "hard" => {
                 tx.execute("DELETE FROM drafts WHERE thread=?", [id])
@@ -994,65 +1085,15 @@ impl Store {
                 )
                 .map_err(db_error)?;
             tx.execute(
-                "UPDATE host_threads SET fork_key=?,fork_origin=?,metadata=(SELECT json_remove(metadata,'$.loop_state','$.run_progress','$.digest','$.orchestrator_run_id','$.agent_role','$.board_mode') FROM host_threads WHERE thread=?) WHERE thread=?",
+                "UPDATE host_threads SET fork_key=?,fork_origin=?,metadata=(SELECT json_remove(metadata,'$.loop_state','$.run_progress','$.digest','$.orchestrator_run_id','$.fleet_after_run_id','$.agent_role','$.board_mode') FROM host_threads WHERE thread=?) WHERE thread=?",
                 params![op, origin, source,id],
             )
             .map_err(db_error)?;
-            let expected_lines: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM lines WHERE thread=? AND id<=? AND id NOT IN (SELECT value FROM json_each(?))",
-                    params![source, last, excluded],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?;
-            let copied_lines = tx
-                .execute(
-                    "INSERT INTO lines(thread,user,body,state) SELECT ?,user,body,state FROM lines WHERE thread=? AND id<=? AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY id",
-                    params![id, source, last, excluded],
-                )
-                .map_err(db_error)?;
-            let actual_lines: i64 = tx
-                .query_row("SELECT COUNT(*) FROM lines WHERE thread=?", [id], |r| {
-                    r.get(0)
-                })
-                .map_err(db_error)?;
-            if expected_lines <= 0
-                || copied_lines as i64 != expected_lines
-                || actual_lines != expected_lines
-            {
-                return Err("复制对话历史行数校验失败，已回滚。".into());
-            }
+            branch::copy_history(&tx, source, id, last, &excluded, false)?;
             tx.execute("INSERT INTO active_packs(thread,pack,snapshot) SELECT ?,pack,snapshot FROM active_packs WHERE thread=?",
                 params![id,source]).map_err(db_error)?;
-            tx.execute("INSERT OR IGNORE INTO thread_title_taints(thread,mask) SELECT ?,mask FROM thread_title_taints WHERE thread=?",
-                params![id,source]).map_err(db_error)?;
-            // A fork copies replay restrictions (including durable uncertainty
-            // markers and unresolved dispatched side effects), never an
-            // authorization. Map rows after excluding local review notices (P0-07).
-            for copy in [
-                "INSERT INTO host_files(line,digest) SELECT copy.id,f.digest FROM old JOIN host_files f ON f.line=old.id JOIN copy USING(n)",
-                "INSERT INTO desktop_web_turns(line) SELECT copy.id FROM old JOIN desktop_web_turns w ON w.line=old.id JOIN copy USING(n)",
-                "INSERT INTO desktop_app_turns(line) SELECT copy.id FROM old JOIN desktop_app_turns a ON a.line=old.id JOIN copy USING(n)",
-                "INSERT INTO line_taints(line,mask) SELECT copy.id,COALESCE(t.mask,4) FROM old LEFT JOIN line_taints t ON t.line=old.id JOIN copy USING(n)",
-                "INSERT OR IGNORE INTO uncertain_lines(line,created) SELECT copy.id,u.created FROM old JOIN uncertain_lines u ON u.line=old.id JOIN copy USING(n)",
-                "INSERT OR IGNORE INTO uncertain_lines(line,created) SELECT copy.id,u.created FROM old JOIN operation_uncertain u ON u.line=old.id JOIN copy USING(n)",
-                "INSERT OR IGNORE INTO uncertain_lines(line,created) SELECT copy.id,cast(unixepoch('subsec')*1000 AS INTEGER) FROM old JOIN operation_dispatched d ON d.line=old.id JOIN native_operations o ON o.id=d.operation_id JOIN copy USING(n) WHERE d.side_effect=1 AND (o.outcome IS NULL OR o.outcome<>'ok')",
-            ] {
-                tx.execute(&format!(
-                    "WITH old AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?1 AND id<=?2 AND id NOT IN (SELECT value FROM json_each(?4))),
-                     copy AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?3)
-                     {copy}"),
-                    params![source,last,id,excluded]).map_err(db_error)?;
-            }
-            let copied_taints: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM line_taints WHERE line IN (SELECT id FROM lines WHERE thread=?)",
-                    [id],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?;
-            if copied_taints != expected_lines {
-                return Err("复制对话来源分类行数校验失败，已回滚。".into());
+            if last <= self.fleet_line_floor(source)? {
+                self.clear_fleet_inputs(id)?;
             }
             id
         };

@@ -34,6 +34,18 @@ impl Host {
 }
 
 impl Workspace {
+    pub(super) fn pending_chat_editor(&self, row: i64, public: &str, cx: &Context<Self>) -> bool {
+        self.studio.edits.files.contains_key(&row)
+            || self.studio.edits.missing.contains_key(&row)
+            || self.studio.tools.has_agent_draft(row, cx)
+            || self
+                .local
+                .as_ref()
+                .is_some_and(|db| db.has_acp_draft(row).unwrap_or(true))
+            || self.studio.quick.parked(public)
+            || self.studio.quick.thread == public
+    }
+
     pub(super) fn handle_pack(&self, peer: u64, m: &Value) -> Result<()> {
         let db = self.local.as_ref().ok_or("offline")?;
         let kind = m["type"].as_str().ok_or("invalid_request")?;
@@ -130,7 +142,14 @@ impl Workspace {
         let db = self.local.as_ref().ok_or("standalone_required")?;
         let (response, events) = db.host_management(
             m,
-            |id| self.host.manageable(peer, id) && !self.host.digests.busy_for(id),
+            |id| {
+                self.host.manageable(peer, id)
+                    && !self.host.digests.busy_for(id)
+                    && (m["type"] != "thread.cleanup_empty"
+                        || db
+                            .host_id(id, false)
+                            .is_ok_and(|row| !self.pending_chat_editor(row, id, cx)))
+            },
             || !self.studio.quitting && self.host.peers.contains(&peer) && self.host.active(peer),
         )?;
         if !events.is_empty() {

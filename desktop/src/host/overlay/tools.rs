@@ -274,6 +274,9 @@ impl Overlay {
         let app = owner.read(cx);
         let db = app.local.as_ref().ok_or(CHANGED)?;
         let picker = self.tools.as_ref().ok_or(CHANGED)?;
+        if self.input.read(cx).is_composing() {
+            return Err(crate::ime::FINISH.into());
+        }
         let draft = self.input.read(cx).value();
         let (next, added_taints) = match &picker.step {
             Step::Skill(entry, body) => (
@@ -304,9 +307,10 @@ impl Overlay {
             input.set_value(next.clone(), w, cx);
             input.focus(w, cx);
         });
-        owner.update(cx, |app, _| {
-            app.studio.quick.draft = next;
+        owner.update(cx, |app, cx| {
+            app.studio.quick.edit_draft(next);
             app.studio.quick.draft_taints.union_with(&added_taints);
+            app.checkpoint_mini_later(cx);
         });
         Ok(())
     }

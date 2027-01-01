@@ -15,6 +15,7 @@ pub(in crate::host) struct ContextReview {
     thread: String,
     last: Option<String>,
     receiver: String,
+    disclosure_hint: Option<&'static str>,
     scope: String,
     lease: u64,
     epoch: u64,
@@ -23,11 +24,40 @@ pub(in crate::host) struct ContextReview {
     options: Vec<Candidate>,
 }
 
+impl ContextReview {
+    // Compare inside the host. Do not send a document digest or a previous
+    // query to the panel. Indices in this response refer to the old list.
+    fn changes(&self, next: &Self) -> Value {
+        let reason = if self.thread != next.thread || self.lease != next.lease {
+            "对话或操作窗口已切换，请重新确认。"
+        } else if self.receiver != next.receiver || self.epoch != next.epoch {
+            "接收模型或连接已变化，请核对新的接收方。"
+        } else if self.scope != next.scope || self.last != next.last {
+            "对话记录、模板或工具设置已变化，请重新确认。"
+        } else if self.query != next.query {
+            "问题已修改，请核对匹配结果。"
+        } else if self.host != next.host {
+            "网站域名已变化，请核对站点资料。"
+        } else if self.created.elapsed() > Duration::from_secs(90) {
+            "上次确认已超过 90 秒，请重新确认。"
+        } else {
+            ""
+        };
+        let positions: Vec<_> = self
+            .options
+            .iter()
+            .map(|old| next.options.iter().position(|item| item == old))
+            .collect();
+        json!({"reason":reason,"positions":positions})
+    }
+}
+
 impl Workspace {
     fn review_context(&self, peer: u64, m: &Value, host: Option<String>) -> Result<ContextReview> {
         let db = self.local.as_ref().ok_or(CHANGED)?;
         let thread = required(m, "thread_id")?;
         let id = db.host_id(&thread, false)?;
+        check_fleet_scope(db, id, m)?;
         if !self.host.browser.panel_surface(peer)
             || self.host.browser.gate(peer, &thread).is_err()
             || !self.host.board_editor(&thread, peer)
@@ -59,6 +89,15 @@ impl Workspace {
             scope.model,
             scope.endpoint.base()
         );
+        // Every selected document requires local-file disclosure, including
+        // built-in skills and loopback receivers. Check the actual thread
+        // destination without reading bodies of any unselected matches.
+        // The normal send path still enforces all per-source categories.
+        let destination = store::taints::Receiver::from_endpoint(&scope.endpoint, &scope.model);
+        let local = store::taints::TaintSet::singleton(store::taints::TaintClass::PrivateLocal);
+        let disclosure_hint = db
+            .check_receiver_disclosure(&destination, &local, false)
+            .err();
         Ok(ContextReview {
             token: uuid::Uuid::new_v4().to_string(),
             created: Instant::now(),
@@ -66,6 +105,7 @@ impl Workspace {
             lease: self.host.browser.revision(&thread).ok_or(CHANGED)?,
             thread,
             receiver,
+            disclosure_hint,
             scope: scope.fingerprint,
             epoch: self.host.remote_epoch,
             query: digest(&SHA256, question.as_bytes()).as_ref().to_owned(),
@@ -75,7 +115,7 @@ impl Workspace {
     }
 
     pub(super) fn match_context(&mut self, peer: u64, m: &Value) -> Result<Value> {
-        self.host.context_reviews.remove(&peer);
+        let previous = self.host.context_reviews.remove(&peer);
         if m["user_gesture"] != true {
             return Err("请先点击查找资料。".into());
         }
@@ -111,8 +151,24 @@ impl Workspace {
                 })
             })
             .collect();
-        let result = json!({"type":"knowledge.context_matches","native":true,"thread_id":review.thread,
-            "receiver":review.receiver,"token":review.token,"hostname":review.host,"choices":choices});
+        let mut result = json!({"type":"knowledge.context_matches","native":true,"thread_id":review.thread,
+            "receiver":review.receiver,"token":review.token,"hostname":review.host,"choices":choices,"recheck":true});
+        if !choices.is_empty()
+            && let Some(hint) = review.disclosure_hint
+        {
+            result["disclosure_required"] = json!(true);
+            result["disclosure_hint"] = json!(hint);
+        }
+        if let Some(token) = m["previous_token"].as_str() {
+            result["previous"] = match previous
+                .filter(|old| old.token == token && old.thread == review.thread)
+            {
+                Some(old) => old.changes(&review),
+                None => {
+                    json!({"reason":"已切换对话、重新连接或进行过其他查找，请重新勾选。","positions":[]})
+                }
+            };
+        }
         if !choices.is_empty() {
             self.host.context_reviews.insert(peer, review);
         }
@@ -120,28 +176,35 @@ impl Workspace {
     }
 
     pub(super) fn consume_context(&mut self, peer: u64, m: &Value) -> Result<Value> {
-        let review = self.host.context_reviews.remove(&peer).ok_or(CHANGED)?;
+        let review = self
+            .host
+            .context_reviews
+            .remove(&peer)
+            .ok_or("本次引用已失效。请回到原对话重新核对。")?;
         let selection = &m["context_review"];
         if m["type"] != "chat.create"
             || m.get("llm_override").is_some()
             || m.get("context_refs").is_some()
             || selection["token"] != review.token
-            || review.created.elapsed() > Duration::from_secs(90)
             || selection.as_object().is_none_or(|o| o.len() != 2)
         {
             return Err(CHANGED.into());
         }
         let fresh = self.review_context(peer, m, review.host.clone())?;
-        if review.thread != fresh.thread
-            || review.last != fresh.last
-            || review.receiver != fresh.receiver
-            || review.scope != fresh.scope
-            || review.lease != fresh.lease
-            || review.epoch != fresh.epoch
-            || review.query != fresh.query
-            || review.options != fresh.options
-        {
-            return Err(CHANGED.into());
+        let changes = review.changes(&fresh);
+        if let Some(reason) = changes["reason"].as_str().filter(|r| !r.is_empty()) {
+            return Err(reason.to_owned());
+        }
+        if review.options != fresh.options {
+            return Err("候选资料有修改、移除或顺序变化。请重新核对本次引用。".into());
+        }
+        // A blocked review must be refreshed after granting. A revocation
+        // after the latest UI check must not create a failed conversation turn.
+        if let Some(hint) = fresh.disclosure_hint {
+            return Err(hint.into());
+        }
+        if review.disclosure_hint.is_some() {
+            return Err("授权已变化，请重新核对所选资料再发送。".into());
         }
         let mut skills = vec![];
         let mut knowledge = vec![];

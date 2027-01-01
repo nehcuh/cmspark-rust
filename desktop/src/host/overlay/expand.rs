@@ -4,6 +4,11 @@ use super::*;
 
 impl Overlay {
     pub(super) fn expand_into_main(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_composing() {
+            self.error = crate::ime::FINISH.into();
+            cx.notify();
+            return;
+        }
         if !self.owns(cx)
             || self.waiting
             || self.input_busy()
@@ -67,12 +72,29 @@ impl Workspace {
             if quick.thread != thread || quick.token != Some(editor.token) {
                 return Err("快速对话已切换。".into());
             }
-            if quick.files.is_some() {
-                return Err("附件只保留在当前小窗。请先发送或移除附件再展开。".into());
+            if quick.has_missing() {
+                return Err("请重新选择附件，或明确选择不再附上这些文件。".into());
+            }
+            if self.studio.edits.picking.is_some() {
+                return Err("草稿正在变化，请稍后再展开。".into());
+            }
+            if !thread.is_empty()
+                && db.host_id(thread, false).is_ok_and(|id| {
+                    self.studio.edits.files.contains_key(&id)
+                        || self.studio.edits.missing.contains_key(&id)
+                })
+            {
+                return Err("主窗口另有待发附件，已保留两份草稿。请先回主窗口处理。".into());
             }
             if !thread.is_empty() {
                 if !quick.running(db) {
-                    let tail = self.quick_tail(thread, cx)?;
+                    let tail = self.quick_tail(thread, cx).map_err(|reason| {
+                        if reason == "主窗口有草稿" {
+                            "两份草稿均已保留，请先处理主窗口的草稿。".to_owned()
+                        } else {
+                            reason
+                        }
+                    })?;
                     if Some(&tail) != quick.last_reply.as_ref() {
                         return Err("对话已更新，请重新打开后继续。".into());
                     }
@@ -91,7 +113,11 @@ impl Workspace {
             }
             None
         };
-        if thread.is_empty() && project.is_none() && draft.is_empty() {
+        if thread.is_empty()
+            && project.is_none()
+            && draft.is_empty()
+            && (!editor.quick || self.studio.quick.files.is_none())
+        {
             // Opening the main window with no conversation should not create
             // a phantom history entry or clear its existing draft.
             self.studio.quick.release(editor.token);
@@ -99,12 +125,8 @@ impl Workspace {
             menu::raise(window, cx);
             return Ok(());
         }
-        let quick_taints = if editor.quick {
-            self.studio.quick.draft_taints.clone()
-        } else {
-            crate::store::taints::TaintSet::public()
-        };
-        let row = db.expand_quick_with_taints(thread, project, draft, &quick_taints)?;
+        let quick_taints = editor.quick.then_some(&self.studio.quick.draft_taints);
+        let row = db.expand_editor_draft(thread, project, draft, quick_taints)?;
         if project.is_some() {
             self.host.quick_projects_changed(db);
         }
@@ -126,6 +148,10 @@ impl Workspace {
             self.host.web_draft = Some((self.id(), web.suggested));
         }
         if editor.quick {
+            if let Some(files) = self.studio.quick.files.take() {
+                self.studio.edits.files.insert(row, files);
+                self.notice = "已转入草稿和附件，尚未发送。".into();
+            }
             self.studio.quick.draft.clear();
             self.studio.quick.reset();
             self.studio.quick.release(editor.token);

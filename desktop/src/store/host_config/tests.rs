@@ -303,6 +303,37 @@ fn legacy_summoner_disarm_and_settings_acknowledge_only_supported_changes() {
 }
 
 #[test]
+fn brief_models_are_saved_same_connection_choices_only() {
+    let store = Store::memory();
+    let ep = crate::inference::Endpoint::local(BASE, "private-credential").unwrap();
+    let catalog = || store.brief_models(&ep, "fixture").unwrap();
+    assert!(catalog().is_empty());
+    let mut light = Value::Null;
+    for (name, base, model) in [
+        ("default", BASE, "fixture"),
+        ("other", "http://127.0.0.1:8888/v1", "elsewhere"),
+        ("hidden", BASE, "https://example.com?a=b"),
+        ("sensitive", BASE, "private-credential"),
+        ("light", BASE, "fixture-light"),
+    ] {
+        let saved = action(
+            &store,
+            json!({"kind":"create","name":name,"provider":{"protocol":"openai","base_url":base,"model_name":model}}),
+        );
+        assert!(!saved.model_changed);
+        let profiles = saved.response["model_center"]["profiles"]
+            .as_array()
+            .unwrap();
+        if name == "light" {
+            light = profiles.last().unwrap()["id"].clone();
+        }
+    }
+    assert_eq!(catalog(), ["fixture-light"]);
+    action(&store, json!({"kind":"remove","profile_id":light}));
+    assert!(catalog().is_empty());
+}
+
+#[test]
 fn profile_create_bind_reopen_rename_unbind_and_remove_share_gpui_preferences() {
     let dir = crate::store::private_test_dir();
     let store = Store::open(dir.path()).unwrap();

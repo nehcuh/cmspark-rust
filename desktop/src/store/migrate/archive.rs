@@ -158,7 +158,12 @@ struct Header {
     #[serde(default)]
     digest: serde_json::Value,
 }
-pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Result<()> {
+pub(super) fn dialogs(
+    scan: &mut Scan<'_>,
+    dir: &Folder<'_>,
+    db: &Connection,
+    owner: Option<&str>,
+) -> Result<()> {
     // Finder can leave this metadata file in an otherwise empty backup.
     // Do not follow/open it. An unindexed chat still fails closed.
     if !dir.has("index.json") && dir.names().all(|name| name == ".DS_Store") {
@@ -166,10 +171,32 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) ->
     }
     let index: Index = scan.json(dir, "index.json")?;
     let mut seen = HashSet::new();
-    for thread in index.threads {
+    for (n, thread) in index.threads.into_iter().enumerate() {
         check(scan.stop)?;
+        let scope = Scope::new(Kind::Dialog, &thread.id);
+        let dependency = scan.only.is_some_and(|target| target.kind != Kind::Dialog);
+        if let Some(target) = scan.only {
+            let selected = match target.kind {
+                Kind::Dialog => target == &scope,
+                Kind::Meeting => owner == Some(thread.id.as_str()),
+                Kind::Membership => *target == Scope::new(Kind::Membership, &thread.id),
+                Kind::Project => false,
+            };
+            if !selected || (dependency && !scan.known.contains_key(&key("thread", &thread.id))) {
+                continue;
+            }
+        }
+        let mut mark = Mark::start(scope, n + 1, &scan.batch.counts);
+        mark.set_title(&thread.alias, &thread.id);
         if thread.trashed_at.is_some() || thread.agent_role.as_deref() == Some("worker") {
-            scan.batch.counts.skipped += 1;
+            if !dependency {
+                scan.batch.counts.skip(if thread.trashed_at.is_some() {
+                    "对话在回收站，需在旧版还原后再试"
+                } else {
+                    "内部助手工作记录不单独迁入"
+                });
+                mark.finish(&mut scan.batch.counts, false);
+            }
             continue;
         }
         if !valid_id(&thread.id, 64) || !seen.insert(thread.id.clone()) {
@@ -206,7 +233,10 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) ->
             scan.stop,
         )?;
         if turns.is_empty() {
-            scan.batch.counts.skipped += 1;
+            scan.batch.counts.skip("没有可导入的用户或助手消息");
+            if !dependency {
+                mark.finish(&mut scan.batch.counts, false);
+            }
             continue;
         }
         let data = Dialog {
@@ -224,6 +254,7 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) ->
                 &mut scan.batch.counts,
             ),
         };
+        let before = scan.batch.dialogs.len();
         if let Some(revision) = dialog::queue(scan, db, key("thread", &thread.id), data, visible)? {
             scan.batch.incarnations.insert(
                 thread.id,
@@ -233,6 +264,15 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) ->
                 },
             );
         }
+        if !dependency {
+            mark.finish(&mut scan.batch.counts, scan.batch.dialogs.len() > before);
+        }
+    }
+    if scan.only.is_some_and(|s| s.kind != Kind::Dialog) {
+        // Retain only verified identity evidence for the link, never a
+        // repair or index update for an unselected conversation.
+        scan.batch.dialogs.clear();
+        scan.batch.counts = Counts::default();
     }
     Ok(())
 }
@@ -321,11 +361,12 @@ fn recording_extension(name: &str) -> Option<&str> {
     }
 }
 
-fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
+fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str, mark: &mut Mark) -> Result<()> {
     let meta: Meta = scan.json(dir, "meta.json")?;
     if meta.id != id {
         return Err(INVALID.into());
     }
+    mark.set_title(&meta.title, id);
     if dir.has("minutes-edit.pending.json")
         || matches!(meta.status.as_str(), "recording" | "generating")
     {
@@ -391,7 +432,7 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
                 if let Some(ext) = recording_extension(name) {
                     recordings.push(scan.recording(files, name, ext, &origin)?);
                 } else {
-                    scan.batch.counts.skipped += 1;
+                    scan.batch.counts.skip("已排除不支持的录制文件名或格式");
                 }
             }
             Ok(())
@@ -420,7 +461,9 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
             }
             return Ok(());
         }
-        scan.batch.counts.skipped += 1;
+        scan.batch
+            .counts
+            .skip("没有可迁入的转写、纪要、录制或画面记录");
         return Ok(());
     }
     let mut data = Meeting {
@@ -511,11 +554,34 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn meetings(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<()> {
-    for id in dir.names() {
-        if id.len() >= 8 && valid_id(id, 64) && id.as_bytes()[0].is_ascii_alphanumeric() {
-            scan.sub(dir, id, |scan, dir| meeting(scan, dir, id))?;
+fn meeting_names<'a>(dir: &'a Folder<'_>) -> impl Iterator<Item = &'a str> {
+    dir.names()
+        .filter(|id| id.len() >= 8 && valid_id(id, 64) && id.as_bytes()[0].is_ascii_alphanumeric())
+}
+
+pub(super) fn selected_owner(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<Option<String>> {
+    for id in meeting_names(dir) {
+        if scan.only == Some(&Scope::new(Kind::Meeting, id)) {
+            return scan.sub(dir, id, |scan, dir| {
+                let meta: Meta = scan.json(dir, "meta.json")?;
+                Ok(meta.thread_id.filter(|id| valid_id(id, 64)))
+            });
         }
+    }
+    Ok(None)
+}
+
+pub(super) fn meetings(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<()> {
+    for (n, id) in meeting_names(dir).enumerate() {
+        let scope = Scope::new(Kind::Meeting, id);
+        if scan.only.is_some_and(|target| target != &scope) {
+            continue;
+        }
+        let mut mark = Mark::start(scope, n + 1, &scan.batch.counts);
+        let before = scan.batch.counts.meetings;
+        scan.sub(dir, id, |scan, dir| meeting(scan, dir, id, &mut mark))?;
+        let added = scan.batch.counts.meetings > before;
+        mark.finish(&mut scan.batch.counts, added);
     }
     Ok(())
 }

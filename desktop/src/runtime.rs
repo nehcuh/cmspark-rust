@@ -22,6 +22,7 @@ use std::{
     },
     time::Instant,
 };
+mod minutes;
 mod model;
 pub use model::Proposal;
 pub use model::{LANGUAGES, Model};
@@ -36,6 +37,7 @@ pub struct MinutesSource {
     text: zeroize::Zeroizing<String>,
     pub count: usize,
     pub(crate) context: MinutesContext,
+    draft: Option<minutes::Draft>,
 }
 
 impl MinutesSource {
@@ -56,6 +58,7 @@ impl MinutesSource {
             text,
             count,
             context: MinutesContext::default(),
+            draft: None,
         })
     }
 }
@@ -182,6 +185,7 @@ impl Request {
 pub struct Running {
     pub id: u64,
     pub kind: Kind,
+    pub(crate) parent: Option<u64>,
     pub ready: Option<Instant>,
     stop: Arc<AtomicBool>,
     revocation: (Arc<std::sync::atomic::AtomicU64>, u64),
@@ -208,6 +212,12 @@ impl Running {
 }
 
 pub enum Update {
+    MinutesSection {
+        run: u64,
+        index: usize,
+        section: String,
+        ack: std::sync::mpsc::Sender<Result<()>>,
+    },
     Step {
         run: u64,
         plan: u64,
@@ -254,6 +264,7 @@ pub struct Runtime {
     pub file_status: String,
     pub plan_status: String,
     pub tool_status: String,
+    pub(crate) acp: Option<crate::acp::Activity>,
     pub tool_output: Option<String>,
     pub tool_output_job: Option<u64>,
 }
@@ -299,7 +310,7 @@ impl Runtime {
         &mut self,
         db: &Store,
         tx: &async_channel::Sender<Event>,
-        request: Request,
+        mut request: Request,
     ) -> Result<()> {
         let (kind, parent, ext) = request.spec()?;
         let uses_model = match &request {
@@ -413,7 +424,10 @@ impl Runtime {
                     db.check_receiver_disclosure(&receiver, &required, false)
                         .map_err(str::to_owned)?;
                 }
+                let tx = db.savepoint("start_minutes_with_draft")?;
                 let job = db.start_job_with_taints(kind, parent, ext, &minutes_taints)?;
+                approved.start_draft(db, *parent_id, model, job.id)?;
+                tx.commit()?;
                 (job, batch, false, false)
             }
             Request::Record(..) | Request::Import(..) => {
@@ -467,6 +481,7 @@ impl Runtime {
             self.tool_output = None;
             self.tool_output_job = None;
             self.tool_status.clear();
+            self.acp = None;
         }
         if kind == Kind::Folder {
             self.file_status.clear();
@@ -495,6 +510,13 @@ impl Runtime {
             (browser, page)
         };
         let stop = Arc::new(AtomicBool::new(false));
+        if let Request::Execute(invocation) = &mut request
+            && let Some((origin, root)) = crate::execution::profile::agent_origin(invocation)
+        {
+            let activity = crate::acp::Activity::new(id, origin, root, stop.clone());
+            invocation.observe_acp(activity.clone());
+            self.acp = Some(activity);
+        }
         let signal = stop.clone();
         let tx = tx.clone();
         let retiring = self.retiring.clone();
@@ -639,10 +661,38 @@ impl Runtime {
                                     return Err("转写内容已变化，请重新核对。".into());
                                 }
                                 let summary = model.minutes(
-                                    &approved.text,
-                                    &approved.context,
+                                    &approved,
                                     signal.clone(),
                                     revocation_watch,
+                                    |index, section| {
+                                        let (ack, wait) = std::sync::mpsc::channel();
+                                        publish(Event::Work(Box::new(Update::MinutesSection {
+                                            run: id,
+                                            index,
+                                            section,
+                                            ack,
+                                        })))?;
+                                        // A later section incurs another model call. Never send
+                                        // it until the previous one is confirmed on disk.
+                                        let began = Instant::now();
+                                        loop {
+                                            if signal.load(Ordering::Acquire) {
+                                                return Err("已停止生成纪要。".into());
+                                            }
+                                            match wait
+                                                .recv_timeout(std::time::Duration::from_millis(40))
+                                            {
+                                                Ok(result) => return result,
+                                                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                                                    if began.elapsed().as_secs() < 10 => {}
+                                                _ => {
+                                                    return Err(
+                                                        "分段草稿保存未确认，已停止发送。".into()
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    },
                                 )?;
                                 Ok(Output::Minutes(summary))
                             }
@@ -673,6 +723,9 @@ impl Runtime {
                 self.release_browser();
                 self.web_status = "临时浏览器已关闭，请重新打开".into();
             }
+            if let Some(activity) = self.acp.as_ref().filter(|a| a.job == id) {
+                activity.finish("failed");
+            }
             db.finish_job(id, "error", detail)?;
             return Err(detail.into());
         };
@@ -681,6 +734,7 @@ impl Runtime {
             worker: Some(worker),
             id,
             kind,
+            parent,
             ready: None,
             stop,
             revocation: run_revocation,
@@ -691,6 +745,23 @@ impl Runtime {
     pub fn apply(&mut self, db: &Store, update: Update) -> Result<Option<Job>> {
         let session;
         let (id, result) = match update {
+            Update::MinutesSection {
+                run,
+                index,
+                section,
+                ack,
+            } => {
+                let active = self.runs.iter().any(|r| {
+                    r.id == run && r.kind == Kind::Minutes && !r.stopping() && !r.revoked()
+                });
+                let result = if active {
+                    db.save_minutes_section(run, index, &section)
+                } else {
+                    Err("纪要任务已停止。".into())
+                };
+                let _ = ack.send(result);
+                return Ok(None);
+            }
             Update::Step {
                 run,
                 plan,
@@ -705,6 +776,7 @@ impl Runtime {
                 let active = self.runs.iter().any(|r| {
                     matches_revision(r.id, run)
                         && r.kind == Kind::Draft
+                        && r.parent == Some(plan)
                         && !r.stopping()
                         && !(r.uses_model && r.revoked())
                 });
@@ -811,6 +883,13 @@ impl Runtime {
             Ok(Output::Review(_)) => Err("会议任务不匹配。".to_owned()),
             other => other,
         };
+        let activity = self.acp.as_ref().filter(|a| a.job == id);
+        let result = match result {
+            Ok(_) if activity.is_some_and(|a| a.denied()) => {
+                Err("本轮有操作未获授权，请核对执行情况。".to_owned())
+            }
+            other => other,
+        };
         let (state, detail) = match &result {
             _ if cancelled && run.kind.service() == Service::Tools => {
                 ("stopped", "已停止。程序或服务可能已产生外部更改，请核对。")
@@ -874,6 +953,21 @@ impl Runtime {
             if let Err(e) = db.publish_plan(id, plan) {
                 db.finish_job(id, "error", "计划未保存")?;
                 return Err(e);
+            }
+        } else if let Some(activity) = activity {
+            // Don't publish completion until the journal has actually settled.
+            let saved = db.finish_job(id, state, detail);
+            activity.finish(if cancelled {
+                "stopped"
+            } else if activity.denied() {
+                "denied"
+            } else if state == "done" && matches!(saved, Ok(true)) {
+                "completed"
+            } else {
+                "failed"
+            });
+            if !saved? {
+                return Err("任务记录已变化，请核对文件".into());
             }
         } else if !db.finish_job(id, state, detail)? {
             return Err("任务记录已变化，请核对文件".into());

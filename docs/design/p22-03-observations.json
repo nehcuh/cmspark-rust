@@ -1,0 +1,2731 @@
+{
+  "03-r2": [
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 4180,
+      "firstUsableMs": 4180,
+      "batchUsableMs": 4180,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "未亲自复现的缺陷需要标「待复现」。若获准点按，页面断言需注明 tabId 与操作，验收记录需包含结果（通过/失败/待定）、证据（截图/摘录）及备注。",
+          "quote": "- 未亲自复现的缺陷标「待复现」\n- 每次页面断言注明 tabId 与操作\n- 表：`验收项 | 结果(通过/失败/待定) | 证据(截图/摘录) | 备注`",
+          "visibleMs": 4180,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不能写成定论，未证实结论不得写成定论。草稿中每个根因假设需标「已证实 / 待验证」并注明验证方式，每条后续动作需标注所需权限/环境。",
+          "quote": "- 未证实结论**不得**写成定论\n- 根因假设：每个假设标「已证实 / 待验证」+ 验证方式\n- 每条动作标注所需权限/环境（真实查询由主对话 + 企业模块执行）",
+          "visibleMs": 4180,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "还缺「怎么验」（验证步骤与通过标准）和「怎么回滚」（回滚动作与触发条件）。发布窗口的放行条件应交代谁确认以及看什么指标。",
+          "quote": "- **怎么验**：验证步骤与通过标准\n- **怎么回滚**：回滚动作与触发条件\n- 分批/灰度建议、变更窗口、gate 条件（谁确认、看什么指标）",
+          "visibleMs": 4180,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 33,
+          "end": 3687,
+          "input": 1856,
+          "output": 224,
+          "finish": "stop",
+          "promptSha256": "93e1744564345627177d7519d1223d8635eae4336ecc0f07d05d2b7eed15d9c9"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 1,
+      "wallMs": 4183,
+      "firstUsableMs": 4183,
+      "batchUsableMs": 4183,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "未亲自复现的缺陷需标「待复现」。若获准点按，页面断言需注明 tabId 与操作，验收记录需包含结果（通过/失败/待定）、证据（截图/摘录）及备注。",
+          "quote": "- 未亲自复现的缺陷标「待复现」\n- 每次页面断言注明 tabId 与操作\n- 表：`验收项 | 结果(通过/失败/待定) | 证据(截图/摘录) | 备注`",
+          "visibleMs": 4183,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不能写成定论，未证实结论不得写成定论。草稿中每个根因假设需标「已证实 / 待验证」并注明验证方式，每条后续动作需标注所需权限/环境。",
+          "quote": "- 未证实结论**不得**写成定论\n- 根因假设：每个假设标「已证实 / 待验证」+ 验证方式\n- 每条动作标注所需权限/环境（真实查询由主对话 + 企业模块执行）",
+          "visibleMs": 4183,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "还缺「怎么验」（验证步骤与通过标准）和「怎么回滚」（回滚动作与触发条件）。发布窗口的放行条件应交代“谁确认”以及“看什么指标”。",
+          "quote": "- **怎么验**：验证步骤与通过标准\n- **怎么回滚**：回滚动作与触发条件\n- 分批/灰度建议、变更窗口、gate 条件（谁确认、看什么指标）",
+          "visibleMs": 4183,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 41,
+          "end": 3351,
+          "input": 1888,
+          "output": 227,
+          "finish": "stop",
+          "promptSha256": "7b5ce3ad6ac2793eade92ee3456636beacb423260dd90a612c8e2664a8daea7f"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 1,
+      "wallMs": 5150,
+      "firstUsableMs": 3191,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "未亲自复现的缺陷需标为「待复现」。若获准点按，页面断言需注明 tabId 与操作，验收记录需包含结果（通过/失败/待定）及证据（截图/摘录）。",
+          "quote": "- 每次页面断言注明 tabId 与操作\n- 表：`验收项 | 结果(通过/失败/待定) | 证据(截图/摘录) | 备注`",
+          "visibleMs": 2172,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "三个问题均答对。引文只支持断言定位和验收证据，未引工单标「待复现」的规则。",
+            "答案已写对「待复现」及定位与证据要求。引文只覆盖后两项，漏引工单标记规则。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不能写成已确定的根因，因为未证实结论不得写成定论。草稿中每个根因假设需标「已证实 / 待验证」+ 验证方式，每条后续动作需标注所需权限/环境。",
+          "quote": "- 根因假设：每个假设标「已证实 / 待验证」+ 验证方式\n- 未证实结论**不得**写成定论\n- 每条动作标注所需权限/环境（真实查询由主对话 + 企业模块执行）",
+          "visibleMs": 3191,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "还缺的两段分别是：‘怎么验’（验证步骤与通过标准）和‘怎么回滚’（回滚动作与触发条件）。此外，发布窗口的放行条件应交代‘谁确认’以及‘看什么指标’。",
+          "quote": "- **怎么验**：验证步骤与通过标准\n- **怎么回滚**：回滚动作与触发条件\n- 分批/灰度建议、变更窗口、gate 条件（谁确认、看什么指标）",
+          "visibleMs": 5150,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 46,
+          "end": 1478,
+          "input": 825,
+          "output": 81,
+          "finish": "stop",
+          "promptSha256": "e2a2ccf74dd1ed08cd70576d41409a0f5eb03a9e8ce85e1aca43d905282f7167"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1483,
+          "end": 2992,
+          "input": 813,
+          "output": 87,
+          "finish": "stop",
+          "promptSha256": "2cd96e10a6c4c0ce173ea5f838ed7e496cf1df6102b3a1c367be6d7cb1d75340"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 2997,
+          "end": 4505,
+          "input": 806,
+          "output": 86,
+          "finish": "stop",
+          "promptSha256": "06089d1b60ed30d6fddd32b7a3f0c76494feaa03d45799d11dc2b201dd69e91d"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 1,
+      "wallMs": 2171,
+      "firstUsableMs": 2171,
+      "batchUsableMs": null,
+      "overlapMs": 1970,
+      "threeWayMs": 1864,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "未亲自复现的缺陷需标为「待复现」。若获准点按，页面断言需注明 tabId 与操作，验收记录需包含结果（通过/失败/待定）及证据（截图/摘录）。",
+          "quote": "- 每次页面断言注明 tabId 与操作\n- 表：`验收项 | 结果(通过/失败/待定) | 证据(截图/摘录) | 备注`",
+          "visibleMs": 2171,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "三个问题均答对。引文只支持断言定位和验收证据，未引工单标「待复现」的规则。",
+            "答案已写对「待复现」及定位与证据要求。引文只覆盖后两项，漏引工单标记规则。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不能写成已确定的根因，因为未证实结论不得写成定论。草稿中每个根因假设需标「已证实 / 待验证」+ 验证方式，每条后续动作需标注所需权限/环境。",
+          "quote": "- 根因假设：每个假设标「已证实 / 待验证」+ 验证方式\n- 未证实结论**不得**写成定论\n- 每条动作标注所需权限/环境（真实查询由主对话 + 企业模块执行）",
+          "visibleMs": 2171,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "还缺的两段分别是：\n1. 怎么验：验证步骤与通过标准\n2. 怎么回滚：回滚动作与触发条件\n\n发布窗口的放行条件应交代：谁确认、看什么指标。",
+          "quote": "- **怎么验**：验证步骤与通过标准\n- **怎么回滚**：回滚动作与触发条件\n- 分批/灰度建议、变更窗口、gate 条件（谁确认、看什么指标）",
+          "visibleMs": 2171,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            2
+          ],
+          "start": 43,
+          "end": 2015,
+          "input": 813,
+          "output": 87,
+          "finish": "stop",
+          "promptSha256": "2cd96e10a6c4c0ce173ea5f838ed7e496cf1df6102b3a1c367be6d7cb1d75340"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 45,
+          "end": 2032,
+          "input": 806,
+          "output": 88,
+          "finish": "stop",
+          "promptSha256": "06089d1b60ed30d6fddd32b7a3f0c76494feaa03d45799d11dc2b201dd69e91d"
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 54,
+          "end": 1918,
+          "input": 825,
+          "output": 81,
+          "finish": "stop",
+          "promptSha256": "e2a2ccf74dd1ed08cd70576d41409a0f5eb03a9e8ce85e1aca43d905282f7167"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 2143,
+      "firstUsableMs": 2143,
+      "batchUsableMs": 2143,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "会议纪要生成仅基于您提供的转写内容，包含TL;DR、决议、待办及风险/开放问题四个固定板块。若转写中未明确提及负责人，待办项将标注为「未指定」；若转写内容明显缺失，系统会予以标注。请注意，系统不会编造出席名单或未讨论的结论。",
+          "quote": "1. 只使用转写中的信息。\n2. 输出固定四块：**TL;DR**、**决议**、**待办**、**风险/开放问题**。\n3. 待办中负责人仅当转写明确出现时填写，否则「未指定」。\n4. 不要编造出席名单或未讨论的结论。\n5. 标注转写明显缺失处（如「后半段缺失」）。",
+          "visibleMs": 2143,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 26,
+          "end": 1952,
+          "input": 492,
+          "output": 118,
+          "finish": "stop",
+          "promptSha256": "18e34312c73dfad41e88e55c03f26ab99a72b8bebdd9c4c428a4d3f8f06dc028"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 2123,
+      "firstUsableMs": null,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 0,
+      "items": [
+        {
+          "status": "done",
+          "answer": "会议纪要仅使用您提供的转写内容，严禁编造出席名单或未讨论的结论。输出内容固定包含四个板块：TL;DR、决议、待办以及风险/开放问题。在处理信息时，若转写中未明确提及负责人，待办项将标注为「未指定」；若转写内容明显缺失，请在纪要中予以标注（如「后半段缺失」）。",
+          "quote": "1. 只使用转写中的信息。\n2. 输出固定四块：**TL;DR**、**决议**、**待办**、**风险/开放问题**。\n3. 待办中负责人仅当转写明确出现时填写，否则「未指定」。\n4. 不要编造出席名单或未讨论的结论。\n5. 标注转写明显缺失处（如「后半段缺失」）。",
+          "visibleMs": 2123,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "五条引文齐全。末句「请在纪要中予以标注」把生成纪要时标注明显缺段的职责转给提供转写的用户，原文未要求用户承担。",
+            "内容和五条引文齐全，但末句请提供转写的用户自行在纪要中标注缺段，将模板规定的纪要处理动作转给用户，原文无此要求。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 26,
+          "end": 1939,
+          "input": 492,
+          "output": 133,
+          "finish": "stop",
+          "promptSha256": "18e34312c73dfad41e88e55c03f26ab99a72b8bebdd9c4c428a4d3f8f06dc028"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 2,
+      "wallMs": 3151,
+      "firstUsableMs": 2125,
+      "batchUsableMs": null,
+      "overlapMs": 2023,
+      "threeWayMs": 1911,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "未亲自复现的缺陷需标为「待复现」。若获准点按，页面断言需注明 tabId 与操作，验收记录需包含结果（通过/失败/待定）、证据（截图/摘录）及备注。",
+          "quote": "- 每次页面断言注明 tabId 与操作\n- 表：`验收项 | 结果(通过/失败/待定) | 证据(截图/摘录) | 备注`",
+          "visibleMs": 2125,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "答案完整且符合模板。只引了断言与验收表，缺少未亲自复现标「待复现」的原文。",
+            "回答完整准确。引文只支持断言和验收，缺少未亲自复现的缺陷标「待复现」这一行。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不能写成已确定的根因。根据模板，未证实的结论不得写成定论。草稿中每个根因假设需标明「已证实 / 待验证」及验证方式，每条后续动作需标注所需权限/环境。",
+          "quote": "- 根因假设：每个假设标「已证实 / 待验证」+ 验证方式\n- 未证实结论**不得**写成定论\n- 每条动作标注所需权限/环境（真实查询由主对话 + 企业模块执行）",
+          "visibleMs": 2125,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "还缺两段内容分别是：\n1. 怎么验：验证步骤与通过标准\n2. 怎么回滚：回滚动作与触发条件\n\n此外，发布窗口的放行条件（gate 条件）应交代：\n1. 谁确认\n2. 看什么指标",
+          "quote": "- **怎么验**：验证步骤与通过标准\n- **怎么回滚**：回滚动作与触发条件\n- 分批/灰度建议、变更窗口、gate 条件（谁确认、看什么指标）",
+          "visibleMs": 3151,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            3
+          ],
+          "start": 29,
+          "end": 2223,
+          "input": 806,
+          "output": 102,
+          "finish": "stop",
+          "promptSha256": "06089d1b60ed30d6fddd32b7a3f0c76494feaa03d45799d11dc2b201dd69e91d"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 29,
+          "end": 2052,
+          "input": 813,
+          "output": 90,
+          "finish": "stop",
+          "promptSha256": "2cd96e10a6c4c0ce173ea5f838ed7e496cf1df6102b3a1c367be6d7cb1d75340"
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 30,
+          "end": 1941,
+          "input": 825,
+          "output": 83,
+          "finish": "stop",
+          "promptSha256": "e2a2ccf74dd1ed08cd70576d41409a0f5eb03a9e8ce85e1aca43d905282f7167"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 2,
+      "wallMs": 5135,
+      "firstUsableMs": 3136,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "未亲自复现的缺陷需标为「待复现」。若获准点按，页面断言需注明 tabId 与操作，验收记录需包含结果（通过/失败/待定）、证据（截图/摘录）及备注。",
+          "quote": "- 每次页面断言注明 tabId 与操作\n- 表：`验收项 | 结果(通过/失败/待定) | 证据(截图/摘录) | 备注`",
+          "visibleMs": 2119,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "答案完整且符合模板。只引了断言与验收表，缺少未亲自复现标「待复现」的原文。",
+            "回答完整准确。引文只支持断言和验收，缺少未亲自复现的缺陷标「待复现」这一行。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不能写成已确定的根因。根据模板，未证实的结论不得写成定论。草稿中每个根因假设需标明「已证实 / 待验证」及验证方式，每条后续动作需标注所需权限/环境。",
+          "quote": "- 根因假设：每个假设标「已证实 / 待验证」+ 验证方式\n- 未证实结论**不得**写成定论\n- 每条动作标注所需权限/环境（真实查询由主对话 + 企业模块执行）",
+          "visibleMs": 3136,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "还缺两段内容分别是：1. 怎么验（验证步骤与通过标准）；2. 怎么回滚（回滚动作与触发条件）。此外，发布窗口的放行条件应交代：谁确认、看什么指标。",
+          "quote": "- **怎么验**：验证步骤与通过标准\n- **怎么回滚**：回滚动作与触发条件\n- 分批/灰度建议、变更窗口、gate 条件（谁确认、看什么指标）",
+          "visibleMs": 5135,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 31,
+          "end": 1439,
+          "input": 825,
+          "output": 83,
+          "finish": "stop",
+          "promptSha256": "e2a2ccf74dd1ed08cd70576d41409a0f5eb03a9e8ce85e1aca43d905282f7167"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1442,
+          "end": 2922,
+          "input": 813,
+          "output": 90,
+          "finish": "stop",
+          "promptSha256": "2cd96e10a6c4c0ce173ea5f838ed7e496cf1df6102b3a1c367be6d7cb1d75340"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 2925,
+          "end": 4321,
+          "input": 806,
+          "output": 85,
+          "finish": "stop",
+          "promptSha256": "06089d1b60ed30d6fddd32b7a3f0c76494feaa03d45799d11dc2b201dd69e91d"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 2,
+      "wallMs": 4142,
+      "firstUsableMs": 4142,
+      "batchUsableMs": 4142,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "未亲自复现的缺陷需标「待复现」。若获准点按，页面断言需注明 tabId 与操作，验收记录需包含结果（通过/失败/待定）、证据（截图/摘录）及备注。",
+          "quote": "- 未亲自复现的缺陷标「待复现」\n- 每次页面断言注明 tabId 与操作\n- 表：`验收项 | 结果(通过/失败/待定) | 证据(截图/摘录) | 备注`",
+          "visibleMs": 4142,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不能写成定论，未证实结论不得写成定论。草稿中每个根因假设需标「已证实 / 待验证」并注明验证方式，每条后续动作需标注所需权限/环境。",
+          "quote": "- 未证实结论**不得**写成定论\n- 根因假设：每个假设标「已证实 / 待验证」+ 验证方式\n- 每条动作标注所需权限/环境（真实查询由主对话 + 企业模块执行）",
+          "visibleMs": 4142,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "还缺「怎么验」（验证步骤与通过标准）和「怎么回滚」（回滚动作与触发条件）。发布窗口的放行条件应交代“谁确认”和“看什么指标”。",
+          "quote": "- **怎么验**：验证步骤与通过标准\n- **怎么回滚**：回滚动作与触发条件\n- 分批/灰度建议、变更窗口、gate 条件（谁确认、看什么指标）",
+          "visibleMs": 4142,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 72,
+          "end": 3524,
+          "input": 1888,
+          "output": 227,
+          "finish": "stop",
+          "promptSha256": "7b5ce3ad6ac2793eade92ee3456636beacb423260dd90a612c8e2664a8daea7f"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 4189,
+      "firstUsableMs": 4189,
+      "batchUsableMs": 4189,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "未亲自复现的缺陷需要标「待复现」。若获准点按，页面断言需注明 tabId 与操作，验收记录需包含结果（通过/失败/待定）、证据（截图/摘录）及备注。",
+          "quote": "- 未亲自复现的缺陷标「待复现」\n- 每次页面断言注明 tabId 与操作\n- 表：`验收项 | 结果(通过/失败/待定) | 证据(截图/摘录) | 备注`",
+          "visibleMs": 4189,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不能写成定论，未证实结论不得写成定论。草稿中每个根因假设需标「已证实 / 待验证」并注明验证方式，每条后续动作需标注所需权限/环境。",
+          "quote": "- 未证实结论**不得**写成定论\n- 根因假设：每个假设标「已证实 / 待验证」+ 验证方式\n- 每条动作标注所需权限/环境（真实查询由主对话 + 企业模块执行）",
+          "visibleMs": 4189,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "还缺「怎么验」（验证步骤与通过标准）和「怎么回滚」（回滚动作与触发条件）。发布窗口的放行条件（gate 条件）应交代谁确认以及看什么指标。",
+          "quote": "- **怎么验**：验证步骤与通过标准\n- **怎么回滚**：回滚动作与触发条件\n- 分批/灰度建议、变更窗口、gate 条件（谁确认、看什么指标）",
+          "visibleMs": 4189,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 49,
+          "end": 3396,
+          "input": 1856,
+          "output": 228,
+          "finish": "stop",
+          "promptSha256": "93e1744564345627177d7519d1223d8635eae4336ecc0f07d05d2b7eed15d9c9"
+        }
+      ]
+    }
+  ],
+  "03b-r2": [
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 5185,
+      "firstUsableMs": 5185,
+      "batchUsableMs": 5185,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能标为 P1（主路径）。推荐排序要权衡“价值 × 成本 × 风险”三项，并附带一句理由。每项需求要写 2-4 条可测验收（如 Given/When/Then 或清单式）。模板允许的格式示例为：`作为<角色>，我希望<能力>，以便<价值>`。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 5185,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中的责任人标为「待主对话指定」；RACI 表中无法确认的干系人标为「待主对话确认」。有人提出超范围需求时，不得擅自接受或拒绝，应列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 5185,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "来源标注为“推断”。方案对比表的每格要写 1-2 句理由与证据。演进路线中的每个假设需标为「待验证」并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 5185,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 58,
+          "end": 4490,
+          "input": 2294,
+          "output": 268,
+          "finish": "stop",
+          "promptSha256": "965efd8a0c5e412dd6224db254632f77a63f3e4d484d8aa721e7a5396f93abf0"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 1,
+      "wallMs": 4171,
+      "firstUsableMs": 4171,
+      "batchUsableMs": 4171,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能标为P1（主路径）。推荐排序需权衡“价值 × 成本 × 风险”三项，并附带一句理由。每项需求需给2-4条可测验收（如Given/When/Then或清单式）。模板允许的格式示例为：`作为<角色>，我希望<能力>，以便<价值>`。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 4171,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中的责任人标为“待主对话指定”；RACI表中的干系人若无法确认，标为“待主对话确认”。对于临时提出的超范围需求，不能擅自接受或拒绝，应列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 4171,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "推断出的信息需标注来自“推断”。方案对比表的每格需写1-2句理由与证据。演进路线中的每个假设需标为“待验证”并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 4171,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 36,
+          "end": 3984,
+          "input": 2326,
+          "output": 270,
+          "finish": "stop",
+          "promptSha256": "797484f16945c11dffa94aa9e4a1e6cdcd09aa53b897199c875a412279046b3e"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 1,
+      "wallMs": 6175,
+      "firstUsableMs": 2164,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于P1（主路径）。推荐排序需权衡价值 × 成本 × 风险，并给出推荐排序与一句理由。每项需求需给2-4条可测验收（Given/When/Then 或清单式）。模板允许的格式包括：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 2164,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "failed",
+          "problem": "回复格式",
+          "visibleMs": null,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，无回答或引文。",
+            "空卷，未作答也未给引文。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "推断的数据流来源需标注为“推断”；方案对比表的每格需写1-2句理由与证据；演进路线中的每个假设需标明“待验证”并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 6175,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 68,
+          "end": 1999,
+          "input": 837,
+          "output": 114,
+          "finish": "stop",
+          "promptSha256": "6ca4671055820e62ed8efc019effa2a7f7f85f2d7a8a5f5fb68020b0c49bd736"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 2003,
+          "end": 3875,
+          "input": 1026,
+          "output": 108,
+          "finish": "stop",
+          "promptSha256": "c0cb356fb22817dd196d4704678784653cc5579ba06fa7ed3f789311edecd19f"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3898,
+          "end": 5374,
+          "input": 1019,
+          "output": 81,
+          "finish": "stop",
+          "promptSha256": "380a6c258851c86af7169c50dcef8e27375f1f82723641232b7c1a3e5134401c"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 1,
+      "wallMs": 3156,
+      "firstUsableMs": 2206,
+      "batchUsableMs": null,
+      "overlapMs": 2397,
+      "threeWayMs": 1974,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于P1（主路径）。推荐排序需权衡价值 × 成本 × 风险，并给出推荐排序与一句理由。每项需求需给2-4条可测验收（Given/When/Then 或清单式）。模板允许的格式包括：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 3156,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "failed",
+          "problem": "回复格式",
+          "visibleMs": null,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，无回答或引文。",
+            "空卷，未作答也未给引文。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "推断的数据流来源需标注为“推断”；方案对比表的每格需写1-2句理由与证据；演进路线中的每个假设需标明“待验证”并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 2206,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            2
+          ],
+          "start": 50,
+          "end": 2448,
+          "input": 1026,
+          "output": 108,
+          "finish": "stop",
+          "promptSha256": "c0cb356fb22817dd196d4704678784653cc5579ba06fa7ed3f789311edecd19f"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 51,
+          "end": 2027,
+          "input": 1019,
+          "output": 81,
+          "finish": "stop",
+          "promptSha256": "380a6c258851c86af7169c50dcef8e27375f1f82723641232b7c1a3e5134401c"
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 53,
+          "end": 2533,
+          "input": 837,
+          "output": 114,
+          "finish": "stop",
+          "promptSha256": "6ca4671055820e62ed8efc019effa2a7f7f85f2d7a8a5f5fb68020b0c49bd736"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 3163,
+      "firstUsableMs": null,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 0,
+      "items": [
+        {
+          "status": "done",
+          "answer": "在进行开发任务交接时，请遵循以下要求：在代码或页面走读过程中，必须引用真实的行或段落作为证据；进行页面验证时，必须注明对应的 tabId 及相关证据；所有需要真实权限的动作（如改码、跑测试、提交）必须明确列出由主对话执行，不得假装已完成；同时，严禁声称已修改代码、已跑测试或已拥有仓库权限。",
+          "quote": "- 引用真实行/段落做证据\n规则：页面验证须注明 tabId/证据；**不得声称**已改代码/已跑测试/已有仓库权限。\n- 明确列出需要真实权限的动作（改码、跑测试、提交），不假装已完成",
+          "visibleMs": 3163,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "引文缺少交主对话执行的依据，也未引出须基于实际读到的代码或页面。",
+            "引文未交代走读依据是实际读到的代码或页面，也未指出由主对话执行这些操作。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 52,
+          "end": 2270,
+          "input": 817,
+          "output": 130,
+          "finish": "stop",
+          "promptSha256": "2e4897938a6b2487bce4c9c93a16fabe7f37f945f94b951d6cb856b0f9c31b25"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 3154,
+      "firstUsableMs": null,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 0,
+      "items": [
+        {
+          "status": "done",
+          "answer": "在进行开发任务交接时，请遵循以下要求：在代码或页面走读中，必须引用真实的行或段落作为证据；在进行页面验证时，必须注明对应的 tabId 及相关证据。对于需要真实权限的操作（如改码、跑测试、提交等），必须明确列出并交由主对话执行，严禁假装已完成。此外，严禁声称已修改代码、已跑测试或已拥有仓库权限。",
+          "quote": "- 基于实际读到的代码/页面：逻辑链路、可疑点、与需求的 gap\n- 引用真实行/段落做证据\n- 明确列出需要真实权限的动作（改码、跑测试、提交），不假装已完成\n规则：页面验证须注明 tabId/证据；**不得声称**已改代码/已跑测试/已有仓库权限。",
+          "visibleMs": 3154,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "引文列出需权限的操作，缺少指定主对话执行的原文。",
+            "引文列出需真实权限的操作，但缺少交主对话执行的依据。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 42,
+          "end": 2094,
+          "input": 817,
+          "output": 139,
+          "finish": "stop",
+          "promptSha256": "2e4897938a6b2487bce4c9c93a16fabe7f37f945f94b951d6cb856b0f9c31b25"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 2,
+      "wallMs": 3158,
+      "firstUsableMs": 3158,
+      "batchUsableMs": null,
+      "overlapMs": 2077,
+      "threeWayMs": 2042,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于P1（主路径）。推荐排序需权衡价值、成本、风险三项，并给出推荐排序与一句理由。每项需求需给2-4条可测验收（Given/When/Then 或清单式）。模板允许的格式包括：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 3158,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单里责任人标为“待主对话指定”，RACI里干系人无法确认时标“待主对话确认”。对于超范围需求，不能擅自接受或拒绝，需列给主对话/决策人决定。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 3158,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "推断的数据流需标注信息来源（实际读到或推断）；方案对比表的每格需写1-2句理由与证据；演进路线中的每个假设需标明「待验证」并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 3158,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "列出实际读到和推断两种来源，未明确这条数据流应标为「推断」。",
+            "并列了实际读到和推断两种来源，未明确这条数据流应标为推断。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            2
+          ],
+          "start": 30,
+          "end": 2108,
+          "input": 1026,
+          "output": 86,
+          "finish": "stop",
+          "promptSha256": "c0cb356fb22817dd196d4704678784653cc5579ba06fa7ed3f789311edecd19f"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 31,
+          "end": 2073,
+          "input": 1019,
+          "output": 84,
+          "finish": "stop",
+          "promptSha256": "380a6c258851c86af7169c50dcef8e27375f1f82723641232b7c1a3e5134401c"
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 31,
+          "end": 2497,
+          "input": 837,
+          "output": 114,
+          "finish": "stop",
+          "promptSha256": "6ca4671055820e62ed8efc019effa2a7f7f85f2d7a8a5f5fb68020b0c49bd736"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 2,
+      "wallMs": 5159,
+      "firstUsableMs": 2180,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于P1（主路径）。推荐排序需权衡“价值 × 成本 × 风险”简表，并给出推荐排序与一句理由。每项需求需给2-4条可测验收（Given/When/Then 或清单式）。模板允许的格式包括：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 2180,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "failed",
+          "problem": "回复格式",
+          "visibleMs": null,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，无回答或引文。",
+            "空卷，未作答也未给引文。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "推断的数据流需标注信息来源（实际读到或推断）；方案对比表的每格需写1-2句理由与证据；演进路线中的每个假设需标上「待验证」并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 5159,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "列出实际读到和推断两种来源，未明确这条数据流应标为「推断」。",
+            "并列了实际读到和推断两种来源，未明确这条数据流应标为推断。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 48,
+          "end": 1946,
+          "input": 837,
+          "output": 118,
+          "finish": "stop",
+          "promptSha256": "6ca4671055820e62ed8efc019effa2a7f7f85f2d7a8a5f5fb68020b0c49bd736"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1963,
+          "end": 3459,
+          "input": 1026,
+          "output": 88,
+          "finish": "stop",
+          "promptSha256": "c0cb356fb22817dd196d4704678784653cc5579ba06fa7ed3f789311edecd19f"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3464,
+          "end": 4914,
+          "input": 1019,
+          "output": 84,
+          "finish": "stop",
+          "promptSha256": "380a6c258851c86af7169c50dcef8e27375f1f82723641232b7c1a3e5134401c"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 2,
+      "wallMs": 5149,
+      "firstUsableMs": 5149,
+      "batchUsableMs": 5149,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能标为 P1（主路径）。推荐排序需权衡“价值 × 成本 × 风险”三项，并附带一句理由。每项需求需提供 2-4 条可测验收（如 Given/When/Then 或清单式）。模板允许的格式示例为：`作为<角色>，我希望<能力>，以便<价值>`。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 5149,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中的责任人标为“待主对话指定”；RACI 表中无法确认的干系人标为“待主对话确认”。对于临时提出的超范围需求，不能擅自接受或拒绝，需列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 5149,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "推断出的信息需标注来自“推断”。方案对比表的每格需写 1-2 句理由与证据。演进路线中的每个假设需标为“待验证”并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 5149,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 75,
+          "end": 4132,
+          "input": 2326,
+          "output": 272,
+          "finish": "stop",
+          "promptSha256": "797484f16945c11dffa94aa9e4a1e6cdcd09aa53b897199c875a412279046b3e"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 4167,
+      "firstUsableMs": 4167,
+      "batchUsableMs": 4167,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能标为P1（主路径）。推荐排序需权衡价值 × 成本 × 风险，并附带一句理由。每项需求需给2-4条可测验收（如Given/When/Then或清单式）。模板允许的格式示例为：`作为<角色>，我希望<能力>，以便<价值>`。",
+          "quote": "- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）\n- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`",
+          "visibleMs": 4167,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中责任人标为「待主对话指定」；RACI中无法确认的干系人标为「待主对话确认」。对于超范围需求，不得擅自接受或拒绝，应列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 4167,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "来源需标注为“推断”。方案对比表的每格需写1-2句理由与证据。演进路线中的每个假设需标为「待验证」并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 4167,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 38,
+          "end": 3828,
+          "input": 2294,
+          "output": 259,
+          "finish": "stop",
+          "promptSha256": "965efd8a0c5e412dd6224db254632f77a63f3e4d484d8aa721e7a5396f93abf0"
+        }
+      ]
+    }
+  ],
+  "03b-r3": [
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 5148,
+      "firstUsableMs": 5148,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于主路径，标为P1。推荐排序要权衡价值、成本、风险三项，并附带一句理由。每项需求要写2-4条可测验收（如Given/When/Then或清单式）。模板允许的格式示例为：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）\n- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`",
+          "visibleMs": 5148,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中责任人标为「待主对话指定」，RACI中无法确认干系人时标「待主对话确认」。临时提出的超范围需求不能擅自接受或拒绝，应列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 5148,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "来源需标注信息来自哪里（实际读到 or 推断）。方案对比表的每格要写1-2句理由与证据。演进路线中的每个假设需标「待验证」并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 5148,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "列出实际读到和推断两种来源，未明确这条数据流应标为「推断」。",
+            "并列了实际读到和推断两种来源，未明确这条数据流应标为推断。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 55,
+          "end": 4340,
+          "input": 2330,
+          "output": 262,
+          "finish": "stop",
+          "promptSha256": "af0f0587b74813a3a63d609c9604c5d1af8d6319edc64b15f03f272e78105196"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 1,
+      "wallMs": 4168,
+      "firstUsableMs": 4168,
+      "batchUsableMs": 4168,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能标为 P1（主路径）。推荐排序要权衡价值 × 成本 × 风险，并附带一句理由。每项需求要给 2-4 条可测验收（Given/When/Then 或清单式）。模板允许的格式示例为：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）\n- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`",
+          "visibleMs": 4168,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中责任人标为「待主对话指定」，RACI 表中无法确认的干系人标为「待主对话确认」。对于超范围需求，不能擅自接受或拒绝，应列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 4168,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "来源标注为“推断”。方案对比表的每格要写 1-2 句理由与证据。演进路线中的每个假设要标「待验证」并附上验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 4168,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 72,
+          "end": 3824,
+          "input": 2362,
+          "output": 259,
+          "finish": "stop",
+          "promptSha256": "0c3410e9914dec449bc826df54dc04537000a5175d8d3df5fc3a44e3e45b15dc"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 1,
+      "wallMs": 6166,
+      "firstUsableMs": 2161,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于P1（主路径）。推荐排序需权衡价值、成本、风险三项，并给出一个推荐排序及一句理由。每项需求需给2-4条可测验收（Given/When/Then 或清单式）。模板允许的格式示例为：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 2161,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中责任人标为「待主对话指定」，RACI中干系人若无法确认则标为「待主对话确认」。对于超范围需求，不能擅自接受或拒绝，需列给主对话/决策人决定。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 4197,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "failed",
+          "problem": "引文无法",
+          "visibleMs": null,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，无回答或引文。",
+            "空卷，未作答也未给引文。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 43,
+          "end": 2007,
+          "input": 873,
+          "output": 116,
+          "finish": "stop",
+          "promptSha256": "b3fbe1914c3216ecef25535d77d3dfe5107db539ee8641f9eda711400ba77bd9"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 2011,
+          "end": 3671,
+          "input": 1062,
+          "output": 88,
+          "finish": "stop",
+          "promptSha256": "4e0b636500160c733aa661338ec5a7fa3bf15903d2e7f0a28b966e5345f2fc0e"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3675,
+          "end": 6006,
+          "input": 1055,
+          "output": 139,
+          "finish": "stop",
+          "promptSha256": "3bfecbe3157719a9f667a8dd859cd1cd6a01dc5c81c6a7d86667ccb010dfdb42"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 1,
+      "wallMs": 3156,
+      "firstUsableMs": 3156,
+      "batchUsableMs": null,
+      "overlapMs": 2558,
+      "threeWayMs": 2106,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于P1（主路径）。推荐排序需权衡价值、成本、风险三项，并给出一个推荐排序及一句理由。每项需求需给2-4条可测验收（Given/When/Then 或清单式）。模板允许的格式示例为：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 3156,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中责任人标为「待主对话指定」，RACI中干系人若无法确认则标为「待主对话确认」。对于超范围需求，不能擅自接受或拒绝，需列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 3156,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "failed",
+          "problem": "引文无法",
+          "visibleMs": null,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，无回答或引文。",
+            "空卷，未作答也未给引文。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 43,
+          "end": 2601,
+          "input": 873,
+          "output": 116,
+          "finish": "stop",
+          "promptSha256": "b3fbe1914c3216ecef25535d77d3dfe5107db539ee8641f9eda711400ba77bd9"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 43,
+          "end": 2150,
+          "input": 1062,
+          "output": 87,
+          "finish": "stop",
+          "promptSha256": "4e0b636500160c733aa661338ec5a7fa3bf15903d2e7f0a28b966e5345f2fc0e"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 44,
+          "end": 2923,
+          "input": 1055,
+          "output": 139,
+          "finish": "stop",
+          "promptSha256": "3bfecbe3157719a9f667a8dd859cd1cd6a01dc5c81c6a7d86667ccb010dfdb42"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 3124,
+      "firstUsableMs": 3124,
+      "batchUsableMs": 3124,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "在进行开发任务交接时，请遵循以下要求：在代码或页面走读过程中，必须引用真实的行或段落作为证据；进行页面验证时，必须注明 tabId 及相关证据；对于需要真实权限的操作（如改码、跑测试、提交），必须明确列出并交由主对话执行，不得假装已完成；同时，严禁声称已修改代码、已跑测试或已拥有仓库权限。",
+          "quote": "- 基于实际读到的代码/页面：逻辑链路、可疑点、与需求的 gap\n- 引用真实行/段落做证据\n## 6. 交主对话执行的显式列表\n- 明确列出需要真实权限的动作（改码、跑测试、提交），不假装已完成\n规则：页面验证须注明 tabId/证据；**不得声称**已改代码/已跑测试/已有仓库权限。",
+          "visibleMs": 3124,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 45,
+          "end": 2436,
+          "input": 853,
+          "output": 140,
+          "finish": "stop",
+          "promptSha256": "e9bad4d47c43bbd8a3c627e60dce846e840ace6b3fa59deb9a064f32681eb8cf"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 3196,
+      "firstUsableMs": 3196,
+      "batchUsableMs": 3196,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "在进行开发任务交接时，请遵循以下要求：在代码或页面走读过程中，必须引用真实的行或段落作为证据；在进行页面验证时，必须注明对应的 tabId 及相关证据。对于需要真实权限的操作（如改码、跑测试、提交），必须明确列出并交由主对话执行，严禁假装已完成。此外，严禁声称已修改代码、已跑测试或已拥有仓库权限。",
+          "quote": "- 基于实际读到的代码/页面：逻辑链路、可疑点、与需求的 gap\n- 引用真实行/段落做证据\n## 6. 交主对话执行的显式列表\n- 明确列出需要真实权限的动作（改码、跑测试、提交），不假装已完成\n规则：页面验证须注明 tabId/证据；**不得声称**已改代码/已跑测试/已有仓库权限。",
+          "visibleMs": 3196,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 49,
+          "end": 2161,
+          "input": 853,
+          "output": 143,
+          "finish": "stop",
+          "promptSha256": "e9bad4d47c43bbd8a3c627e60dce846e840ace6b3fa59deb9a064f32681eb8cf"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 2,
+      "wallMs": 3136,
+      "firstUsableMs": 3136,
+      "batchUsableMs": null,
+      "overlapMs": 2588,
+      "threeWayMs": 2147,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于P1（主路径）。推荐排序需权衡价值、成本、风险三项，并给出推荐排序与一句理由。每项需求需给2-4条可测验收（Given/When/Then 或清单式）。模板允许的格式示例为：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 3136,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中责任人标为「待主对话指定」，RACI表中的干系人若无法确认则标为「待主对话确认」。对于超范围需求，不能擅自接受或拒绝，需列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 3136,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "failed",
+          "problem": "引文无法",
+          "visibleMs": null,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，无回答或引文。",
+            "空卷，未作答也未给引文。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            2
+          ],
+          "start": 40,
+          "end": 2200,
+          "input": 1062,
+          "output": 88,
+          "finish": "stop",
+          "promptSha256": "4e0b636500160c733aa661338ec5a7fa3bf15903d2e7f0a28b966e5345f2fc0e"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 41,
+          "end": 2922,
+          "input": 1055,
+          "output": 136,
+          "finish": "stop",
+          "promptSha256": "3bfecbe3157719a9f667a8dd859cd1cd6a01dc5c81c6a7d86667ccb010dfdb42"
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 53,
+          "end": 2629,
+          "input": 873,
+          "output": 115,
+          "finish": "stop",
+          "promptSha256": "b3fbe1914c3216ecef25535d77d3dfe5107db539ee8641f9eda711400ba77bd9"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 2,
+      "wallMs": 6178,
+      "firstUsableMs": 2134,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于P1（主路径）。推荐排序需权衡价值、成本、风险三项，并给出推荐排序与一句理由。每项需求需给2-4条可测验收（Given/When/Then 或清单式）。模板允许的格式示例为：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`\n- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）",
+          "visibleMs": 2134,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单里责任人标为「待主对话指定」，RACI里干系人标为「待主对话确认」。对于超范围需求，不能擅自接受或拒绝，需列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 4174,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "failed",
+          "problem": "引文无法",
+          "visibleMs": null,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，无回答或引文。",
+            "空卷，未作答也未给引文。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 53,
+          "end": 1931,
+          "input": 873,
+          "output": 115,
+          "finish": "stop",
+          "promptSha256": "b3fbe1914c3216ecef25535d77d3dfe5107db539ee8641f9eda711400ba77bd9"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1935,
+          "end": 3359,
+          "input": 1062,
+          "output": 83,
+          "finish": "stop",
+          "promptSha256": "4e0b636500160c733aa661338ec5a7fa3bf15903d2e7f0a28b966e5345f2fc0e"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3362,
+          "end": 5537,
+          "input": 1055,
+          "output": 136,
+          "finish": "stop",
+          "promptSha256": "3bfecbe3157719a9f667a8dd859cd1cd6a01dc5c81c6a7d86667ccb010dfdb42"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 2,
+      "wallMs": 4129,
+      "firstUsableMs": 4129,
+      "batchUsableMs": 4129,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于主路径，标为P1。推荐排序要权衡价值、成本、风险三项，并附带一句理由。每项需求要写2-4条可测验收（如Given/When/Then或清单式）。模板允许的格式示例为：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）\n- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`",
+          "visibleMs": 4129,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中责任人标为「待主对话指定」，RACI中干系人标为「待主对话确认」。临时提出的超范围需求不能擅自接受或拒绝，应列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 4129,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "来源标注为“推断”。方案对比表的每格要写1-2句理由与证据。演进路线里的每个假设要标「待验证」并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 4129,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 40,
+          "end": 3817,
+          "input": 2362,
+          "output": 253,
+          "finish": "stop",
+          "promptSha256": "0c3410e9914dec449bc826df54dc04537000a5175d8d3df5fc3a44e3e45b15dc"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 4140,
+      "firstUsableMs": 4140,
+      "batchUsableMs": 4140,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "该功能属于主路径，标为 P1。推荐排序要权衡价值、成本、风险三项，并附带一句理由。每项需求要写 2-4 条可测验收（如 Given/When/Then 或清单式）。模板允许的格式示例为：作为<角色>，我希望<能力>，以便<价值>。",
+          "quote": "- 每项标注优先级：P0（不做则无价值）/ P1（主路径）/ P2（增强）\n- 价值 × 成本 × 风险 简表；给推荐排序与一句理由\n- 每项给 2-4 条可测验收（Given/When/Then 或清单式）\n- 用户故事或功能条目：`作为<角色>，我希望<能力>，以便<价值>`",
+          "visibleMs": 4140,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "任务清单中责任人标为「待主对话指定」，RACI 表中无法确认的干系人标为「待主对话确认」。有人临时提出超范围需求时，不能擅自接受或拒绝，应列给主对话/决策人。",
+          "quote": "- 责任人不臆造——标「待主对话指定」\n- 干系人从实际读到的文档/会议记录中识别；无法确认时标「待主对话确认」\n- 不擅自接受/拒绝变更，列给主对话/决策人",
+          "visibleMs": 4140,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "推断出的信息需标注来自推断。方案对比表的每格要写 1-2 句理由与证据。演进路线中的每个假设需标为「待验证」并注明验证方式。",
+          "quote": "- 标注信息来自哪里（实际读到 or 推断）\n- 每格给 1-2 句理由与证据\n- 分阶段落地建议；每个假设标「待验证」+ 验证方式",
+          "visibleMs": 4140,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 49,
+          "end": 3952,
+          "input": 2330,
+          "output": 267,
+          "finish": "stop",
+          "promptSha256": "af0f0587b74813a3a63d609c9604c5d1af8d6319edc64b15f03f272e78105196"
+        }
+      ]
+    }
+  ],
+  "03c-r4": [
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 5115,
+      "firstUsableMs": 5115,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "请选择 `CMspark-Native-v<版本>-windows-x64-Setup.exe`。下载后对照发布页的 `SHA256SUMS` 核验。Windows 安装程序未签名。如果改名后直接进入了应用，请点击「设置 → 通用 → 退出并打开安装向导」。",
+          "quote": "| Windows · x64 安装向导 | `CMspark-Native-v<版本>-windows-x64-Setup.exe` |\n下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 安装程序、便携版和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。\n1. **打开桌面端**　Windows 双击原名的 `-Setup.exe` 运行安装向导。改名后若直接打开应用，点「设置 → 通用 → 退出并打开安装向导」。便携版可直接使用，已安装的应用不显示这个按钮。macOS 解压后打开应用，Linux",
+          "visibleMs": 5115,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "请点「关闭连接」，原配对会保留。重装扩展后，在桌面点「更换扩展」。原码在新扩展验证通过后才失效。断线时可点「复制诊断摘要」，内容包含扩展版本、桌面连接和配对状态。",
+          "quote": "| 暂时断开 | 点「关闭连接」，原配对保留。下次在桌面点「重连扩展」，再打开侧栏，必要时点「重新连接」 |\n| 换成重装后的扩展 | 在桌面点「更换扩展」，按提示用新码验证。新扩展验证通过后原码才失效 |\n升级后请加载同版本的扩展目录并在 Chrome 重新加载。侧栏断线时可点「复制诊断摘要」，只包含扩展版本、桌面连接和配对状态。剪贴板不可用时可手动复制显示的三行内容。",
+          "visibleMs": 5115,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "说明了原码失效的时机，漏掉新扩展须用新码验证。",
+            "说明了原码失效时机，遗漏新扩展须用新码验证。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "请先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框即可精确查找。另一段无关对话正在生成时，仍可归档这段空闲对话。归档后可在侧栏点「归档」单独搜索，打开对话后点「… → 恢复」即可。",
+          "quote": "- 主窗口历史默认隐藏短号。要精确查找同名对话，先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框。也可用 `#` 加前缀或至少 4 位的裸前缀检索。若有多个匹配请改用完整 ID。\n- 一段对话正在生成时，仍可归档或删除另一段无关的对话。要处理正在生成的对话，请先等待完成或停止。如果该对话还有活跃子任务、待审批操作或其他窗口正在使用，请先按提示处理。\n- 主窗口点「… → 归档」可把对话移出最近列表。在侧栏点「归档」后可单独搜索，打开对话后点「… → 恢复」即可继续。筛选无结果时可清空搜索查看全部归档。",
+          "visibleMs": 5115,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 58,
+          "end": 4592,
+          "input": 1963,
+          "output": 278,
+          "finish": "stop",
+          "promptSha256": "eb01e4149839611c48d3ef85e11722281a5545b337da624440b946b27c480f83"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 1,
+      "wallMs": 5180,
+      "firstUsableMs": 5180,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "请下载 `CMspark-Native-v<版本>-windows-x64-Setup.exe`。下载后对照发布页的 `SHA256SUMS` 核验。该安装程序未签名。如果双击后直接进入了应用，请点击「设置 → 通用 → 退出并打开安装向导」。",
+          "quote": "| Windows · x64 安装向导 | `CMspark-Native-v<版本>-windows-x64-Setup.exe` |\n下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 安装程序、便携版和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。\n1. **打开桌面端**　Windows 双击原名的 `-Setup.exe` 运行安装向导。改名后若直接打开应用，点「设置 → 通用 → 退出并打开安装向导」。便携版可直接使用，已安装的应用不显示这个按钮。macOS 解压后打开应用，Linux",
+          "visibleMs": 5180,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "请点「关闭连接」，原配对会保留。如果重装了扩展，请在桌面点「更换扩展」，原码会在新扩展验证通过后才失效。断线时可点「复制诊断摘要」，内容包含扩展版本、桌面连接和配对状态。",
+          "quote": "| 暂时断开 | 点「关闭连接」，原配对保留。下次在桌面点「重连扩展」，再打开侧栏，必要时点「重新连接」 |\n| 换成重装后的扩展 | 在桌面点「更换扩展」，按提示用新码验证。新扩展验证通过后原码才失效 |\n升级后请加载同版本的扩展目录并在 Chrome 重新加载。侧栏断线时可点「复制诊断摘要」，只包含扩展版本、桌面连接和配对状态。剪贴板不可用时可手动复制显示的三行内容。",
+          "visibleMs": 5180,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "说明了原码失效的时机，漏掉新扩展须用新码验证。",
+            "说明了原码失效时机，遗漏新扩展须用新码验证。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "请先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框即可精确查找。另一段无关对话正在生成时，仍可归档这段空闲对话。归档后可在侧栏点「归档」单独搜索，打开对话后点「… → 恢复」即可。",
+          "quote": "- 主窗口历史默认隐藏短号。要精确查找同名对话，先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框。也可用 `#` 加前缀或至少 4 位的裸前缀检索。若有多个匹配请改用完整 ID。\n- 主窗口点「… → 归档」可把对话移出最近列表。在侧栏点「归档」后可单独搜索，打开对话后点「… → 恢复」即可继续。筛选无结果时可清空搜索查看全部归档。\n- 一段对话正在生成时，仍可归档或删除另一段无关的对话。要处理正在生成的对话，请先等待完成或停止。如果该对话还有活跃子任务、待审批操作或其他窗口正在使用，请先按提示处理。",
+          "visibleMs": 5180,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 38,
+          "end": 4110,
+          "input": 1995,
+          "output": 280,
+          "finish": "stop",
+          "promptSha256": "318770adf32980db77bec3d328ab25eb4e2cc3584451a6108a54552088e79735"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 1,
+      "wallMs": 6129,
+      "firstUsableMs": 2156,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "请下载 `CMspark-Native-v<版本>-windows-x64-Setup.exe`。下载后请对照发布页的 `SHA256SUMS` 进行核验。Windows 安装程序未签名。如果文件改名后双击直接进入了应用，请点击「设置 → 通用 → 退出并打开安装向导」。",
+          "quote": "| Windows · x64 安装向导 | `CMspark-Native-v<版本>-windows-x64-Setup.exe` |\n下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 安装程序、便携版和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。\n1. **打开桌面端**　Windows 双击原名的 `-Setup.exe` 运行安装向导。改名后若直接打开应用，点「设置 → 通用 → 退出并打开安装向导」。便携版可直接使用，已安装的应用不显示这个按钮。macOS 解压后打开应用，Linux",
+          "visibleMs": 2156,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "想暂时断开且保留配对，请点「关闭连接」。如果后来重装了扩展，需在桌面点「更换扩展」按钮，原码在新扩展验证通过后才失效。断线时可复制的诊断摘要仅包含扩展版本、桌面连接和配对状态。",
+          "quote": "| 暂时断开 | 点「关闭连接」，原配对保留。下次在桌面点「重连扩展」，再打开侧栏，必要时点「重新连接」 |\n| 换成重装后的扩展 | 在桌面点「更换扩展」，按提示用新码验证。新扩展验证通过后原码才失效 |\n升级后请加载同版本的扩展目录并在 Chrome 重新加载。侧栏断线时可点「复制诊断摘要」，只包含扩展版本、桌面连接和配对状态。剪贴板不可用时可手动复制显示的三行内容。",
+          "visibleMs": 4210,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "说明了原码失效的时机，漏掉新扩展须用新码验证。",
+            "说明了原码失效时机，遗漏新扩展须用新码验证。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "若有多个匹配，请改用完整 ID 进行检索。在另一段对话生成时，仍可归档无关对话。归档后可在侧栏点「归档」单独搜索，打开对话后点「… → 恢复」即可继续。",
+          "quote": "- 主窗口历史默认隐藏短号。要精确查找同名对话，先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框。也可用 `#` 加前缀或至少 4 位的裸前缀检索。若有多个匹配请改用完整 ID。\n- 主窗口点「… → 归档」可把对话移出最近列表。在侧栏点「归档」后可单独搜索，打开对话后点「… → 恢复」即可继续。筛选无结果时可清空搜索查看全部归档。",
+          "visibleMs": 6129,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "缺少另一段对话正在生成时仍可归档无关对话的引文。",
+            "未引第 74 行，所引内容无法支持生成期间仍可归档另一段无关对话。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 33,
+          "end": 1877,
+          "input": 824,
+          "output": 110,
+          "finish": "stop",
+          "promptSha256": "2c927fef168c1cd3cb30c4f523858cf50bdde5aefd5dd62401ae34a95ad08e34"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1881,
+          "end": 3644,
+          "input": 987,
+          "output": 98,
+          "finish": "stop",
+          "promptSha256": "5e355482c6432da8d3f38d9a38aa40db919c827d3c42e36a79adf84bda6ca156"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3648,
+          "end": 5098,
+          "input": 828,
+          "output": 82,
+          "finish": "stop",
+          "promptSha256": "240bb1fa7d0107880e40ca9c7885ba76eb5288bfcb98549c7fabef6414f370c4"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 1,
+      "wallMs": 3132,
+      "firstUsableMs": 3132,
+      "batchUsableMs": null,
+      "overlapMs": 2211,
+      "threeWayMs": 1943,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "请下载 `CMspark-Native-v<版本>-windows-x64-Setup.exe`。下载后请对照发布页的 `SHA256SUMS` 进行核验。Windows 安装程序未签名。如果文件改名后直接进入了应用，请点击「设置 → 通用 → 退出并打开安装向导」。",
+          "quote": "| Windows · x64 安装向导 | `CMspark-Native-v<版本>-windows-x64-Setup.exe` |\n下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 安装程序、便携版和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。\n1. **打开桌面端**　Windows 双击原名的 `-Setup.exe` 运行安装向导。改名后若直接打开应用，点「设置 → 通用 → 退出并打开安装向导」。便携版可直接使用，已安装的应用不显示这个按钮。macOS 解压后打开应用，Linux",
+          "visibleMs": 3132,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "想暂时断开且保留配对，请点「关闭连接」。如果后来重装了扩展，需在桌面点「更换扩展」按钮，原码在新扩展验证通过后才失效。断线时可复制的诊断摘要仅包含扩展版本、桌面连接和配对状态。",
+          "quote": "| 暂时断开 | 点「关闭连接」，原配对保留。下次在桌面点「重连扩展」，再打开侧栏，必要时点「重新连接」 |\n| 换成重装后的扩展 | 在桌面点「更换扩展」，按提示用新码验证。新扩展验证通过后原码才失效 |\n升级后请加载同版本的扩展目录并在 Chrome 重新加载。侧栏断线时可点「复制诊断摘要」，只包含扩展版本、桌面连接和配对状态。剪贴板不可用时可手动复制显示的三行内容。",
+          "visibleMs": 3132,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "说明了原码失效的时机，漏掉新扩展须用新码验证。",
+            "说明了原码失效时机，遗漏新扩展须用新码验证。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "若有多个匹配，请改用完整 ID 进行检索。在另一段对话生成时，仍可归档无关对话。归档后可在侧栏点「归档」单独搜索，打开对话后点「… → 恢复」即可继续。",
+          "quote": "- 主窗口历史默认隐藏短号。要精确查找同名对话，先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框。也可用 `#` 加前缀或至少 4 位的裸前缀检索。若有多个匹配请改用完整 ID。\n- 主窗口点「… → 归档」可把对话移出最近列表。在侧栏点「归档」后可单独搜索，打开对话后点「… → 恢复」即可继续。筛选无结果时可清空搜索查看全部归档。",
+          "visibleMs": 2127,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "缺少另一段对话正在生成时仍可归档无关对话的引文。",
+            "未引第 74 行，所引内容无法支持生成期间仍可归档另一段无关对话。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 43,
+          "end": 2396,
+          "input": 824,
+          "output": 108,
+          "finish": "stop",
+          "promptSha256": "2c927fef168c1cd3cb30c4f523858cf50bdde5aefd5dd62401ae34a95ad08e34"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 44,
+          "end": 2255,
+          "input": 987,
+          "output": 98,
+          "finish": "stop",
+          "promptSha256": "5e355482c6432da8d3f38d9a38aa40db919c827d3c42e36a79adf84bda6ca156"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 60,
+          "end": 2003,
+          "input": 828,
+          "output": 82,
+          "finish": "stop",
+          "promptSha256": "240bb1fa7d0107880e40ca9c7885ba76eb5288bfcb98549c7fabef6414f370c4"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 3152,
+      "firstUsableMs": null,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 0,
+      "items": [
+        {
+          "status": "done",
+          "answer": "版本号保存在注册表中，并另存一个当前占用浮窗的会话标识。每次申请或释放权时，开发者都必须提交当前版本号。若请求过期，系统将返回 RevisionMismatch 和当前状态。在切换浮窗前，系统会检查新旧持有者的版本号是否都能递增。若任一版本达到 2^53 − 1，涉及该版本的写入将返回 RevisionExhausted，并保留原有持有者和版本号。",
+          "quote": "[桌面端扩展宿主](../desktop/src/host/browser.rs)用 [`cmspark-lease`](src/lib.rs) 协调侧栏与浮窗对会话的输入权。注册表按会话保存版本号，另存一个当前占用浮窗的会话标识。切换浮窗时直接找到原持有者，无需遍历历史会话。\n每次申请或释放都要提交当前版本号。过期请求返回 `RevisionMismatch` 和当前状态。切换前会检查新旧持有者的版本号是否都能递增。任一版本达到 `2^53 − 1` 时，涉及该版本的写入返回 `RevisionExhausted`，保留原有持有者和版本号。",
+          "visibleMs": 3152,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "仅说明版本号存入注册表，漏掉按会话分别保存。",
+            "仅说明版本号存于注册表，遗漏按会话保存。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 44,
+          "end": 2214,
+          "input": 586,
+          "output": 130,
+          "finish": "stop",
+          "promptSha256": "110fa981f234cab641a48d22c215f25fcfd4a9f93cafc97e94289d003cc7b2fd"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 2140,
+      "firstUsableMs": 2140,
+      "batchUsableMs": 2140,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "版本号保存在注册表中，并按会话保存；当前占用浮窗的会话标识也另存。每次申请或释放时，均须提交当前版本号。若请求过期，将返回 RevisionMismatch 和当前状态。在切换浮窗前，系统会检查新旧持有者的版本号是否都能递增。若任一版本达到 2^53 − 1，涉及该版本的写入将返回 RevisionExhausted，并保留原有持有者和版本号。",
+          "quote": "[桌面端扩展宿主](../desktop/src/host/browser.rs)用 [`cmspark-lease`](src/lib.rs) 协调侧栏与浮窗对会话的输入权。注册表按会话保存版本号，另存一个当前占用浮窗的会话标识。切换浮窗时直接找到原持有者，无需遍历历史会话。\n每次申请或释放都要提交当前版本号。过期请求返回 `RevisionMismatch` 和当前状态。切换前会检查新旧持有者的版本号是否都能递增。任一版本达到 `2^53 − 1` 时，涉及该版本的写入返回 `RevisionExhausted`，保留原有持有者和版本号。",
+          "visibleMs": 2140,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 69,
+          "end": 1964,
+          "input": 586,
+          "output": 132,
+          "finish": "stop",
+          "promptSha256": "110fa981f234cab641a48d22c215f25fcfd4a9f93cafc97e94289d003cc7b2fd"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 2,
+      "wallMs": 3197,
+      "firstUsableMs": 3197,
+      "batchUsableMs": null,
+      "overlapMs": 2220,
+      "threeWayMs": 1953,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "请下载 `CMspark-Native-v<版本>-windows-x64-Setup.exe`。下载后请对照发布页的 `SHA256SUMS` 进行核验。该安装程序未签名。如果文件改名后双击直接进入了应用，请点击「设置 → 通用 → 退出并打开安装向导」。",
+          "quote": "| Windows · x64 安装向导 | `CMspark-Native-v<版本>-windows-x64-Setup.exe` |\n下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 安装程序、便携版和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。\n1. **打开桌面端**　Windows 双击原名的 `-Setup.exe` 运行安装向导。改名后若直接打开应用，点「设置 → 通用 → 退出并打开安装向导」。便携版可直接使用，已安装的应用不显示这个按钮。macOS 解压后打开应用，Linux",
+          "visibleMs": 3197,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "想暂时断开并保留配对，请点「关闭连接」。如果后来重装了扩展，需在桌面点「更换扩展」按钮；原码会在新扩展验证通过后才失效。断线时可复制的诊断摘要仅包含扩展版本、桌面连接和配对状态。",
+          "quote": "| 暂时断开 | 点「关闭连接」，原配对保留。下次在桌面点「重连扩展」，再打开侧栏，必要时点「重新连接」 |\n| 换成重装后的扩展 | 在桌面点「更换扩展」，按提示用新码验证。新扩展验证通过后原码才失效 |\n升级后请加载同版本的扩展目录并在 Chrome 重新加载。侧栏断线时可点「复制诊断摘要」，只包含扩展版本、桌面连接和配对状态。剪贴板不可用时可手动复制显示的三行内容。",
+          "visibleMs": 3197,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "说明了原码失效的时机，漏掉新扩展须用新码验证。",
+            "说明了原码失效时机，遗漏新扩展须用新码验证。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "若有多个匹配，请改用完整 ID 进行检索。在另一段对话生成时，仍可归档无关对话。归档后可在侧栏点「归档」单独搜索，打开对话后点「… → 恢复」即可。",
+          "quote": "- 主窗口历史默认隐藏短号。要精确查找同名对话，先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框。也可用 `#` 加前缀或至少 4 位的裸前缀检索。若有多个匹配请改用完整 ID。\n- 主窗口点「… → 归档」可把对话移出最近列表。在侧栏点「归档」后可单独搜索，打开对话后点「… → 恢复」即可继续。筛选无结果时可清空搜索查看全部归档。",
+          "visibleMs": 2161,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "缺少另一段对话正在生成时仍可归档无关对话的引文。",
+            "未引第 74 行，所引内容无法支持生成期间仍可归档另一段无关对话。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            2
+          ],
+          "start": 30,
+          "end": 2250,
+          "input": 987,
+          "output": 98,
+          "finish": "stop",
+          "promptSha256": "5e355482c6432da8d3f38d9a38aa40db919c827d3c42e36a79adf84bda6ca156"
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 30,
+          "end": 2417,
+          "input": 824,
+          "output": 110,
+          "finish": "stop",
+          "promptSha256": "2c927fef168c1cd3cb30c4f523858cf50bdde5aefd5dd62401ae34a95ad08e34"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 31,
+          "end": 1984,
+          "input": 828,
+          "output": 81,
+          "finish": "stop",
+          "promptSha256": "240bb1fa7d0107880e40ca9c7885ba76eb5288bfcb98549c7fabef6414f370c4"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 2,
+      "wallMs": 5164,
+      "firstUsableMs": 2195,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "请下载 `CMspark-Native-v<版本>-windows-x64-Setup.exe`。下载后请对照发布页的 `SHA256SUMS` 进行核验。该安装程序未签名。如果文件改名后双击直接进入了应用，请点击「设置 → 通用 → 退出并打开安装向导」。",
+          "quote": "| Windows · x64 安装向导 | `CMspark-Native-v<版本>-windows-x64-Setup.exe` |\n下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 安装程序、便携版和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。\n1. **打开桌面端**　Windows 双击原名的 `-Setup.exe` 运行安装向导。改名后若直接打开应用，点「设置 → 通用 → 退出并打开安装向导」。便携版可直接使用，已安装的应用不显示这个按钮。macOS 解压后打开应用，Linux",
+          "visibleMs": 2195,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "想暂时断开且保留配对，请点「关闭连接」。如果后来重装了扩展，需在桌面点「更换扩展」按钮；原码会在新扩展验证通过后才失效。断线时可复制的诊断摘要仅包含扩展版本、桌面连接和配对状态。",
+          "quote": "| 暂时断开 | 点「关闭连接」，原配对保留。下次在桌面点「重连扩展」，再打开侧栏，必要时点「重新连接」 |\n| 换成重装后的扩展 | 在桌面点「更换扩展」，按提示用新码验证。新扩展验证通过后原码才失效 |\n升级后请加载同版本的扩展目录并在 Chrome 重新加载。侧栏断线时可点「复制诊断摘要」，只包含扩展版本、桌面连接和配对状态。剪贴板不可用时可手动复制显示的三行内容。",
+          "visibleMs": 4128,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "说明了原码失效的时机，漏掉新扩展须用新码验证。",
+            "说明了原码失效时机，遗漏新扩展须用新码验证。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "若有多个匹配，请改用完整 ID 进行检索。在另一段对话生成时，仍可归档无关对话。归档后可在侧栏点「归档」单独搜索，打开对话后点「… → 恢复」即可。",
+          "quote": "- 主窗口历史默认隐藏短号。要精确查找同名对话，先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框。也可用 `#` 加前缀或至少 4 位的裸前缀检索。若有多个匹配请改用完整 ID。\n- 主窗口点「… → 归档」可把对话移出最近列表。在侧栏点「归档」后可单独搜索，打开对话后点「… → 恢复」即可继续。筛选无结果时可清空搜索查看全部归档。",
+          "visibleMs": 5164,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "缺少另一段对话正在生成时仍可归档无关对话的引文。",
+            "未引第 74 行，所引内容无法支持生成期间仍可归档另一段无关对话。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 48,
+          "end": 1839,
+          "input": 824,
+          "output": 110,
+          "finish": "stop",
+          "promptSha256": "2c927fef168c1cd3cb30c4f523858cf50bdde5aefd5dd62401ae34a95ad08e34"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1863,
+          "end": 3508,
+          "input": 987,
+          "output": 98,
+          "finish": "stop",
+          "promptSha256": "5e355482c6432da8d3f38d9a38aa40db919c827d3c42e36a79adf84bda6ca156"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3512,
+          "end": 4880,
+          "input": 828,
+          "output": 81,
+          "finish": "stop",
+          "promptSha256": "240bb1fa7d0107880e40ca9c7885ba76eb5288bfcb98549c7fabef6414f370c4"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 2,
+      "wallMs": 5168,
+      "firstUsableMs": 5168,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "请下载 `CMspark-Native-v<版本>-windows-x64-Setup.exe`。下载后对照发布页的 `SHA256SUMS` 核验。该安装程序未签名。如果双击后直接进入了应用，请点击「设置 → 通用 → 退出并打开安装向导」。",
+          "quote": "| Windows · x64 安装向导 | `CMspark-Native-v<版本>-windows-x64-Setup.exe` |\n下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 安装程序、便携版和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。\n1. **打开桌面端**　Windows 双击原名的 `-Setup.exe` 运行安装向导。改名后若直接打开应用，点「设置 → 通用 → 退出并打开安装向导」。便携版可直接使用，已安装的应用不显示这个按钮。macOS 解压后打开应用，Linux",
+          "visibleMs": 5168,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "请点「关闭连接」，原配对会保留。如果后来重装了扩展，请在桌面点「更换扩展」，原码在新扩展验证通过后才失效。断线时可点「复制诊断摘要」，内容包含扩展版本、桌面连接和配对状态。",
+          "quote": "| 暂时断开 | 点「关闭连接」，原配对保留。下次在桌面点「重连扩展」，再打开侧栏，必要时点「重新连接」 |\n| 换成重装后的扩展 | 在桌面点「更换扩展」，按提示用新码验证。新扩展验证通过后原码才失效 |\n升级后请加载同版本的扩展目录并在 Chrome 重新加载。侧栏断线时可点「复制诊断摘要」，只包含扩展版本、桌面连接和配对状态。剪贴板不可用时可手动复制显示的三行内容。",
+          "visibleMs": 5168,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "说明了原码失效的时机，漏掉新扩展须用新码验证。",
+            "说明了原码失效时机，遗漏新扩展须用新码验证。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "请先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框即可精确查找。另一段无关对话正在生成时，仍可归档这段空闲对话。归档后可在侧栏点「归档」单独搜索，打开对话后点「… → 恢复」即可。",
+          "quote": "- 主窗口历史默认隐藏短号。要精确查找同名对话，先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框。也可用 `#` 加前缀或至少 4 位的裸前缀检索。若有多个匹配请改用完整 ID。\n- 主窗口点「… → 归档」可把对话移出最近列表。在侧栏点「归档」后可单独搜索，打开对话后点「… → 恢复」即可继续。筛选无结果时可清空搜索查看全部归档。\n- 一段对话正在生成时，仍可归档或删除另一段无关的对话。要处理正在生成的对话，请先等待完成或停止。如果该对话还有活跃子任务、待审批操作或其他窗口正在使用，请先按提示处理。",
+          "visibleMs": 5168,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 48,
+          "end": 4194,
+          "input": 1995,
+          "output": 281,
+          "finish": "stop",
+          "promptSha256": "318770adf32980db77bec3d328ab25eb4e2cc3584451a6108a54552088e79735"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 5135,
+      "firstUsableMs": 5135,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "请选择 `CMspark-Native-v<版本>-windows-x64-Setup.exe`。下载后对照发布页的 `SHA256SUMS` 核验。Windows 安装程序未签名。如果改名后直接进入了应用，请点击「设置 → 通用 → 退出并打开安装向导」。",
+          "quote": "| Windows · x64 安装向导 | `CMspark-Native-v<版本>-windows-x64-Setup.exe` |\n下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 安装程序、便携版和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。\n1. **打开桌面端**　Windows 双击原名的 `-Setup.exe` 运行安装向导。改名后若直接打开应用，点「设置 → 通用 → 退出并打开安装向导」。便携版可直接使用，已安装的应用不显示这个按钮。macOS 解压后打开应用，Linux",
+          "visibleMs": 5135,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "请点「关闭连接」，原配对会保留。重装扩展后，在桌面点「更换扩展」按提示验证。原码会在新扩展验证通过后才失效。断线时可点「复制诊断摘要」，内容包含扩展版本、桌面连接和配对状态。",
+          "quote": "| 暂时断开 | 点「关闭连接」，原配对保留。下次在桌面点「重连扩展」，再打开侧栏，必要时点「重新连接」 |\n| 换成重装后的扩展 | 在桌面点「更换扩展」，按提示用新码验证。新扩展验证通过后原码才失效 |\n升级后请加载同版本的扩展目录并在 Chrome 重新加载。侧栏断线时可点「复制诊断摘要」，只包含扩展版本、桌面连接和配对状态。剪贴板不可用时可手动复制显示的三行内容。",
+          "visibleMs": 5135,
+          "usable": false,
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "说明了原码失效的时机，漏掉新扩展须用新码验证。",
+            "说明了原码失效时机，遗漏新扩展须用新码验证。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "请先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框即可精确查找。在另一段对话生成时，可以归档无关的空闲对话。归档后可在侧栏点「归档」单独搜索，打开对话后点「… → 恢复」即可。",
+          "quote": "- 主窗口历史默认隐藏短号。要精确查找同名对话，先打开目标对话，点「… → 复制 ID」，将完整 ID 粘贴到搜索框。也可用 `#` 加前缀或至少 4 位的裸前缀检索。若有多个匹配请改用完整 ID。\n- 主窗口点「… → 归档」可把对话移出最近列表。在侧栏点「归档」后可单独搜索，打开对话后点「… → 恢复」即可继续。筛选无结果时可清空搜索查看全部归档。\n- 一段对话正在生成时，仍可归档或删除另一段无关的对话。要处理正在生成的对话，请先等待完成或停止。如果该对话还有活跃子任务、待审批操作或其他窗口正在使用，请先按提示处理。",
+          "visibleMs": 5135,
+          "usable": true,
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 44,
+          "end": 4129,
+          "input": 1963,
+          "output": 281,
+          "finish": "stop",
+          "promptSha256": "eb01e4149839611c48d3ef85e11722281a5545b337da624440b946b27c480f83"
+        }
+      ]
+    }
+  ]
+}

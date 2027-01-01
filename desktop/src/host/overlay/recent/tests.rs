@@ -251,10 +251,10 @@ fn browsing_with_a_draft_cannot_retarget_or_submit_it(cx: &mut TestAppContext) {
         w.click("quick-idle-5", cx);
         assert_eq!(app.read(cx).local.as_ref().unwrap().quick_idle(), 5);
         w.click("quick-history-0", cx);
-        w.press("enter", cx);
         w.render_frame(cx);
-        assert!(w.find("quick-back").visible());
-        w.press("escape", cx);
+        assert!(app.read(cx).studio.quick.draft.is_empty());
+        assert!(app.read(cx).studio.quick.parked(""));
+        w.click("quick-new", cx);
         w.render_frame(cx);
         assert!(w.find("quick-welcome").visible());
     })
@@ -582,6 +582,10 @@ fn quick_expanded_history_sits_beside_chat_and_collapses_without_losing_draft(
     cx.update_window(h, |_, w, cx| {
         w.render_frame(cx);
         w.click("quick-history-1", cx);
+        w.render_frame(cx);
+        assert!(app.read(cx).studio.quick.draft.is_empty());
+        assert!(app.read(cx).studio.quick.parked(&thread));
+        w.click("quick-history-0", cx);
         w.render_frame(cx);
         w.click("quick-back", cx);
     })

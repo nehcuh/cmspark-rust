@@ -20,13 +20,15 @@ fn remote_selection_retires_local_tools_and_returning_local_requires_new_consent
             s.host.browser.connect(peer, "panel", "paired");
             s.toggle_host_tools();
             assert!(s.host.tools);
-            // Select a protocol without granting an endpoint or starting any model.
+            // A draft must not retire a live tool grant.
             s.select_provider(inference::Provider::OpenAi, w, cx);
+            assert!(s.local_host_tools() && s.host.tools);
+            s.apply_test_provider(inference::Provider::OpenAi, w, cx);
             assert!(!s.local_host_tools() && !s.host.tools);
             s.toggle_host_tools();
             assert!(!s.host.tools);
             assert!(s.host.status.contains("本机模型"));
-            s.select_provider(inference::Provider::Local, w, cx);
+            s.apply_test_provider(inference::Provider::Local, w, cx);
             assert!(s.local_host_tools() && !s.host.tools);
             s.toggle_host_tools();
             assert!(s.host.tools);

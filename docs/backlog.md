@@ -1,5 +1,25 @@
 # 产品待办
 
+## 体验与多智能体协作
+
+**2026-12-29 当前决定**　原问题 49/50。#24 等待 macOS 真机。[P2.2 第二十一批](superpowers/plans/2026-12-29-p22-dispute-ledger.md)已区分改判、换版和冲突，支持核对部分操作前提与后果。保留单助手默认。[T 组](design/2026-12-29-p22-contrast-t-results.md)简短单助手原稿 6/6，小组 5/6。小组模拟查证加返工中位多 9.20%，含等待多 33.58%。[两代卡片](design/2026-12-29-p22-dispute-results.md)查阅和修改次数相同。下一步 E 优先让用户确认仅更新出处的改动，按影响范围重做。见[项目记忆](../MEMORY.md)。以下按日期保留各轮结论。
+
+按[统一改进顺序与验收记录](superpowers/plans/2026-12-26-integrated-delivery.md)推进。40 个体验问题和 10 个协作问题在同一张表里跟踪。每条路径分别记录实现、已观察结果和仍需验证的场景。设计取舍见[产品与工程复盘](design/product-engineering-principles.md)。
+
+2026-12-27 按原条件核销 [27 个 P0](superpowers/plans/2026-12-27-p0-ledger.md)。继续跟踪[单页连接偶发超时和外部网址直连](superpowers/plans/2026-12-27-p0-ledger.md#仍需跟踪的现象)。
+
+2026-12-27 [P1.1 对话、历史与草稿](superpowers/plans/2026-12-27-p11-ledger.md)已按原编号核销 6/6。
+
+2026-12-27 [P1.2 同一对话连续交付](superpowers/plans/2026-12-27-p12-ledger.md)已按原编号核销 MA07、MA08 共 2/2。
+
+2026-12-27 [P1.3 截图、会议与长任务](superpowers/plans/2026-12-27-p13-ledger.md)已实现 5 项，安装版核销 25–28。24 的 Mini 框选在 Windows 和 Linux X11 已通过，仍待 macOS 系统识字。
+
+2026-12-27 [P1.4 预约、资料与迁移](superpowers/plans/2026-12-27-p14-ledger.md)已在 Windows 安装版核销 29、30、31、32、39 共 5/5。
+
+2026-12-27 [P1.3 补验与 P2.1 安装、偏好和指南](superpowers/plans/2026-12-27-p21-ledger.md)已核销 33、35、36、37、40 共 5/5。累计 49/50，原清单只余 24。[P2.2 协作盲评](superpowers/plans/2026-12-27-p22-ledger.md)单独跟踪。Windows 已实施同预算对照，维持单助手默认。仍需独立试用、macOS 客户端和获准的跨日日常任务验证。
+
+2026-12-28 [P2.2 第二轮](superpowers/plans/2026-12-28-p22-ledger.md)交付逐项原件回查、版本与结论核验、可选的一次收取许可。Windows 最终安装版完成新项目同预算对照。仍需单独验证有材料交接的审批成本与独立试用效果。
+
 ## 3.0.0 · CMspark Native V3 独立桌面助手与隔离无头浏览器架构
 
 - [x] 独立 Rust 桌面 AI 助手：支持公网研究、来源防伪校验与按接收方指纹绑定的数据污点外发隔离，消除普通问答工具误报。

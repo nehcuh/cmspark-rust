@@ -338,7 +338,7 @@ mod tests {
         );
         assert_eq!(review(s, cx)["launch_blockers"], json!(["busy"]));
         assert!(s.host.apps.grants.owner().is_none());
-        s.select_provider(crate::inference::Provider::OpenAi, w, cx);
+        s.apply_test_provider(crate::inference::Provider::OpenAi, w, cx);
         let remote = review(s, cx);
         assert_eq!(remote["launch_blockers"][0], "local_model_required");
         assert_eq!(remote["apps"], json!([]));

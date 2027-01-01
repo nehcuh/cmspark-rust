@@ -337,7 +337,7 @@ export function StatusRail({
         <span
           role="status"
           aria-label={connLabel}
-          title="桌面端未连接，可在底部重新连接或查看日志"
+          title="桌面端未连接，可在底部配对、重新连接或复制诊断摘要"
           style={railStyles.connPill}
         >
           <span

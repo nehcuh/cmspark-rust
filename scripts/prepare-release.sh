@@ -34,9 +34,19 @@ check_set extension "$client" "$client.sha256" "$source"
 for item in "${archives[@]}"; do unzip -tqq "desktops/$item"; done
 unzip -p "desktops/$windows.zip" CMsparkNative.exe | cmp - "desktops/$installer" || fail "installer differs from portable executable"
 unzip -tqq "extension/$client"
-unzip -p "extension/$client" manifest.json | jq -e --arg v "$version" '
-  .version == $v and .manifest_version == 3 and .name == "CMspark Browser Agent"
-' >/dev/null
+worker=$(unzip -p "extension/$client" manifest.json | jq -ser --arg v "$version" '
+  select(length == 1) | .[0]
+  | select(.version_name == $v and .manifest_version == 3 and .name == "CMspark Browser Agent")
+  | (.version | strings | split(".") | last) as $build
+  | select(.version == ($v + "." + $build))
+  | select($build | test("\\A[1-9][0-9]{0,4}\\z") and (tonumber <= 65535))
+  | .background.service_worker
+  | select(type == "string" and test("\\Astatic/background/index\\.[a-f0-9]{16}\\.js\\z"))
+') || fail "invalid Chrome worker entry or manifest"
+[[ $(unzip -Z1 "extension/$client" | grep -Fxc -- "$worker") == 1 ]] || fail "missing or duplicate Chrome worker"
+worker_hash=$(unzip -p "extension/$client" "$worker" | sha256sum)
+[[ "$worker_hash" != "$(sha256sum </dev/null)" ]] || fail "empty Chrome worker"
+[[ "$worker" == "static/background/index.${worker_hash:0:16}.js" ]] || fail "Chrome worker hash mismatch"
 unzip -p "extension/$client" licenses/aac-encoder/SOURCE.txt |
   grep -Fx "https://github.com/nehcuh/cmspark-rust/releases/download/$tag/$source" >/dev/null
 id=$(gzip -dc "extension/$source" | { git get-tar-commit-id; cat >/dev/null; })

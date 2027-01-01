@@ -19,6 +19,8 @@ VERSION = subprocess.check_output(
 TAG = f"v{VERSION}"
 SETUP = f"CMspark-Native-{TAG}-windows-x64-Setup.exe"
 WINDOWS_BYTES = b"inert windows executable\x00\xff\r\n"
+WORKER_BYTES = b"// inert Chrome worker\n"
+WORKER_ENTRY = f"static/background/index.{hashlib.sha256(WORKER_BYTES).hexdigest()[:16]}.js"
 TARGETS = {"macOS": "arm64", "Linux": "linux-x64", "Windows": "windows-x64"}
 APP = "CMspark Native.app/"
 ENTRIES = {
@@ -177,7 +179,7 @@ class StageRelease(unittest.TestCase):
         package(self.sources["macOS"], "macOS", extra=(APP + "Contents/MacOS/Other",))
         self.stage(reject="wrong platform or contents")
 
-    def release_inputs(self):
+    def release_inputs(self, *, worker=WORKER_BYTES, entry=WORKER_ENTRY, version=f"{VERSION}.1"):
         self.stage()
         desktops = self.root / "desktops"
         extension = self.root / "extension"
@@ -193,15 +195,25 @@ class StageRelease(unittest.TestCase):
         source = extension / f"ffmpeg-{rev}.tar.gz"
         with tarfile.open(source, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": rev}):
             pass
-        client = extension / f"CMspark-Chrome-Extension-{TAG}.zip"
+        self.write_extension(source, version, worker=worker, entry=entry)
+        return desktops, extension
+
+    @staticmethod
+    def write_extension(source, version, *, version_name=VERSION, worker=WORKER_BYTES, entry=WORKER_ENTRY):
+        client = source.with_name(f"CMspark-Chrome-Extension-{TAG}.zip")
+        manifest = {
+            "version": version, "manifest_version": 3, "name": "CMspark Browser Agent",
+            "background": {"service_worker": entry},
+        }
+        if version_name is not None:
+            manifest["version_name"] = version_name
         with zipfile.ZipFile(client, "w") as archive:
-            archive.writestr("manifest.json", json.dumps({
-                "version": VERSION, "manifest_version": 3, "name": "CMspark Browser Agent",
-            }))
+            archive.writestr("manifest.json", json.dumps(manifest))
+            if worker is not None:
+                archive.writestr(entry, worker)
             archive.writestr("licenses/aac-encoder/SOURCE.txt",
                              f"https://github.com/nehcuh/cmspark-rust/releases/download/{TAG}/{source.name}\n")
         seal(client)
-        return desktops, extension
 
     @staticmethod
     def seal_desktops(desktops):
@@ -216,6 +228,8 @@ class StageRelease(unittest.TestCase):
         release = self.root / "release"
         if reject:
             self.assertNotEqual(result.returncode, 0)
+            if isinstance(reject, str):
+                self.assertIn(f"Release rejected: {reject}", result.stderr)
             self.assertFalse(release.exists())
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -230,6 +244,40 @@ class StageRelease(unittest.TestCase):
             self.assertEqual(digest(release / source.name), digest(source))
         expected = b"".join(receipt(p) for p in sorted(originals, key=lambda p: p.name))
         self.assertEqual((release / "SHA256SUMS").read_bytes(), expected)
+
+    def test_release_accepts_highest_chrome_build(self):
+        self.release_inputs(version=f"{VERSION}.65535")
+        self.prepare()
+
+    def test_release_rejects_invalid_chrome_build_or_display_version(self):
+        _, extension = self.release_inputs()
+        (source,) = extension.glob("ffmpeg-*.tar.gz")
+        other = "0.0.0" if VERSION != "0.0.0" else "0.0.1"
+        versions = [None, 1, VERSION, f"{other}.1", f"{VERSION}.1.2"]
+        versions += [f"{VERSION}.{part}" for part in ("", "0", "01", "65536", "-1", "+1", "1a", "1 ", "1\n")]
+        cases = [(version, VERSION) for version in versions]
+        cases += [(f"{VERSION}.1", name) for name in (None, VERSION + ".1")]
+        for version, name in cases:
+            with self.subTest(version=version, version_name=name):
+                self.write_extension(source, version, version_name=name)
+                self.prepare(reject="invalid Chrome worker entry or manifest")
+
+    def test_release_rejects_unversioned_worker_entry(self):
+        self.release_inputs(entry="static/background/index.js")
+        self.prepare(reject="invalid Chrome worker entry")
+
+    def test_release_rejects_missing_worker_file(self):
+        self.release_inputs(worker=None)
+        self.prepare(reject="missing or duplicate Chrome worker")
+
+    def test_release_rejects_empty_worker_even_with_matching_hash(self):
+        empty = hashlib.sha256(b"").hexdigest()[:16]
+        self.release_inputs(worker=b"", entry=f"static/background/index.{empty}.js")
+        self.prepare(reject="empty Chrome worker")
+
+    def test_release_rejects_stale_worker_even_with_a_fresh_zip_receipt(self):
+        self.release_inputs(worker=WORKER_BYTES + b"// changed\n")
+        self.prepare(reject="Chrome worker hash mismatch")
 
     def test_release_rejects_a_zip_only_desktop_manifest(self):
         desktops, _ = self.release_inputs()

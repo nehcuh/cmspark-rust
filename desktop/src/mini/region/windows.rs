@@ -7,7 +7,13 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use windows::{
     Win32::{
         Foundation::{HANDLE, HWND, POINT, RECT},
-        Graphics::{Dwm::DwmFlush, Gdi::*},
+        Graphics::{
+            Dwm::{
+                DWM_CLOAKED_APP, DWMWA_CLOAK, DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute,
+                DwmSetWindowAttribute,
+            },
+            Gdi::*,
+        },
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO},
@@ -57,7 +63,7 @@ fn active_desktop() -> Option<usize> {
 }
 
 // UOI_IO alone cannot detect Win+Ctrl+Arrow. The picker is the same
-// top-level HWND for the entire operation. After SW_HIDE the shell, a pinned
+// top-level HWND for the entire operation. After hiding it the shell, a pinned
 // app or no window at all may have focus, none can identify the selection.
 fn desktop_identity(
     visible: bool,
@@ -68,14 +74,55 @@ fn desktop_identity(
     (current && id != 0 && (!visible || foreground())).then_some(id)
 }
 
+// SW_HIDE can drop a window's virtual-desktop registration. Cloak just this
+// disposable overlay instead, retaining its identity until the crop finishes.
+// Accept only our own cloak, never one added by a desktop switch.
+pub(super) fn hide_picker(w: &Window) -> bool {
+    let Some(hwnd) = handle(w) else { return false };
+    let enable = 1i32;
+    // SAFETY: the HWND belongs to this window and DWM copies the BOOL.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const enable).cast(),
+            size_of::<i32>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+fn cloak(hwnd: HWND) -> Option<u32> {
+    let mut state = 0u32;
+    // SAFETY: the output buffer is a DWORD and lives through the call.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut state).cast(),
+            size_of::<u32>() as u32,
+        )
+        .ok()?;
+    }
+    Some(state)
+}
+
 fn virtual_desktop(picker: HWND) -> Option<u128> {
     // SAFETY: GPUI initializes OLE on this thread. The COM interface stays
     // here, and no handle or shell identifier is serialized.
     unsafe {
         let manager: IVirtualDesktopManager =
             CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).ok()?;
+        let visible = match cloak(picker)? {
+            0 => true,
+            DWM_CLOAKED_APP => false,
+            _ => return None,
+        };
+        if !IsWindowVisible(picker).as_bool() {
+            return None;
+        }
         desktop_identity(
-            IsWindowVisible(picker).as_bool(),
+            visible,
             || GetForegroundWindow() == picker,
             manager
                 .IsWindowOnCurrentVirtualDesktop(picker)
@@ -235,7 +282,7 @@ fn active_target(name: &[u16; 32]) -> Option<u64> {
 
 // A handle or GDI name alone can be reused after a hotplug. Include the
 // active monitor interface, current mode, desktop topology and picker HWND.
-fn display(hwnd: HWND, monitor: HMONITOR, area: Rect) -> Option<u64> {
+fn display(hwnd: HWND, monitor: HMONITOR, selection: Option<Rect>) -> Option<u64> {
     let mut key = DefaultHasher::new();
     hwnd.0.hash(&mut key);
     monitor.0.hash(&mut key);
@@ -263,7 +310,11 @@ fn display(hwnd: HWND, monitor: HMONITOR, area: Rect) -> Option<u64> {
                 y: r.bottom,
             },
         )?;
-        if !inside(area, screen) {
+        // The transparent GPUI surface may overhang a scaled display by
+        // the invisible window frame. Keep the real client origin for event
+        // projection. Check the *physical crop* against this one monitor on
+        // both sides of BitBlt, never clip it or move its origin.
+        if selection.is_some_and(|rect| !inside(rect, screen)) {
             return None;
         }
         let name = PCWSTR(info.szDevice.as_ptr());
@@ -302,6 +353,10 @@ fn display(hwnd: HWND, monitor: HMONITOR, area: Rect) -> Option<u64> {
 }
 
 pub(super) fn geometry(w: &Window) -> Option<Geometry> {
+    checked_geometry(w, None)
+}
+
+fn checked_geometry(w: &Window, selection: Option<Rect>) -> Option<Geometry> {
     let hwnd = handle(w)?;
     // SAFETY: the GPUI window is borrowed for this synchronous operation.
     // Require physical coordinates from both user32 and the GPUI renderer.
@@ -354,7 +409,7 @@ pub(super) fn geometry(w: &Window) -> Option<Geometry> {
         Some(Geometry {
             area,
             scale,
-            display: display(hwnd, monitor, area)?,
+            display: display(hwnd, monitor, selection)?,
         })
     }
 }
@@ -414,8 +469,8 @@ pub(super) fn capture(rect: Rect, screen: Geometry, w: &Window) -> Result<Vec<u8
     // bound all allocations and the i32 parameters passed to GDI. No pixels
     // are read until the single BitBlt of the exact approved rectangle.
     unsafe {
-        let hidden = || !IsWindowVisible(hwnd).as_bool() && active_desktop().is_some();
-        if !hidden() || DwmFlush().is_err() {
+        let hidden = || cloak(hwnd) == Some(DWM_CLOAKED_APP) && active_desktop().is_some();
+        if DwmFlush().is_err() || !hidden() {
             return Err(CHANGED.into());
         }
         let width = rect.width as i32;
@@ -436,7 +491,7 @@ pub(super) fn capture(rect: Rect, screen: Geometry, w: &Window) -> Result<Vec<u8
         if crop.previous.is_invalid() {
             return Err(FAILED.into());
         }
-        if !authorized(rect, screen, geometry(w), hidden()) {
+        if !authorized(rect, screen, checked_geometry(w, Some(rect)), hidden()) {
             return Err(CHANGED.into());
         }
         BitBlt(
@@ -455,7 +510,7 @@ pub(super) fn capture(rect: Rect, screen: Geometry, w: &Window) -> Result<Vec<u8
             return Err(FAILED.into());
         }
         crop.previous = HGDIOBJ::default();
-        if !authorized(rect, screen, geometry(w), hidden()) {
+        if !authorized(rect, screen, checked_geometry(w, Some(rect)), hidden()) {
             return Err(CHANGED.into());
         }
         // GetDIBits requires a deselected bitmap. A top-down 32-bit BI_RGB
@@ -610,7 +665,40 @@ mod tests {
     }
 
     #[test]
-    fn picker_cannot_cross_the_edge_of_a_secondary_monitor() {
+    fn frame_overhang_does_not_shift_a_scaled_selection_or_allow_offscreen_pixels() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let geometry = Geometry {
+            area: Rect {
+                x: -1,
+                y: -1,
+                width: 3842,
+                height: 2162,
+            },
+            scale: 1.5,
+            display: 7,
+        };
+        let point = |x, y| gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+        let crop = geometry
+            .select_event(point(24., 108.), point(694., 1338.))
+            .unwrap();
+        assert_eq!(
+            (crop.x, crop.y, crop.width, crop.height),
+            (35, 161, 1005, 1845)
+        );
+        assert!(inside(crop, screen));
+        let beyond = geometry
+            .select_event(point(0., 0.), point(24., 30.))
+            .unwrap();
+        assert!(!inside(beyond, screen));
+    }
+
+    #[test]
+    fn crop_cannot_cross_the_edge_of_a_secondary_monitor() {
         let monitor = Rect {
             x: -2560,
             y: -280,

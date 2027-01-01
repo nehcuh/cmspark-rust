@@ -14,12 +14,15 @@ import { registrySummaryFromMessage, type RegistryDiscoverySummary } from "../ut
 import { createContext, useContext, useReducer, type ReactNode, type Dispatch } from "react"
 import type { ConnectionState, Thread, Message, SkillMeta, OperationRecord, FailureEvent, HistoryReadState, LLMConfig, SendShortcut, SecurityConfirmationRequest, LogEntry, KnowledgeMeta, KnowledgeDocView, KnowledgeFolderMeta, KnowledgeDistribution, SkillSelectionMode, SecurityAuditEntry, McpServerMeta, McpSelectionMode, AppEntry, AppPresetStatus, AppEnumerateCandidate, AppAddWarning, ComputerTaskEventView, ComputerTaskState, ComputerModelState, ComputerModelProgress, ComputerModelLicenseDoor, VoiceBinaryError, VoiceBinaryProgress, VoiceModelState, VoiceModelProgress, VoiceSystemState, VoiceWhisperExecution, CapabilityLevel, FleetSnapshot, UserEnvPublic, LoopStatusView } from "../types"
 import { reduceComputerTaskEvent } from "../utils/computer-utils"
+import { fleetSelectionRevision, offlineFleetProgress, type OfflineFleet } from "../utils/fleet-progress"
 import type { KnowledgeDraftSuggestion } from "../utils/knowledge-preview"
 import { normalizeDocumentWarning } from "../utils/document-warning"
 import { acknowledgeSettingsSubmission, compareSettingsRevisions, createSettingsDraft, editSettingsDraft, receiveSettingsSnapshot, resolveSettingsConflict, type SettingsDraft, type SettingsSubmission } from "../utils/settings-draft"
 import { isImmediateSaveInFlight } from "../utils/settings-save-guard"
 import { pruneCodingSessionCache, codingSessionMembership } from "../utils/coding-session-cache"
-import { parseCodingHistory, type CodingHistory } from "../coding-handoff/history"
+import { nativeWorkspace, parseCodingHistory, type CodingHistory } from "../coding-handoff/history"
+import { disconnectTurns, readNativeTurn, reconcileTurns, type NativeTurn } from "../coding-handoff/native-turn"
+import { attachNewTask, editCodingDrafts, disconnectDrafts, pendingDraft, reattachDraft, reconcileDrafts, restoreCodingDrafts, type CodingDrafts, type DraftAction } from "../coding-handoff/drafts"
 import type { ConversationFontSize } from "../utils/conversation-font"
 import type { NativeCruise } from "../utils/native-cruise"
 import type { NativeChatState } from "../utils/native-chat"
@@ -50,6 +53,8 @@ export function overlayStandbyFromError(msg: {
 
 /** Live ACP coding handoff session (Composition). */
 export type CodingSessionState = {
+  nativeTurn?: NativeTurn
+  stopAccepted?: boolean
   sessionId: string
   threadId: string
   agentId: string
@@ -94,6 +99,12 @@ export type CodingSessionState = {
 
 export type CodingSessionEvent = {
   type?: string
+  acp_phase?: string
+  process_retained?: boolean
+  can_follow_up?: boolean
+  submission_id?: string
+  retained_submission_id?: string
+  turn_outcome?: "completed" | "failed" | "stopped" | "rejected" | "unknown"
   session_id?: string
   thread_id?: string
   agent_id?: string
@@ -180,6 +191,8 @@ export type ImmediateSave = {
 
 export interface AgentState {
   workspaceHints: WorkspaceHintView | null
+  /** Only this document's selected thread. Never part of thread or draft storage. */
+  codingWorkspace?: { root: string | null; revision: number; pickId?: string; codingRevision?: number; error?: string }
   desktopLaunchOnly?: boolean
   desktopMaximumExpiresAt: number | null
   connectionState: ConnectionState
@@ -476,6 +489,8 @@ export interface AgentState {
    * Not L2 computer-use — separate Composition handoff surface.
    */
   codingSessionsById: Record<string, CodingSessionState>
+  codingDrafts: CodingDrafts
+  codingCreatedThreadId?: string
   codingSessionIdByThread: Record<string, string>
   codingSessionIdsByThread: Record<string, string[]>
   codingHistory?: CodingHistory | null
@@ -520,6 +535,8 @@ export interface AgentState {
   modePin: CapabilityLevel | null
   /** ADR-015 FleetStrip — null until first fleet.status */
   fleet: FleetSnapshot | null
+  /** Display only, cleared on any new connection or conversation. */
+  offlineFleet?: OfflineFleet
   /**
    * Run-state W2-min: per-thread LLM/tool busy map (survives SET_ACTIVE_THREAD).
    * Keys are thread ids; true while turn/tools in flight for that thread.
@@ -595,16 +612,6 @@ export interface AgentState {
     budgetStopped: boolean
     at: number
   } | null
-  /**
-   * #513 fleet suggestion cards, per thread (NOT single-slot): switching threads
-   * must not drop another thread's pending card, and a background thread's
-   * fleet.suggest frame must not overwrite the one being viewed. Rendered for
-   * the ACTIVE thread only; cleared on accept/dismiss/thread removal.
-   */
-  fleetSuggestByThreadId: Record<
-    string,
-    { reason: string; subtasks: string[]; at: number; privateMaterial: boolean; sourceTaints?: number }
-  >
   /** Active LLM model runs per thread, separated from upload parsing/staging (`R34-P1-07`). */
   modelBusyByThreadId?: Record<string, boolean>
   /** Active upload parsing/staging per thread (including shared-peer views), separated from model runs (`R34-P1-07`). */
@@ -618,6 +625,10 @@ export interface AgentState {
 }
 
 export type AgentAction =
+  | DraftAction
+  | {type:"ACP_DRAFT_RESTORE"; snapshot: unknown}
+  | {type:"ACP_PAIRING_CHANGED"}
+  | {type:"ACP_THREAD_CREATED"; thread:Thread; requestId:string; threadRevision:number; selectionRevision:number}
   | { type: "SET_WORKSPACE_HINTS"; view: WorkspaceHintView | null }
   | { type: "SET_DESKTOP_MAXIMUM"; expiresAt: number | null; launchOnly?: boolean }
   | { type: "SET_CONNECTION"; state: ConnectionState }
@@ -853,13 +864,15 @@ export type AgentAction =
   | { type: "COMPUTER_TASK_ABORT_ACK"; taskId: string; matched: number }
   | { type: "ACP_SESSION_EVENT"; event: CodingSessionEvent }
   | { type: "ACP_SELECT_SESSION"; sessionId: string; threadId: string; threadRevision: number }
-  | { type: "ACP_HISTORY_REQUEST"; threadId: string; requestId: string; selectionRevision: number }
-  | { type: "ACP_HISTORY_RESULT"; message: unknown }
+  | { type: "ACP_WORKSPACE_PICK"; threadId: string; requestId: string }
+  | { type: "ACP_WORKSPACE_RESULT"; threadId: string; requestId: string; root: unknown; error?: string }
+  | { type: "ACP_HISTORY_REQUEST"; threadId: string; requestId: string; selectionRevision: number; includeWorkspace?: boolean }
+  | { type: "ACP_HISTORY_RESULT"; message: unknown; workspaceReply?: boolean }
   | { type: "ACP_HISTORY_INVALIDATE" }
   | { type: "SET_ACP_LIST"; enabled: boolean; agents: AcpAgentInfo[]; nativeReview?: boolean }
   | { type: "CLEAR_CODING_SESSION"; sessionId: string; threadRevision?: number; selectionRevision?: number }
-  | { type: "ACP_CANCEL_RECEIPT"; sessionId: string; threadId: string }
-  | { type: "ACP_CONTROL_ERROR"; sessionId: string; threadId: string; error: string }
+  | { type: "ACP_CANCEL_RECEIPT"; sessionId: string; threadId: string; submissionId?: string }
+  | { type: "ACP_CONTROL_ERROR"; sessionId: string; threadId: string; error: string; submissionId?:string }
   | { type: "ACP_CONTROL_REQUEST"; sessionId: string; threadId: string }
   | { type: "ACP_OPERATION_ERROR"; sessionId: string; threadId: string; error: string; threadRevision?: number; selectionRevision?: number }
   | { type: "ACP_OPERATION_SETTLED"; sessionId: string; threadId: string; threadRevision: number; selectionRevision: number; resultSessionId?: string }
@@ -924,11 +937,6 @@ export type AgentAction =
   | { type: "CLEAR_CONTEXT_COMPACTED"; threadId: string }
   /** L-4 (#390): companion task_loop.status frame (sanitized view; verbatim render). */
   | { type: "SET_LOOP_STATUS"; threadId: string; view: LoopStatusView }
-  /** #505: chat.done.terminal on the unarmed 100-round cap. `null` clears. */
-  /** #513: companion fleet.suggest frame — keyed per thread (no active gate). */
-  | { type: "SET_FLEET_SUGGEST"; threadId: string; reason: string; subtasks: string[]; privateMaterial?: boolean; sourceTaints?: number }
-  /** #513: local clear on accept/dismiss (companion ack is idempotent sync). */
-  | { type: "CLEAR_FLEET_SUGGEST"; threadId: string }
   /** L-4 (#390): companion task_loop.suggest (non-blocking suggestion card). */
   | {
       type: "SET_LOOP_SUGGEST"
@@ -1072,6 +1080,7 @@ export const initialState: AgentState = {
   appsPlatform: null,
   computerTask: null,
   codingSessionsById: {},
+  codingDrafts: {},
   codingSessionIdByThread: {},
   codingSessionIdsByThread: {},
   acpAgents: [],
@@ -1108,7 +1117,6 @@ export const initialState: AgentState = {
   loopStatusByThreadId: {},
   runTerminalByThreadId: {},
   loopSuggest: null,
-  fleetSuggestByThreadId: {},
 }
 
 /** Panel-origin chat.user: optimistic temp id (or persist echo of that id). */
@@ -1182,6 +1190,32 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
     activeCodingSelectionRevision: 0,
   }
   switch (action.type) {
+    case "ACP_THREAD_CREATED": {
+      const {thread,requestId} = action
+      if (state.connectionState !== "connected" || state.activeThreadId || !requestId || requestId !== thread.id ||
+          action.threadRevision !== state.activeThreadSelectionRevision ||
+          action.selectionRevision !== state.activeCodingSelectionRevision ||
+          thread.project_id || thread.workspace_root || thread.trashed_at) return state
+      const selected = selectThread(upsertThread(state,thread), thread.id, "created")
+      return {...selected, navigationLayer:"session", navigationProjectId:null,
+        codingCreatedThreadId:thread.id, codingDrafts:attachNewTask(state.codingDrafts,thread.id)}
+    }
+    case "ACP_PAIRING_CHANGED":
+      return {...state, codingDrafts:{}, codingCreatedThreadId:undefined, codingSessionsById:{}, codingSessionIdByThread:{}, codingSessionIdsByThread:{},
+        codingHistory:null, codingWorkspace:undefined, codingOperationError:null, codingManualEntry:null, workspaceHints:null,
+        activeCodingSelectionRevision:state.activeCodingSelectionRevision+1,
+        codingHistoryConnectionRevision:(state.codingHistoryConnectionRevision ?? 0)+1}
+    case "ACP_DRAFT_RESTORE":
+      return {...state,codingDrafts:restoreCodingDrafts(state.codingDrafts,action.snapshot)}
+    case "ACP_DRAFT_FORGET":
+    case "ACP_DRAFT_SUBMIT":
+    case "ACP_DRAFT_EDIT":
+    case "ACP_DRAFT_RELEASE":
+    case "ACP_DRAFT_RECEIPT": {
+      if (action.type !== "ACP_DRAFT_RECEIPT" && action.threadId !== (state.activeThreadId ?? "")) return state
+      const drafts = editCodingDrafts(state.codingDrafts, action)
+      return drafts === state.codingDrafts ? state : {...state, codingDrafts:drafts}
+    }
     case "SET_WORKSPACE_HINTS": {
       const v = action.view
       if (v && (state.connectionState !== "connected" || state.activeThreadId !== v.threadId || state.activeThreadSelectionRevision !== v.revision)) return state
@@ -1191,17 +1225,31 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
     case "SET_CONNECTION": {
       if (!["connected", "connecting", "disconnected"].includes(action.state)) return state
       const historyRevision = state.codingHistoryConnectionRevision ?? 0
+      if (action.state !== "connected") state = { ...state, codingWorkspace:undefined, codingDrafts:disconnectDrafts(state.codingDrafts),
+        codingSessionsById:disconnectTurns(state.codingSessionsById) }
       const codingHistoryConnectionRevision = action.state !== "connected" && state.connectionState === "connected"
         ? historyRevision + 1 : historyRevision
+      // A short outage may be visible only to the connection broadcast, not
+      // getStatus. Retire live controls and private challenge data on either.
+      const fleetState = action.state === "connected" ? { offlineFleet: undefined } : {
+        offlineFleet: state.offlineFleet ?? offlineFleetProgress(
+          state.fleet, state.activeThreadId, state.threads.find(t => t.id === state.activeThreadId),
+        ),
+        fleet: null,
+        fleetListOpen: false,
+        inspectedWorkerId: null,
+        inspectTokenTail: "",
+        inspectLatestTool: "",
+        pendingSecurityConfirmations: [],
+      }
       // P1 C-RACE-02: drop sticky busy when companion disconnects — in-flight
       // map never gets chat.done/aborted over a dead socket.
-      // Management broadcasts observe history/connection only. The existing
-      // status action retains ownership of chat busy/stream cleanup.
+      // Only the status action owns chat busy/stream cleanup.
       if (action.type === "SET_CONNECTION" && action.state === "disconnected") {
         return {
           ...state,
           workspaceHints: null,
-          fleet: null,
+          ...fleetState,
           connectionState: action.state,
           desktopMaximumExpiresAt: null,
           desktopLaunchOnly: false,
@@ -1232,7 +1280,6 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           streamingReasoning: "",
           overlayStandby: null,
           computerTask: null,
-          pendingSecurityConfirmations: [],
           pendingThreadFork: null,
         }
       }
@@ -1244,7 +1291,7 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       const leavingConnected =
         action.state === "disconnected" ||
         (action.state !== "connected" && state.connectionState === "connected")
-      return { ...state, connectionState: action.state, codingHistoryConnectionRevision,
+      return { ...state, ...fleetState, connectionState: action.state, codingHistoryConnectionRevision,
         ...(action.state !== "connected" ? {
           configRevision: null, configEpochInvalid: false, nativeChat: undefined, nativeCruise: undefined,
           loopStatusByThreadId: {}, loopSuggest: null,
@@ -2260,37 +2307,6 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         },
       }
     }
-    case "SET_FLEET_SUGGEST": {
-      // #513: keyed per thread — a background thread's frame must not touch the
-      // viewed card, and switching back restores its own entry. ≥2 subtasks is
-      // the defense-in-depth twin of the useWebSocket gate.
-      if (!action.threadId) return state
-      const subtasks = Array.isArray(action.subtasks)
-        ? action.subtasks.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-        : []
-      if (subtasks.length < 2) return state
-      return {
-        ...state,
-        fleetSuggestByThreadId: {
-          ...state.fleetSuggestByThreadId,
-          [action.threadId]: {
-            reason: typeof action.reason === "string" ? action.reason : "",
-            subtasks,
-            at: Date.now(),
-            privateMaterial: action.privateMaterial !== false,
-            ...(typeof action.sourceTaints === "number" && Number.isSafeInteger(action.sourceTaints)
-              ? { sourceTaints: action.sourceTaints }
-              : {}),
-          },
-        },
-      }
-    }
-    case "CLEAR_FLEET_SUGGEST": {
-      if (!action.threadId) return state
-      if (!state.fleetSuggestByThreadId[action.threadId]) return state
-      const { [action.threadId]: _droppedFleet, ...restFleet } = state.fleetSuggestByThreadId
-      return { ...state, fleetSuggestByThreadId: restFleet }
-    }
     case "SET_LOOP_SUGGEST": {
       if (!action.threadId) return state
       // Only the ACTIVE thread's card renders; a stale frame for a background
@@ -2567,6 +2583,7 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       return { ...state, voiceRealtimeStreaming: enabled }
     }
     case "ADD_SECURITY_CONFIRMATION":
+      if (state.connectionState !== "connected") return state
       return {
         ...state,
         pendingSecurityConfirmations: [
@@ -2938,11 +2955,28 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       // 状态机(含 P4 懒创建/完结后丢弃)全部在纯函数 reduceComputerTaskEvent 里。
       return { ...state, computerTask: reduceComputerTaskEvent(state.computerTask, action.event) }
     case "ACP_HISTORY_INVALIDATE":
-      return { ...state, codingHistory: null }
+      return { ...state, codingHistory: null, codingWorkspace:undefined }
+    case "ACP_WORKSPACE_PICK":
+      if (!state.acpNative || !state.acpEnabled || state.connectionState !== "connected" ||
+          state.activeThreadId !== action.threadId || !action.requestId) return state
+      return {...state,codingWorkspace:{root:null,pickId:action.requestId,
+        revision:(state.codingWorkspace?.revision ?? 0)+1,codingRevision:state.activeCodingSelectionRevision}}
+    case "ACP_WORKSPACE_RESULT": {
+      const pending = state.codingWorkspace
+      if (!pending?.pickId || pending.pickId !== action.requestId || state.activeThreadId !== action.threadId) return state
+      if (pending.codingRevision !== state.activeCodingSelectionRevision)
+        return {...state,codingWorkspace:{root:null,revision:pending.revision}}
+      const root = action.error ? null : nativeWorkspace(action.root)
+      return {...state,codingWorkspace:{root,revision:pending.revision,
+        error:root ? undefined : action.error || "未确认工作目录，请重新选择。"}}
+    }
     case "ACP_HISTORY_REQUEST": {
       if (state.connectionState !== "connected" || action.threadId !== state.activeThreadId ||
           action.selectionRevision !== state.activeThreadSelectionRevision) return state
       return { ...state, codingHistory: { threadId: action.threadId, requestId: action.requestId,
+        codingRevision:state.activeCodingSelectionRevision, connectionRevision:state.codingHistoryConnectionRevision ?? 0,
+        workspaceRevision:action.includeWorkspace && state.acpNative && !state.codingWorkspace?.pickId
+          ? state.codingWorkspace?.revision ?? 0 : undefined,
         selectionRevision: action.selectionRevision, pending: true, status: "unavailable", rows: [],
         runtimeAtRequest: selectCodingSession(state, action.threadId),
         runtimesAtRequest: (state.codingSessionIdsByThread[action.threadId] || [])
@@ -2968,9 +3002,42 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       const membership = retired.size ? { ...state.codingSessionIdsByThread,
         [result.threadId]: (state.codingSessionIdsByThread[result.threadId] || []).filter(id => !retired.has(id)) }
         : state.codingSessionIdsByThread
-      return { ...state, codingSessionIdByThread: selection, codingSessionIdsByThread: membership,
+      const next:AgentState = { ...state, codingSessionIdByThread: selection, codingSessionIdsByThread: membership,
+        codingSessionsById:result.status === "ok"
+          ? reconcileTurns(state.codingSessionsById,result.threadId,result.submissionReceipts)
+          : state.codingSessionsById,
+        codingDrafts:result.status === "ok"
+          ? reconcileDrafts(state.codingDrafts,result.threadId,result.submissionReceipts)
+          : state.codingDrafts,
         codingHistory: { ...pending, runtimeAtRequest: undefined, runtimesAtRequest: undefined,
           pending: false, status: result.status, rows: result.rows } }
+      // An event arriving while this list request was in flight always wins.
+      // Restoring is limited to a new document or this same detached turn.
+      if (!state.acpNative ||
+          pending.codingRevision !== state.activeCodingSelectionRevision ||
+          pending.connectionRevision !== (state.codingHistoryConnectionRevision ?? 0)) return next
+      if (action.workspaceReply) {
+        if (pending.workspaceRevision !== (state.codingWorkspace?.revision ?? 0) || state.codingWorkspace?.pickId) return next
+        const path = result.status === "ok" ? (action.message as {current_workspace?:unknown}).current_workspace : null
+        // Older hosts do not implement workspace lookup. A missing field is
+        // not a revocation, but an explicit null always retires the old path.
+        if (path !== undefined) {
+          next.codingWorkspace = {revision:pending.workspaceRevision,root:nativeWorkspace(path)}
+          if (!next.codingWorkspace.root) return next
+        }
+      }
+      const event = result.currentTurn
+      if (!event) return next
+      const selected = selectCodingSession(state)
+      const existing = state.codingSessionsById[event.session_id]
+      const waiting = pendingDraft(state.codingDrafts,event.thread_id)?.submission
+      if ((waiting && waiting.id !== event.submission_id) ||
+          (selected && selected !== existing) ||
+          (existing && (!existing.nativeTurn?.detached || existing !== pending.runtimeAtRequest ||
+            ![existing.nativeTurn.submissionId,existing.nativeTurn.stopSubmissionId].includes(event.submission_id)))) return next
+      const restored = agentReducer(next,{type:"ACP_SESSION_EVENT",event})
+      if (restored === next || selectCodingSession(restored)?.nativeTurn?.submissionId !== event.submission_id) return next
+      return {...restored,codingDrafts:reattachDraft(restored.codingDrafts,event.thread_id,event.submission_id,event.turn_outcome === "completed")}
     }
     case "ACP_SESSION_EVENT": {
       const e = action.event
@@ -2982,7 +3049,25 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       if (previous?.cacheCompacted) return state
       if ((previous?.cancelConfirmed || previous?.state === "closed") && e.state && e.state !== "closed") return state
       const pending = e.pending_diffs
+      const prior = previous?.nativeTurn
+      const submitted = e.submission_id ? Object.values(state.codingDrafts).find(d =>
+        d.threadId === owner && (!d.sessionId || d.sessionId === e.session_id) &&
+        d.submission?.id === e.submission_id)?.submission : undefined
+      const nativeTurn = state.acpNative || prior || e.acp_phase || e.submission_id
+        ? readNativeTurn(e,prior,submitted?.text) : undefined
+      const changedTurn = !!(prior?.submissionId && e.submission_id && prior.submissionId !== e.submission_id)
+      const retainedAfterRejection = prior?.phase === "rejected" && prior.stopSubmissionId === e.submission_id &&
+        (e.acp_phase === "ended" || prior.detached && e.turn_outcome === "completed")
+      if (changedTurn && e.state !== "offered" && !retainedAfterRejection && !submitted) return state
+      const settled = e.state === "closed" || !!e.turn_outcome || nativeTurn?.phase === "ended"
+      const activeStop = !settled && !changedTurn && (previous?.stopPending || nativeTurn?.phase === "stopping")
+      // A retained ACP session can run a new turn after a rejection. Its old
+      // error is not an attribute of the process, but partial updates to this
+      // same turn must retain the error until the next run actually starts.
+      const freshTurn = !!e.submission_id && (e.turn_outcome === "completed" ||
+        (e.state === "running" && e.turn_outcome === undefined))
       const next: CodingSessionState = {
+        nativeTurn,
         sessionId: e.session_id,
         threadId: owner,
         agentId: e.agent_id ?? previous?.agentId ?? "",
@@ -2990,9 +3075,10 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         state: e.state ?? previous?.state ?? "running",
         executionPhase: ["preparing", "running", "closing", "released"].includes(e.execution_phase || "")
           ? e.execution_phase : previous?.executionPhase,
-        progressTail: e.progress_tail ?? previous?.progressTail,
-        handback: e.handback ?? previous?.handback,
-        error: e.error ?? previous?.error,
+        progressTail: nativeTurn ? (typeof e.progress_tail === "string" ? e.progress_tail.slice(0,1500)
+          : changedTurn || settled || prior?.phase !== nativeTurn.phase ? undefined : previous?.progressTail) : e.progress_tail ?? previous?.progressTail,
+        handback: nativeTurn ? undefined : e.handback ?? previous?.handback,
+        error: e.error === "user_denied" ? "已拒绝本次请求。" : e.error ?? (freshTurn || changedTurn || e.acp_phase === "ended" ? undefined : previous?.error),
         goal: e.goal ?? previous?.goal,
         workspaceRoot: e.workspace_root ?? previous?.workspaceRoot,
         partial: e.partial ?? previous?.partial,
@@ -3006,14 +3092,15 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           (e.state ?? previous?.state) === "closed" &&
           (e.manual_entry_supported === true ||
             (e.manual_entry_supported === undefined && previous?.manualEntrySupported === true)),
-        timeline: Array.isArray(e.timeline) ? e.timeline : previous?.timeline,
+        timeline: nativeTurn ? undefined : Array.isArray(e.timeline) ? e.timeline : previous?.timeline,
         openLocalTerminal: e.open_local_terminal ?? previous?.openLocalTerminal,
         localTerminal: e.local_terminal ?? previous?.localTerminal,
         terminalCommandLine: e.terminal_command_line ?? previous?.terminalCommandLine,
         terminalCommandExpiresAt: e.terminal_command_expires_at ?? previous?.terminalCommandExpiresAt,
         cancelConfirmed: previous?.cancelConfirmed,
-        controlError: previous?.controlError,
-        stopPending: (e.state ?? previous?.state) === "closed" ? false : previous?.stopPending,
+        controlError: settled || changedTurn ? undefined : previous?.controlError,
+        stopPending: !!activeStop,
+        stopAccepted: !!activeStop && (previous?.stopAccepted || nativeTurn?.phase === "stopping"),
         outputTruncated: e.output_truncated ?? previous?.outputTruncated,
         cancelled: ((e.state ?? previous?.state) === "closed" && e.error === "cancelled") || previous?.cancelled,
       }
@@ -3052,6 +3139,12 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
     }
     case "ACP_CANCEL_RECEIPT": {
       const row = state.codingSessionsById[action.sessionId]
+      if (row?.nativeTurn) {
+        if (row.threadId !== action.threadId || !row.stopPending || row.state === "closed" ||
+            !action.submissionId || action.submissionId !== row.nativeTurn.stopSubmissionId) return state
+        return {...state,codingSessionsById:{...state.codingSessionsById,
+          [row.sessionId]:{ ...row, stopAccepted:true, controlError:undefined }}}
+      }
       if (!row || row.threadId !== action.threadId || row.cacheCompacted || row.cancelConfirmed) return state
       const next = { ...row, state: "closed", cancelConfirmed: true, controlError: undefined, stopPending: false,
         timeline: [...(row.timeline || []), { id: `cancel-receipt:${row.sessionId}`, kind: "status", label: "已收到停止确认", status: "done" }].slice(-60),
@@ -3063,6 +3156,9 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
     case "ACP_CONTROL_REQUEST":
     case "ACP_CONTROL_ERROR": {
       const row = state.codingSessionsById[action.sessionId]
+      if (row?.stopAccepted || (row?.nativeTurn && action.type === "ACP_CONTROL_ERROR" && !row.stopPending)) return state
+      if (row?.nativeTurn && action.type === "ACP_CONTROL_ERROR" && action.submissionId &&
+          action.submissionId !== row.nativeTurn.stopSubmissionId) return state
       if (!row || row.threadId !== action.threadId || row.cacheCompacted || row.cancelConfirmed || row.state === "closed") return state
       return { ...state, codingSessionsById: { ...state.codingSessionsById,
         [row.sessionId]: { ...row, controlError: action.type === "ACP_CONTROL_ERROR" ? action.error.slice(0, 1000) : undefined,
@@ -3074,7 +3170,9 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
     case "ACP_OPERATION_ERROR": {
       if (!action.sessionId && state.activeThreadId === action.threadId &&
           action.threadRevision === state.activeThreadSelectionRevision && action.selectionRevision === state.activeCodingSelectionRevision) {
-        if (action.type === "ACP_OPERATION_ERROR") return { ...state, processingStatus: action.error.slice(0, 1000) }
+        if (action.type === "ACP_OPERATION_ERROR") return { ...state, codingOperationError:{
+          threadId:action.threadId, sessionId:"", error:action.error.slice(0,1000) } }
+        if (state.codingOperationError?.sessionId === "") state = {...state,codingOperationError:null}
         if (action.type === "ACP_OPERATION_SETTLED" && action.resultSessionId) {
           const result = state.codingSessionsById[action.resultSessionId]
           if (result?.threadId === action.threadId && !result.cacheCompacted) return { ...state,
@@ -3120,6 +3218,7 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         ...state,
         acpEnabled: action.enabled === true,
         acpNative: action.nativeReview ?? state.acpNative,
+        ...(action.enabled === true && action.nativeReview !== false ? {} : { codingWorkspace:undefined }),
         ...(action.enabled === true ? {} : { codingHistory: null }),
         acpAgents: Array.isArray(action.agents) ? action.agents : [],
       }
@@ -3247,10 +3346,12 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         activeThreadSelectionRevision: state.activeThreadSelectionRevision + 1 }
     }
     case "SET_FLEET": {
+      if (state.connectionState !== "connected") return state
+      const revision = fleetSelectionRevision(state)
       const followup = action.fleet?.native_followup
-      if (followup && (followup.thread_id !== state.activeThreadId || followup.selection_revision !== state.activeThreadSelectionRevision)) return state
+      if (followup && (followup.thread_id !== state.activeThreadId || followup.selection_revision !== revision)) return state
       const prior = state.fleet?.native_followup
-      const fleet = action.fleet && !action.fleet.native_followup && prior && prior.thread_id === state.activeThreadId && prior.selection_revision === state.activeThreadSelectionRevision
+      const fleet = action.fleet && !action.fleet.native_followup && prior && prior.thread_id === state.activeThreadId && prior.selection_revision === revision
         ? { ...action.fleet, native_followup: prior } : action.fleet
       return { ...state, fleet }
     }

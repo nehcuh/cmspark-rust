@@ -165,6 +165,7 @@ impl Workspace {
             .gate(peer, &thread)
             .map_err(|_| "请先切换回侧栏对话。")?;
         let id = db.host_id(&thread, false)?;
+        super::routes::check_fleet_scope(db, id, m)?;
         if db.worker_parent(id)?.is_some() {
             return Err("WORKER_READ_ONLY".into());
         }

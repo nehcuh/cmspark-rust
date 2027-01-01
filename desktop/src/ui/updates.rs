@@ -98,9 +98,12 @@ impl Workspace {
                         .small()
                         .label("复制 GitHub SHA-256")
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(checksum.clone()));
-                            s.notice =
-                                "已复制 GitHub 提供的摘要和文件名，请自行核对下载文件。".into();
+                            s.notice = if clipboard::copy_text(&checksum, cx) {
+                                "已复制 GitHub 提供的摘要和文件名，请自行核对下载文件。"
+                            } else {
+                                clipboard::RETRY
+                            }
+                            .into();
                             cx.notify();
                         })),
                 );

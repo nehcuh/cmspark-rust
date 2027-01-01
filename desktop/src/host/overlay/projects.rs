@@ -90,14 +90,17 @@ impl Workspace {
         };
         if thread.is_empty() {
             // A new draft is only bound when its first message is committed.
-            self.studio.quick.project = target.map(|(id, name)| Project {
-                id,
-                name,
-                revision: expected,
-            });
+            self.studio
+                .quick
+                .set_project(target.map(|(id, name)| Project {
+                    id,
+                    name,
+                    revision: expected,
+                }));
             if matches!(action, Action::Create) {
                 self.host.quick_projects_changed(db);
             }
+            self.checkpoint_mini_later(cx);
         } else {
             let id = target.as_ref().map(|p| p.0.as_str());
             if id != db.quick_project(thread)?.as_ref().map(|p| p.0.as_str()) {
@@ -112,6 +115,7 @@ impl Workspace {
                 }
                 self.host.updated(db, row);
                 self.host.quick_projects_changed(db);
+                self.refresh_nonblocking(cx);
             }
         }
         cx.notify();
@@ -438,6 +442,50 @@ mod tests {
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
 
     #[gpui_kit::test]
+    fn panel_rename_refreshes_main_list_without_revalidating_old_picker(cx: &mut TestAppContext) {
+        let (win, app) = crate::tests::fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            let project = app.update(cx, |s, cx| {
+                let db = s.local.as_mut().unwrap();
+                let req = db.begin("核对交付", false).unwrap();
+                db.delta(req.ticket, "已完成");
+                db.finish(req.ticket, Ok(())).unwrap();
+                let (id, _) = db.quick_create_project("原名称", 0).unwrap();
+                db.quick_set_project(&db.public_id(db.selected).unwrap(), Some(&id), 1)
+                    .unwrap();
+                s.refresh(cx);
+                s.sync_list(true, cx);
+                s.set_input("待发送".into(), w, cx);
+                id
+            });
+            w.render_frame(cx);
+            w.click("composer-project", cx);
+            w.render_frame(cx);
+            app.update(cx, |s, cx| {
+                s.host.browser.connect(7, "panel", "project-test");
+                let rename = serde_json::json!({
+                    "type": "project.rename", "name": "新名称", "project_id": project,
+                    "user_gesture": true, "expected_revision": 2,
+                    "operation_id": uuid::Uuid::new_v4().to_string()
+                });
+                let reply = s.host_route(7, &rename, w, cx).unwrap().unwrap();
+                assert_eq!(reply["type"], "project.changed");
+                assert_eq!(s.rows[0].project.as_deref(), Some("新名称"));
+            });
+            w.render_frame(cx);
+            w.click("chat-project-none", cx);
+            w.render_frame(cx);
+            let s = app.read(cx);
+            assert!(!s.notice.is_empty());
+            assert_eq!(s.input.read(cx).value().as_ref(), "待发送");
+            let db = s.local.as_ref().unwrap();
+            assert_eq!(db.quick_projects().unwrap().0, 3);
+            assert_eq!(db.list("", false).unwrap()[0].project_id, Some(project));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn quick_project_picker_keeps_the_draft_and_does_not_create_a_thread(cx: &mut TestAppContext) {
         let (_, app) = crate::tests::fixture(cx, false);
         cx.update(|cx| {
@@ -513,6 +561,15 @@ mod tests {
             w.click("quick-project", cx);
             w.render_frame(cx);
             app.update(cx, |s, _| {
+                assert_eq!(
+                    s.rows
+                        .iter()
+                        .find(|r| r.id == turn.row)
+                        .unwrap()
+                        .project
+                        .as_deref(),
+                    Some("归档前复核")
+                );
                 let db = s.local.as_mut().unwrap();
                 assert_eq!(
                     db.quick_project(&turn.thread).unwrap().unwrap().1,

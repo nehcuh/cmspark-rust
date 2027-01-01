@@ -8,7 +8,6 @@ import {
   applyQueuedRestores,
   buildChatSendErrorFrame,
   buildChatWireFrame,
-  buildFleetAcceptMessage,
   buildUploadWireFrame,
   createDraftStore,
   deriveEditedRegenProvenance,
@@ -205,43 +204,20 @@ test("P0-C: distill normalizers preserve source_taints and source_thread_ids for
   assert.deepEqual(batch.drafts[0].thread_ids, ["t1", "t2"])
 })
 
-test("P0-01: fleet suggestion acceptance preserves private_material, derived_suggestion, and source_taints across direct, steer, and enqueue", () => {
-  const direct = buildFleetAcceptMessage(
-    "meeting-thread",
-    ["整理机密营收目标", "汇总各部门风险"],
-    { sourceTaints: 3 },
-  )
-  assert.equal(direct.private_material, true)
-  assert.equal(direct.derived_suggestion, true)
-  assert.equal(direct.source_taints, 3)
-  const directWire = buildChatWireFrame(direct, "cid-fleet-direct") as Record<string, unknown>
-  assert.equal(directWire.type, "chat.create")
-  assert.equal(directWire.private_material, true)
-  assert.equal(directWire.derived_suggestion, true)
-  assert.equal(directWire.source_taints, 3)
-
-  const steered = buildFleetAcceptMessage(
-    "meeting-thread",
-    ["整理机密营收目标", "汇总各部门风险"],
-    { steer: true, sourceTaints: 3 },
-  )
-  const steeredWire = buildChatWireFrame(steered, "cid-fleet-steer") as Record<string, unknown>
-  assert.equal(steeredWire.type, "chat.steer")
-  assert.equal(steeredWire.private_material, true)
-  assert.equal(steeredWire.derived_suggestion, true)
-  assert.equal(steeredWire.source_taints, 3)
-
-  const enqueued = buildFleetAcceptMessage(
-    "meeting-thread",
-    ["整理机密营收目标", "汇总各部门风险"],
-    { enqueue: true, sourceTaints: 9 },
-  )
-  const enqueuedWire = buildChatWireFrame(enqueued, "cid-fleet-enqueue") as Record<string, unknown>
-  assert.equal(enqueuedWire.type, "chat.create")
-  assert.equal(enqueuedWire.enqueue, true)
-  assert.equal(enqueuedWire.private_material, true)
-  assert.equal(enqueuedWire.derived_suggestion, true)
-  assert.equal(enqueuedWire.source_taints, 9)
+test("P0-01: legacy suggestion drafts retain their source restrictions across direct, steer, and enqueue", () => {
+  // Previously saved drafts can still be sent by the user. New proposals
+  // use a receipt outside chat (see fleet-suggestion.test.ts).
+  for (const options of [{}, { steer: true }, { enqueue: true }]) {
+    const wire = buildChatWireFrame({
+      threadId: "meeting-thread", message: "历史草稿",
+      private_material: true, derived_suggestion: true, source_taints: 3, ...options,
+    }, "cid-legacy") as Record<string, unknown>
+    assert.equal(wire.type, options.steer ? "chat.steer" : "chat.create")
+    assert.equal(wire.enqueue, options.enqueue)
+    assert.equal(wire.private_material, true)
+    assert.equal(wire.derived_suggestion, true)
+    assert.equal(wire.source_taints, 3)
+  }
 })
 
 test("R7-P0-02: meeting draft sourceTaints propagates through fill, adopt, restore, and wire frames", () => {
@@ -8681,6 +8657,7 @@ test("R59-P0-01 / R59-P1-04 / R59-P2-01 / R59-P2-02 / Section 6: worker provenan
       "chrome",
       "workspaceSenderAllowed",
       "taskWindows",
+      "handoffReceipts",
       "browserBridge",
       "buildChatWireFrame",
       "buildChatSendErrorFrame",
@@ -8704,6 +8681,7 @@ test("R59-P0-01 / R59-P1-04 / R59-P2-01 / R59-P2-02 / Section 6: worker provenan
       "recordingReader",
       "meetingVisualRelay",
       "cockpitNativeRelay",
+      "briefRelay",
       js,
     )(
       {
@@ -8719,7 +8697,8 @@ test("R59-P0-01 / R59-P1-04 / R59-P2-01 / R59-P2-02 / Section 6: worker provenan
       },
       { runtime: { id: extId, sendMessage: () => Promise.resolve() } },
       workspaceSenderAllowed,
-      { finish: () => {}, state: () => "idle" },
+      { finish: () => {}, discard: () => {}, state: () => "idle" },
+      { cancel: () => {}, receive: () => {} },
       { invalidateInteractiveSnapshotThread: () => {} },
       buildChatWireFrame,
       buildChatSendErrorFrame,
@@ -8738,6 +8717,7 @@ test("R59-P0-01 / R59-P1-04 / R59-P2-01 / R59-P2-02 / Section 6: worker provenan
       () => null,
       null,
       false,
+      noopRelay,
       noopRelay,
       noopRelay,
       noopRelay,

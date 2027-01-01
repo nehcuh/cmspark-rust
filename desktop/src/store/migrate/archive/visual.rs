@@ -138,7 +138,7 @@ pub(super) fn read(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<Op
     let bytes = scan.json_bytes(dir, FILE)?;
     let Some((frames, recovered)) = parse(&bytes, id) else {
         scan.batch.counts.damaged_visuals += 1;
-        scan.batch.counts.skipped += 1;
+        scan.batch.counts.skip("画面记录损坏或归属不符，需核对原件");
         return Ok(None);
     };
     if frames.is_empty() {

@@ -20,6 +20,13 @@ export type AutopilotArmPick = "browser" | "full" | "full_protocol" | "unattende
 export const COMPOSER_CRUISE_SLOTS = ["off", "browser", "full", "full_protocol"] as const
 export type ComposerCruiseSlot = (typeof COMPOSER_CRUISE_SLOTS)[number]
 
+/** Native action gates always confirm edits and submissions, including at the highest tier. */
+export function nativeCruiseLabel(tier: ComposerCruiseSlot): string {
+  if (tier === "full") return "交互巡航"
+  if (tier === "full_protocol") return "巡航+协议"
+  return tierShortLabel(tier)
+}
+
 /** Lock-step with companion SECURITY_ARM_CONFIRM_PHRASE / Settings GODMODE_CONFIRM_PHRASE. */
 export const AUTOPILOT_ARM_PHRASE = "我了解风险"
 

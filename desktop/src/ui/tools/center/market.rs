@@ -6,6 +6,15 @@ enum Reply {
     Preview(Arc<Entry>, String),
 }
 
+// The optional initial flag is a local preset for this exact release.
+// Neither custom registries nor similarly named packages may enable it.
+fn filesystem_preset(source: &str, identifier: &str, publisher: &str, version: &str) -> bool {
+    source.trim().trim_end_matches('/') == catalog::REGISTRY
+        && identifier == "@modelcontextprotocol/server-filesystem"
+        && publisher == "io.github.modelcontextprotocol/server-filesystem"
+        && version == "2.4.3"
+}
+
 impl Workspace {
     pub(super) fn new_market(&self, skill: bool, w: &mut Window, cx: &mut Context<Self>) -> Market {
         let value = self
@@ -235,30 +244,42 @@ impl Workspace {
             cx.open_url(&format!("https://www.npmjs.com/package/{identifier}"));
             return;
         }
-        let help = if h
-            .market
-            .source
-            .read(cx)
-            .value()
-            .trim()
-            .trim_end_matches('/')
-            == catalog::REGISTRY
-            && identifier == "@modelcontextprotocol/server-filesystem"
-            && publisher == "io.github.modelcontextprotocol/server-filesystem"
-            && version == "2.4.3"
-        {
-            "选择 Node 24 或更高版本和工作目录。建议先只读试用，将下面两个路径替换为实际路径。\n[\"/安装路径/dist/index.js\", \"--read-only\", \"/允许访问的目录\"]"
-        } else {
-            "请先查阅 npm 说明。选择已安装的程序、工作目录，按包说明填写 JSON 格式的启动参数。"
+        let filesystem = filesystem_preset(
+            &h.market.source.read(cx).value(),
+            identifier,
+            publisher,
+            version,
+        );
+        let hint = format!("{identifier} · {version}");
+        self.npm_form(rev, hint, filesystem, w, cx);
+    }
+
+    fn npm_form(
+        &mut self,
+        rev: Uuid,
+        name: String,
+        filesystem: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(h) = &self.studio.tools.hub else {
+            return;
         };
-        let hint = format!("{identifier} · {version}\n{help}");
+        if h.skill
+            || h.tab != Tab::Market
+            || h.revision != rev
+            || h.pending.is_some()
+            || h.review.is_some()
+            || !self.can_switch_tool_mode()
+        {
+            return;
+        }
         self.hub_manual(rev, w, cx);
         if self.tool_form_current()
             && self.studio.tools.mode == Mode::List
             && !self.studio.tools.http
         {
-            self.studio.tools.npm_hint = Some(hint);
-            cx.notify();
+            self.begin_npm(name, filesystem, w, cx);
         }
     }
 
@@ -455,10 +476,43 @@ impl Workspace {
             } else {
                 v_flex().gap_2().child(search).child(sources)
             })
-            .child(muted(disclosure, cx));
+            .child(muted(disclosure, cx))
+            .when(
+                !skill && !web && !pasted && h.market.offers.is_empty(),
+                |view| {
+                    view.child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new("market-local-npm")
+                                    .small()
+                                    .label("配置已安装的 npm 包")
+                                    .disabled(loading)
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.npm_form(rev, "本机 npm 包".into(), false, w, cx)
+                                    })),
+                            )
+                            .child(muted(
+                                "需要 Node.js、入口脚本和工作目录。仅本机查找，不安装或启动程序。",
+                                cx,
+                            )),
+                    )
+                },
+            );
         for (i, offer) in h.market.offers.iter().enumerate() {
             let (name, location, description) = offer.card();
             if let Offer::Npm { version, .. } = offer {
+                let requirements = if filesystem_preset(
+                    selected.as_deref().unwrap_or_default(),
+                    name,
+                    location,
+                    version,
+                ) {
+                    "需 Node.js 24 或更高版本、入口脚本、工作目录和允许访问的目录。配置时不会安装或运行。"
+                } else {
+                    "需按包说明准备 Node.js、已安装的入口脚本和工作目录。配置时不会安装或运行。"
+                };
                 view = view.child(
                     studio::box_view(cx)
                         .gap_2()
@@ -501,10 +555,7 @@ impl Workspace {
                                         })),
                                 ),
                         )
-                        .child(muted(
-                            "需要先在本机安装此包。配置时请自行选择程序和工作目录。",
-                            cx,
-                        )),
+                        .child(muted(requirements, cx)),
                 );
                 continue;
             }
@@ -560,6 +611,37 @@ mod tests {
     use super::{Ordering, Page, Tab, catalog, profile};
     use crate::tests::fixture;
     use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
+
+    #[test]
+    fn npm_filesystem_preset_is_not_driven_by_custom_registries_or_other_versions() {
+        let package = "@modelcontextprotocol/server-filesystem";
+        let publisher = "io.github.modelcontextprotocol/server-filesystem";
+        for (source, identifier, owner, version) in [
+            (
+                "https://catalog.example.org/v0.1/servers",
+                package,
+                publisher,
+                "2.4.3",
+            ),
+            (catalog::REGISTRY, package, publisher, "2.4.4"),
+            (
+                catalog::REGISTRY,
+                "@another/server-filesystem",
+                publisher,
+                "2.4.3",
+            ),
+            (
+                catalog::REGISTRY,
+                package,
+                "io.github.another/server-filesystem",
+                "2.4.3",
+            ),
+        ] {
+            assert!(!super::filesystem_preset(
+                source, identifier, owner, version
+            ));
+        }
+    }
 
     #[gpui_kit::test]
     #[ignore = "Uses the public MCP Registry via the production DNS and HTTPS path"]
@@ -619,9 +701,9 @@ mod tests {
                     assert!(
                         s.studio
                             .tools
-                            .npm_hint
+                            .npm
                             .as_ref()
-                            .is_some_and(|v| v.contains(package))
+                            .is_some_and(|v| v.name.contains(package))
                     );
                     assert!(s.studio.tools.pending.is_none());
                     assert!(profile::list(s.local.as_ref().unwrap()).unwrap().is_empty());
@@ -685,7 +767,7 @@ mod tests {
             let t = &s.studio.tools;
             assert!(t.hub.is_none() && !t.http && t.program.is_none() && t.directory.is_none());
             assert!(t.arguments.read(cx).value().is_empty());
-            assert!(t.npm_hint.as_ref().unwrap().contains("--read-only"));
+            assert!(t.npm.as_ref().unwrap().filesystem);
             assert!(profile::list(s.local.as_ref().unwrap()).unwrap().is_empty());
         })
         .unwrap();

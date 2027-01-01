@@ -1,7 +1,9 @@
 // Coding Session Shell — browser-side ACP Client surface (Zed-like, 320px).
 // User stays here for input / timeline / stop — no forced terminal switch.
 
-import { useState, useRef, type CSSProperties } from "react"
+import { useRef, type CSSProperties } from "react"
+import { codingDraft, pendingDraft } from "../coding-handoff/drafts"
+import { turnView } from "../coding-handoff/native-turn"
 import { tokens } from "../ui/tokens"
 import { codingHandoffCopy } from "../coding-handoff/copy"
 import type { CodingSessionState } from "../store/agentStore"
@@ -27,7 +29,9 @@ export function CodingSessionShell({
   onClose?: () => void
 }) {
   const { state, dispatch } = useAgentStore()
-  const [text, setText] = useState("")
+  const text = codingDraft(state.codingDrafts,session.threadId,session.sessionId)?.text ?? ""
+  const waiting = pendingDraft(state.codingDrafts,session.threadId)
+  const turn = turnView(session,state.connectionState === "connected")
   const selected = useRef({ state, session }); selected.current = { state, session }
   const stopControl = useCodingStop(session)
   const capture = captureCodingSelection(state)
@@ -58,10 +62,10 @@ export function CodingSessionShell({
 
   const onSend = () => {
     if (!codingSessionBelongsToThread(session, state.activeThreadId)) return
-    if (composerDisabled) return
+    if (composerDisabled || waiting || turn?.canSend === false) return
     const t = text.trim()
     if (!t) return
-    if (sendCodingOperation(session, dispatch, { type: "acp.session.prompt", text: t }, capture, current)) setText("")
+    sendCodingOperation(session, dispatch, { type: "acp.session.prompt", text: t }, capture, current, undefined, {state,text})
   }
 
   const onApply = () => {
@@ -82,25 +86,26 @@ export function CodingSessionShell({
           {codingHandoffCopy.offerTitle} · {session.displayName || session.agentId} · {modeBadge}
         </div>
         <div style={styles.meta}>
-          {live ? codingHandoffCopy.statusRunning : codingHandoffCopy.statusDone}
+          {turn?.title ?? (live ? codingHandoffCopy.statusRunning : codingHandoffCopy.statusDone)}
           {session.transport ? ` · ${session.transport}` : ""}
           {session.workspaceRoot
             ? ` · ${session.workspaceRoot.split(/[/\\]/).filter(Boolean).pop()}`
             : ""}
         </div>
         <div style={styles.headerBtns}>
-          {live ? (
+          {(turn ? turn.canStop : live) ? (
             <button
               type="button"
               style={styles.btn}
               onClick={onStop}
+              disabled={stopControl.pending || turn?.stopping}
               title={
                 modeCMonitorStop
                   ? codingHandoffCopy.ctaStopMonitorTitle
                   : codingHandoffCopy.ctaStopSession
               }
             >
-              {modeCMonitorStop
+              {turn ? turn.stopLabel : modeCMonitorStop
                 ? codingHandoffCopy.ctaStopMonitorSession
                 : codingHandoffCopy.ctaStopSession}
             </button>
@@ -119,7 +124,7 @@ export function CodingSessionShell({
       {session.error ? <div style={styles.err}>{session.error}</div> : null}
 
       <div style={styles.timeline}>
-        {timeline.length === 0 ? (
+        {turn ? <div role="status">{turn.hint} {turn.progress}</div> : timeline.length === 0 ? (
           <div style={styles.empty}>
             {live ? "等待编程助手输出…" : "暂无时间线"}
             {session.progressTail ? (
@@ -165,9 +170,9 @@ export function CodingSessionShell({
                   ? "继续对编程助手说…（侧栏监视；模式 C 时终端需自行退出）"
                   : "会话已结束 — 输入将开启新一轮（需确认）"
             }
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => dispatch({type:"ACP_DRAFT_EDIT",threadId:session.threadId,sessionId:session.sessionId,text:e.target.value})}
             onKeyDown={(e) => {
-              if (composerDisabled) return
+              if (composerDisabled || e.nativeEvent.isComposing || e.keyCode === 229) return
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault()
                 onSend()
@@ -178,7 +183,7 @@ export function CodingSessionShell({
             type="button"
             style={styles.send}
             onClick={onSend}
-            disabled={composerDisabled || !text.trim()}
+            disabled={composerDisabled || !!waiting || turn?.canSend === false || state.connectionState !== "connected" || !text.trim()}
             title={composerDisabled ? codingHandoffCopy.cliComposerDisabled : undefined}
           >
             发送

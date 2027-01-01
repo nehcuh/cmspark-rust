@@ -4,10 +4,20 @@ mod enterprise;
 mod matched;
 pub(super) use matched::ContextReview;
 
+// A delayed send (including a queued turn or file) still belongs to the
+// panel's original task. Never infer the current task for an old submission.
+pub(super) fn check_fleet_scope(db: &Store, id: i64, m: &Value) -> Result<()> {
+    if db.host_row(id)?["fleet_after_run_id"] != m["fleet_after_run_id"] {
+        return Err("对话已切换任务。请确认本次问题和资料后重新发送。".into());
+    }
+    Ok(())
+}
+
 pub(super) struct Scope {
     pub(super) row: Value,
     pub(super) context: Option<Value>,
     pub(super) context_taints: store::taints::TaintSet,
+    pub(super) material_scope: store::fleet::MaterialScope,
     pub(super) endpoint: inference::Endpoint,
     pub(super) model: String,
     pub(super) fingerprint: String,
@@ -41,6 +51,7 @@ fn required(m: &Value, key: &str) -> Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| "missing_parameter".into())
 }
+
 fn mutate_ids(m: &Value, restore: bool) -> Result<Vec<String>> {
     if restore && m.get("thread_ids").is_none() {
         return Ok(vec![required(m, "thread_id")?]);
@@ -78,7 +89,7 @@ impl Workspace {
         }
         if matches!(
             m["type"].as_str(),
-            Some("native.cruise.get" | "native.cruise.set")
+            Some("native.cruise.get" | "native.cruise.set" | "native.cruise.ask_each")
         ) {
             let answer = self.cruise_rpc(peer, &m, w, cx).unwrap_or_else(|error| {
                 json!({
@@ -103,7 +114,11 @@ impl Workspace {
             m["type"].as_str(),
             Some("ui.open_sidepanel.result" | "ui.command.result")
         ) {
-            self.host.view_reply(peer, &m);
+            if self.host.view_reply(peer, &m) == Some(handoff::Destination::ImageReview)
+                && m["ok"] == false
+            {
+                self.notice = self.host.handoff_status.clone();
+            }
             cx.notify();
             return;
         }
@@ -144,6 +159,17 @@ impl Workspace {
             Ok(None) => {}
             Err(reason) => {
                 let kind = m["type"].as_str().unwrap_or("");
+                if matches!(
+                    kind,
+                    "thread.update" | "skill.activate" | "skill.deactivate" | "mcp.set_selection"
+                ) && let Some(db) = self.local.as_ref()
+                    && let Some(thread) = m["thread_id"].as_str()
+                    && let Ok(row) = db.host_id(thread, false).and_then(|id| db.host_row(id))
+                    && !row["fleet_after_run_id"].is_null()
+                {
+                    self.host
+                        .send(peer, json!({"type":"thread.updated","thread":row}));
+                }
                 let safe = if reason.starts_with("无法读写") {
                     "storage_error"
                 } else {
@@ -151,6 +177,24 @@ impl Workspace {
                 };
                 let mut error = json!({"type":if kind.starts_with("chat."){"chat.error"}else{"error"},"request_type":kind,"error":safe,"data":{"error_code":safe}});
                 if kind.starts_with("chat.") {
+                    // The request envelope and the optimistic message can use
+                    // different ids. Preserve both on pre-acceptance rejection.
+                    if kind == "chat.create"
+                        && let Some(client) = m["clientMessageId"].as_str().filter(|s| {
+                            !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+                        })
+                    {
+                        error["request_id"] = json!(client);
+                    }
+                    if safe == store::taints::LEGACY_HISTORY_NOTICE {
+                        error["data"]["error_code"] = json!("legacy_history_permission");
+                        if self.notice.is_empty()
+                            || self.host.pairing_notice.as_ref() == Some(&self.notice)
+                        {
+                            self.notice = safe.to_owned();
+                            cx.notify();
+                        }
+                    }
                     let tid_opt = m["thread_id"].as_str();
                     let live_thread = tid_opt.is_some_and(|tid| {
                         self.host
@@ -219,7 +263,14 @@ impl Workspace {
                     if kind == "acp.ui_start" {
                         error["session_id"] = json!("");
                     }
-                    for field in ["session_id", "request_id"] {
+                    if m.get("submission_id").is_some() {
+                        error["turn_outcome"] = json!(if safe == super::plugins::DUPLICATE {
+                            "unknown"
+                        } else {
+                            "rejected"
+                        });
+                    }
+                    for field in ["session_id", "request_id", "submission_id"] {
                         if let Some(v) = m[field].as_str().filter(|s| {
                             !s.is_empty() && s.len() <= 128 && !s.contains(char::is_control)
                         }) {
@@ -270,6 +321,10 @@ impl Workspace {
             self.connection_state = connection::State::new(base.clone().into());
             self.endpoint = base;
             self.chosen = model;
+            if self.panel == crate::Panel::Models {
+                self.close_panel();
+                self.input.update(cx, |i, cx| i.focus(w, cx));
+            }
             self.secret = Default::default();
             self.models.clear();
             self.connection = "扩展已更新本机模型，已清除本次密钥和授权。".into();
@@ -429,7 +484,14 @@ impl Workspace {
                 | "project.restore"
                 | "thread.project.set"
         ) {
-            return self.handle_projects(peer, m).map(Some);
+            let reply = self.handle_projects(peer, m)?;
+            if reply["type"] == "project.changed" && reply["unchanged"] != true {
+                // Membership and project names can change independently
+                // of the conversation's title and last message.
+                self.refresh_nonblocking(cx);
+                cx.notify();
+            }
+            return Ok(Some(reply));
         }
         if kind == "security.confirmation.response" {
             // Process authenticated confirmation Stop strictly in memory BEFORE any
@@ -532,6 +594,9 @@ impl Workspace {
             | "task_loop.arm"
             | "task_loop.stop"
             | "thread.run_progress.toggle" => return self.loop_request(peer, m, cx),
+            "meeting.preparation.open" => {
+                return self.open_meeting_preparation(peer, m, w, cx).map(Some);
+            }
             kind if kind.starts_with("meeting.")
                 || kind.starts_with("voice.")
                 || kind == "model.translation.models" =>
@@ -699,7 +764,10 @@ impl Workspace {
                 if updates == json!({}) {
                     return Err("invalid_mcp_selection".into());
                 }
-                db.host_update(id, &json!({"updates":updates}))?;
+                db.host_update(
+                    id,
+                    &json!({"updates":updates,"fleet_after_run_id":m["fleet_after_run_id"]}),
+                )?;
                 self.cancel_thread_scope(public)?;
                 self.host.updated(self.local.as_ref().ok_or("offline")?, id);
                 json!({"type":"mcp.selection_updated","thread_id":public})
@@ -715,13 +783,20 @@ impl Workspace {
             {
                 return self.handle_plugin(peer, m, w, cx);
             }
+            "brief.status" | "brief.preview" | "brief.start" | "brief.stop" | "brief.retry"
+            | "brief.split" | "brief.cancel" | "brief.clear" => {
+                return self.brief_request(peer, m, cx).map(Some);
+            }
+            "fleet.suggest.status" | "fleet.suggest.decide" => {
+                return self.parallel_decision(peer, m).map(Some);
+            }
             "fleet.suggest.dismiss" => return self.dismiss_parallel(peer, m).map(Some),
             "fleet.followup.choose" => return self.fleet_followup(peer, m, true).map(Some),
             "fleet.status" if m.get("followup_for").is_some() => {
                 return self.fleet_followup(peer, m, false).map(Some);
             }
-            "board.get" | "board.add_hint" | "board.release" | "board.stop" | "fleet.stop_all"
-            | "worker.pause" | "worker.resume" => {
+            "board.get" | "board.add_hint" | "board.release" | "board.stop" | "board.next"
+            | "fleet.stop_all" | "worker.pause" | "worker.resume" => {
                 if matches!(kind, "worker.pause" | "worker.resume")
                     && self.try_reconnect_worker(peer, m, w, cx)?
                 {
@@ -858,7 +933,6 @@ impl Workspace {
                     match m.get("mode") {
                         Some(v) if v == "hard" => "hard",
                         Some(v) if v == "trash" => "trash",
-                        None if single => "hard",
                         None => "trash",
                         _ => return Err("invalid_mode".into()),
                     }
@@ -867,6 +941,11 @@ impl Workspace {
                     .is_some_and(|v| !v.is_boolean() || (v == true && mode != "hard"))
                 {
                     return Err("invalid_only_empty".into());
+                }
+                if m.get("only_trashed").is_some_and(|v| {
+                    !v.is_boolean() || (v == true && (mode != "hard" || m["only_empty"] == true))
+                }) {
+                    return Err("invalid_only_trashed".into());
                 }
                 // A child can only be removed by its parent. Resolve the
                 // relation before mutating either id, independent of wire order.
@@ -884,20 +963,31 @@ impl Workspace {
                     }
                 }
                 let mut deselect = false;
+                let mut purged = vec![];
                 let mut ok = vec![];
                 let mut failed = vec![];
                 for id in pending {
                     // Don't discard a draft that has not yet reached SQLite.
-                    let selected =
-                        mode != "restore" && db.host_id(&id, true).ok() == Some(db.selected);
+                    let row_id = db.host_id(&id, true).ok();
+                    let selected = mode != "restore" && row_id == Some(db.selected);
+                    if m["only_empty"] == true
+                        && row_id.is_some_and(|row| self.pending_chat_editor(row, &id, cx))
+                    {
+                        if single {
+                            return Err("not_empty".into());
+                        }
+                        failed.push(json!({"id":id,"reason":"not_empty"}));
+                        continue;
+                    }
                     if !self.host.board_editor(&id, peer)
                         || !self.host.turn_writer(&id, peer)
                         || self.host.ensure_removable(&id).is_err()
                         || self.host.browser.gate(peer, &id).is_err()
                         || selected
                             && (self.unread_draft
-                                || !self.input.read(cx).value().is_empty()
-                                || !db.draft()?.is_empty())
+                                || self.input.read(cx).is_composing()
+                                || self.input.read(cx).value().as_ref() != db.draft()?
+                                || mode == "hard" && !self.input.read(cx).value().is_empty())
                     {
                         if single {
                             return Err("thread_open_in_desktop".into());
@@ -905,23 +995,38 @@ impl Workspace {
                         failed.push(json!({"id":id,"reason":"thread_busy"}));
                         continue;
                     }
-                    let children = db
-                        .host_id(&id, true)
-                        .ok()
+                    let children = row_id
                         .map(|row| db.removal_children(row, mode == "hard"))
                         .transpose()?
                         .unwrap_or_default();
-                    match db.host_remove(&id,mode,m["only_empty"]==true){
+                    let result = if m["only_trashed"] == true {
+                        db.purge_recycled(&id)
+                    } else {
+                        db.host_remove(&id, mode, m["only_empty"] == true)
+                    };
+                    match result {
                         Ok(frame)=>{
                             for tk in db.take_retired_repair_tickets() {
                                 self.host.op_ledger.clear_ticket(tk);
                             }
                             deselect|=selected;
-                            if mode!="restore"{self.host.forget_thread(&id);}
+                            if mode != "restore" {
+                                self.host.forget_thread(&id);
+                                if let Some(row) = row_id {
+                                    self.studio.tools.forget_agent_draft(row, w, cx);
+                                }
+                            }
                             self.host.workers_changed(db, children,mode);
+                            if mode == "hard" && let Some(row) = row_id {
+                                purged.push((id.clone(), row));
+                            }
                             if single{
                                 for &p in &self.host.peers{if p!=peer{self.host.send(p,frame.clone());}}
                                 if deselect {self.clear_removed_thread(w,cx)?;}
+                                for (public, row) in purged {
+                                    self.forget_editor_drafts(&public, row);
+                                }
+                                self.refresh_recycle();
                                 self.refresh(cx);return Ok(Some(frame));
                             }
                             self.host.broadcast(frame);
@@ -941,6 +1046,10 @@ impl Workspace {
                 if deselect {
                     self.clear_removed_thread(w, cx)?;
                 }
+                for (public, row) in purged {
+                    self.forget_editor_drafts(&public, row);
+                }
+                self.refresh_recycle();
                 self.refresh(cx);
                 if restore {
                     json!({"type":"thread.restored","restored":ok,"failed":failed,"restored_count":ok.len()})
@@ -1282,6 +1391,9 @@ impl Workspace {
 
     fn clear_removed_thread(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         self.local.as_mut().ok_or("offline")?.select(0)?;
+        if self.page == crate::Page::Resources {
+            self.bind_agent_draft(w, cx);
+        }
         self.close_panel();
         self.load_draft(w, cx);
         self.sync_list(true, cx);
@@ -1546,7 +1658,8 @@ impl Workspace {
     pub(super) fn host_scope(&self, id: i64, m: &Value) -> Result<Scope> {
         let db = self.local.as_ref().ok_or("offline")?;
         let row = db.host_row(id)?;
-        let (mut context, mut context_taints) = db.host_context_with_taints(&row, m)?;
+        let (mut context, mut context_taints, material_scope) =
+            db.host_context_with_materials(&row, m)?;
         if let Some(raw) = m.get("context_refs") {
             let mut seen = HashSet::new();
             let mut cards = vec![];
@@ -1611,6 +1724,7 @@ impl Workspace {
             row,
             context,
             context_taints,
+            material_scope,
             endpoint,
             model,
             fingerprint,
@@ -1632,6 +1746,7 @@ impl Workspace {
         }
         let db = self.local.as_ref().ok_or("offline")?;
         let id = db.host_id(&public, false)?;
+        check_fleet_scope(db, id, m)?;
         if db.worker_parent(id)?.is_some() {
             return Err("WORKER_READ_ONLY".into());
         }
@@ -1738,6 +1853,7 @@ impl Workspace {
             row,
             context,
             context_taints,
+            material_scope,
             endpoint,
             model,
             fingerprint,
@@ -1815,6 +1931,7 @@ impl Workspace {
                 }
                 for field in [
                     "id",
+                    "fleet_after_run_id",
                     "skill_ids",
                     "chat_context",
                     "llm_override",
@@ -1822,6 +1939,7 @@ impl Workspace {
                     "private_material",
                     "derived_suggestion",
                     "source_taints",
+                    "native_text_only",
                 ] {
                     if let Some(v) = m.get(field) {
                         next[field] = v.clone();
@@ -1857,7 +1975,21 @@ impl Workspace {
         // uses exclusive `[web_search, web_read]`, raw unspliced user text, and
         // `taints == ∅` history only — strictly bypassing pinned knowledge,
         // `context_refs`, and uploaded files.
-        let has_non_public_materials = files.is_some()
+        let handoff = m.get("browser_handoff").is_some();
+        if handoff
+            && (m["browser_handoff"] != true
+                || m["type"] != "chat.create"
+                || body != web_intent::HANDOFF_REVIEW
+                || m.get("browser_task_window").is_some()
+                || files.is_some()
+                || context.is_some()
+                || regen
+                || !db.last_interrupted_task_window(id)?)
+        {
+            return Err("原任务已变化，无法继续核对。请在原网页查看结果。".into());
+        }
+        let has_non_public_materials = handoff
+            || files.is_some()
             || context.is_some()
             || m.get("context_refs")
                 .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
@@ -1894,7 +2026,9 @@ impl Workspace {
             && store::packs::permits(&row, "web_read")
             && !desktop_web::needs_chrome(body, true);
         let mut panel_fallback_reason = None;
-        let offline_veto = research::offline(body);
+        // A deliberate "text only" click wins even if the desktop approved
+        // browser tools while the panel's request was in flight.
+        let offline_veto = m["native_text_only"] == true || research::offline(body);
         if panel_research_structural && !has_non_public_materials && !offline_veto {
             // Reconcile BOTH pending scoped restrictive consent (e.g. Mini disabled while
             // Sidepanel survives — `R15-P1-06`, `R16-P1-05`) AND pending capability-flag refreshes
@@ -2179,7 +2313,7 @@ impl Workspace {
         {
             let single_tab_granted = self.host.browser.has_live_single_tab_grant(peer, &public);
             match web_intent::Intent::panel_with_scope(
-                body,
+                if handoff { "读取当前网页" } else { body },
                 &tools,
                 local || remote_browser.is_some(),
                 (self.host.tools && self.local_host_tools()) || remote_browser.is_some(),
@@ -2228,8 +2362,21 @@ impl Workspace {
             );
             return Err(e);
         }
+        if handoff
+            && ((!local && remote_browser.is_none())
+                || !web_intent.as_ref().is_some_and(|intent| {
+                    intent.goal == web_intent::Goal::Current
+                        && intent.target.is_none()
+                        && intent.source.is_some()
+                }))
+        {
+            return Err("无法核实原任务网页或接收方。请返回原窗口检查授权。".into());
+        }
         if m.get("browser_task_window").is_some() {
-            if m["browser_task_window"] != true || !local || m["type"] != "chat.create" {
+            if m["browser_task_window"] != true
+                || (!local && remote_browser.is_none())
+                || m["type"] != "chat.create"
+            {
                 let _ = db.record_diagnostic(
                     None,
                     &store::diagnostics::DiagnosticEvent {
@@ -2245,7 +2392,9 @@ impl Workspace {
                         tool_name_for_digest: None,
                     },
                 );
-                return Err("请在普通对话中选择本机模型，明确指定要打开的网页。".into());
+                return Err(
+                    "后台窗口需要普通对话和明确的网址。远程模型需先在桌面端授权浏览器交互。".into(),
+                );
             }
             let intent = match web_intent {
                 Some(i) => i,
@@ -2292,7 +2441,7 @@ impl Workspace {
                     return Err(e);
                 }
             };
-            if let Err(e) = intent.check(&tools, local) {
+            if let Err(e) = intent.check(&tools, local || remote_browser.is_some()) {
                 let _ = db.record_diagnostic(
                     None,
                     &store::diagnostics::DiagnosticEvent {
@@ -2328,8 +2477,11 @@ impl Workspace {
                 );
             tools = filtered;
         }
-        let cruise_ticket =
-            self.turn_cruise_ticket(&public, peer, m.get("native_expected_context").is_some());
+        let cruise_ticket = if offline_veto || handoff {
+            None
+        } else {
+            self.turn_cruise_ticket(&public, peer, m.get("native_expected_context").is_some())
+        };
         let db = self.local.as_mut().ok_or("offline")?;
         let mut extra_taint = context_taints;
         if context.is_some() || files.is_some() || private_flag {
@@ -2381,11 +2533,30 @@ impl Workspace {
                     })
                 });
                 if !any_permitted {
-                    return Err(
-                        "当前模型接收方尚未授权所需工具的外发类别，请在设置中为该接收方单独授权后重试。"
-                            .into(),
-                    );
+                    return Err(crate::host::TOOL_GRANT_GUIDANCE.into());
                 }
+            }
+        }
+        if !regen {
+            // Reject a legacy history *before* acknowledging the optimistic user
+            // message. The originating panel can then restore its own draft. Keep
+            // the independent receiver check immediately before inference too.
+            let projected = db.preview_submit_taints(
+                id,
+                false,
+                false,
+                body.len(),
+                &extra_taint,
+                wire_private_flag,
+            )?;
+            if projected.contains(store::taints::TaintClass::UnknownLegacy) {
+                let receiver = store::taints::Receiver::from_endpoint(&endpoint, &model);
+                db.check_receiver_disclosure(
+                    &receiver,
+                    &store::taints::TaintSet::unknown_legacy(),
+                    false,
+                )
+                .map_err(str::to_owned)?;
             }
         }
         let route_reason = panel_fallback_reason.unwrap_or(if tools.is_empty() {
@@ -2405,6 +2576,12 @@ impl Workspace {
                 extra_taint,
                 regen_req_id,
             )?
+        } else if web_intent
+            .as_ref()
+            .is_some_and(|intent| intent.task_window())
+        {
+            // Only a validated, attachment-free browser intent can reach this path.
+            db.host_begin_task_window(id, body, client, extra_taint, wire_private_flag)?
         } else {
             db.host_begin_with_taint_and_private(
                 id,
@@ -2455,6 +2632,7 @@ impl Workspace {
             return Ok(None);
         }
         if let Some(run) = self.host.live.get_mut(&request.ticket) {
+            run.material_scope = material_scope;
             run.entry_surface = store::diagnostics::EntrySurface::Sidepanel;
             run.delivery_mode = if tools.is_empty() {
                 store::diagnostics::DeliveryMode::Text

@@ -226,7 +226,7 @@ function renderComponent(Component: any, props: any, ports: { send: (message: an
   return { rows, render() { if (!slots.has("actions")) slots.set("actions", { cells: [], effects: [] }); frame = slots.get("actions"); cursor = 0; effectCursor = 0; const ui = (props.text !== undefined ? output.ShellFailureNavigation : output.ShellEnableActions)(props); frame = undefined; flush(); return ui } }
 }
 
-function packsPanel(nativeTemplates = false, craft = false) {
+function packsPanel(nativeTemplates = false, craft = false, task?: {fleet_after_run_id: string; mission_pack_id?: string}) {
   const messages: any[] = []
   const callbacks: Array<((response?: any) => void) | undefined> = []
   let lastError: { message: string } | undefined
@@ -275,7 +275,9 @@ function packsPanel(nativeTemplates = false, craft = false) {
       require: (id: string) => {
         if (id === "react") return react
         if (id === "react/jsx-runtime") return { jsx: (type: any, props: any) => ({ type, props }), jsxs: (type: any, props: any) => ({ type, props }), Fragment: "fragment" }
-        if (id === "../store/agentStore") return { useAgentStore: () => ({ state: { activeThreadId: "thread-a", threads: [], messages:[{id:"sample"}], knowledgeDocs: [], ...(nativeTemplates ? { config: { native_approval_policy:"manual" } } : {}) }, dispatch: stableDispatch }) }
+        if (id === "../store/agentStore") return { useAgentStore: () => ({ state: { activeThreadId: "thread-a",
+          threads: task ? [{ id: "thread-a", ...task }] : [], messages:[{id:"sample"}], knowledgeDocs: [],
+          ...(nativeTemplates ? { config: { native_approval_policy:"manual" } } : {}) }, dispatch: stableDispatch }) }
         if (id === "./ui/Modal") return { Modal:"dialog" }
         if (id === "./ContextPanelHost") return { useContextPanelHostOptional: () => null }
         if (id === "./ShellEnableActions") return load(path.join(root, "components/ShellEnableActions.tsx"))
@@ -342,6 +344,31 @@ function packsPanel(nativeTemplates = false, craft = false) {
   api.render()
   return api
 }
+
+test("template attach, detach and save-and-attach carry the reviewed task boundary", () => {
+  const task = { fleet_after_run_id: "previous" }
+  const item = { id: "review-test", name: "Review", version: "0.1.0", kind: "mission", origin: "installed",
+    pack_revision: "d".repeat(64), editable: false }
+  const attach = packsPanel(true, false, task)
+  attach.deliver({ type: "pack.list", packs: [item] })
+  attach.button("用于本对话").props.onClick()
+  const dialog = attach.rows(attach.render()).find((node: any) => node.props?.["aria-label"] === "确认用于本对话")
+  attach.rows(dialog).find((node: any) => node.type === "button" && textOf(node) === "用于本对话").props.onClick()
+  const detach = packsPanel(true, false, { ...task, mission_pack_id: item.id })
+  detach.button("退出模板").props.onClick()
+  const copy = packsPanel(true, false, task)
+  copy.deliver({ type: "pack.list", packs: [item] })
+  copy.button("另存为我的").props.onClick()
+  copy.deliver({ type: "pack.get", id: copy.messages.at(-1).id, pack: { ...item, installation: "fixture",
+    system_prompt_append: "Review details", tools: { mode: "allowlist", allow: [], deny: [] } } })
+  copy.button("保存并用于本对话").props.onClick()
+  for (const [panel, type] of [[attach, "pack.apply"], [detach, "pack.unapply"], [copy, "pack.save_user"]] as const) {
+    const request = panel.messages.at(-1)
+    assert.equal(request.type, type)
+    assert.equal(request.thread_id ?? request.apply_thread_id, "thread-a")
+    assert.equal(request.fleet_after_run_id, task.fleet_after_run_id)
+  }
+})
 
 test("#1095 native template picker supplies no path, honors the receipt and clones with no tools", () => {
   const panel=packsPanel(true)

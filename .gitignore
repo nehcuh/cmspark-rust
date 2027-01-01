@@ -2,5 +2,9 @@
 /dist-package/
 /dist-release/
 /artifacts/
+# Local automation state, isolated worktrees and per-test workspaces.
+/.vibe/
+/.experiment/
+/desktop/cmspark-tools-*/
 .DS_Store
 *.swp

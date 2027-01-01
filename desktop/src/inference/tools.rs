@@ -29,6 +29,7 @@ const MAX_ARGUMENTS: usize = 64 * 1024;
 const BAD_TOOLS: &str = "工具配置无效";
 const BAD_MESSAGES: &str = "工具调用仅支持按顺序排列的纯文本对话";
 const TOOL_FAILED: &str = "工具执行失败";
+pub(crate) const BOARD_RECHECK: &str = "BOARD_APPROVAL_RECHECK";
 pub(crate) const RECOVERABLE_LIMIT_EXCEEDED: &str =
     "模型连续多次请求了无效或未授权的工具，已停止调用。";
 const TOTAL_CALLS_EXCEEDED: &str = "单轮工具调用次数已达上限，已停止继续执行。";
@@ -99,6 +100,9 @@ pub(crate) struct ToolBudget {
     pub initial_tool_calls: usize,
     pub initial_side_effect_actions: usize,
     pub initial_active_elapsed: Duration,
+    /// An explicitly opened task window owns an in-memory operation ledger.
+    /// Only the interrupted model exchange can be retried, never a tool.
+    pub resume_window_request: bool,
 }
 
 impl Default for ToolBudget {
@@ -113,6 +117,7 @@ impl Default for ToolBudget {
             initial_tool_calls: 0,
             initial_side_effect_actions: 0,
             initial_active_elapsed: Duration::ZERO,
+            resume_window_request: false,
         }
     }
 }
@@ -2032,6 +2037,9 @@ pub(crate) fn receipt_proves_not_dispatched(value: &Value) -> bool {
 pub(crate) struct BeforeRoundUpdate {
     pub(crate) approval_wait: Duration,
     pub(crate) injected_user_message: Option<String>,
+    /// Irreversible for the rest of this exchange, even if a provider
+    /// ignores the missing tool definitions and proposes another call.
+    pub(crate) answer_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2185,6 +2193,7 @@ impl Endpoint {
         )
     }
 
+    #[cfg(any(target_os = "macos", test))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_tools_bounded(
         &self,
@@ -2259,6 +2268,7 @@ impl Endpoint {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn research_tools_with_diag(
         &self,
@@ -2291,7 +2301,7 @@ impl Endpoint {
         )
     }
 
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn research_tools_with_updates(
         &self,
         model: &str,
@@ -2351,7 +2361,7 @@ impl Endpoint {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tool_exchange<const SHOW_PREAMBLES: bool>(
+    pub(crate) fn tool_exchange<const SHOW_PREAMBLES: bool>(
         &self,
         model: &str,
         messages: Vec<Value>,
@@ -2395,6 +2405,7 @@ impl Endpoint {
                 });
 
                 let mut final_only = false;
+                let mut may_resume = budget.resume_window_request;
                 let mut consecutive_recoverable_errors = 0usize;
                 let mut total_tool_calls = budget.initial_tool_calls;
                 let mut side_effect_actions = budget.initial_side_effect_actions;
@@ -2441,6 +2452,7 @@ impl Endpoint {
                         return Err(WALL_CLOCK_EXCEEDED.into());
                     }
                     let update = before_model_request(round, recheck_remaining)?;
+                    final_only |= update.answer_only;
                     total_approval_wait = total_approval_wait.saturating_add(update.approval_wait);
                     if let Some(msg) = update.injected_user_message {
                         session.append_user_text(msg)?;
@@ -2464,46 +2476,78 @@ impl Endpoint {
                         });
                         return Err(WALL_CLOCK_EXCEEDED.into());
                     }
-                    let req_timeout = IDLE_TIMEOUT.min(remaining_after_recheck);
-                    let response = timeout(
-                        req_timeout,
-                        self.request_mode(Some((model, bytes)), cancel, false),
-                    )
-                    .await
-                    .map_err(|_| {
-                        if req_timeout < IDLE_TIMEOUT {
-                            WALL_CLOCK_EXCEEDED
-                        } else {
-                            TIMED_OUT
+                    let model_response = async {
+                        let req_timeout = IDLE_TIMEOUT.min(remaining_after_recheck);
+                        let response = timeout(
+                            req_timeout,
+                            self.request_mode(Some((model, bytes)), cancel, false),
+                        )
+                        .await
+                        .map_err(|_| {
+                            if req_timeout < IDLE_TIMEOUT {
+                                WALL_CLOCK_EXCEEDED
+                            } else {
+                                TIMED_OUT
+                            }
+                        })??;
+                        let after_headers = active_elapsed_now(total_approval_wait);
+                        let body_remaining = budget.max_wall_clock.saturating_sub(after_headers);
+                        if after_headers >= budget.max_wall_clock || body_remaining.is_zero() {
+                            on_diag(ToolDiagnostic {
+                                round: round as u32,
+                                stage: DiagnosticStage::Terminal,
+                                error_code: "wall_clock_exceeded",
+                                tool_category: "none",
+                                tool_name_for_digest: None,
+                            });
+                            return Err(WALL_CLOCK_EXCEEDED.into());
                         }
-                    })??;
-                    let after_headers = active_elapsed_now(total_approval_wait);
-                    let body_remaining = budget.max_wall_clock.saturating_sub(after_headers);
-                    if after_headers >= budget.max_wall_clock || body_remaining.is_zero() {
-                        on_diag(ToolDiagnostic {
-                            round: round as u32,
-                            stage: DiagnosticStage::Terminal,
-                            error_code: "wall_clock_exceeded",
-                            tool_category: "none",
-                            tool_name_for_digest: None,
-                        });
-                        return Err(WALL_CLOCK_EXCEEDED.into());
+                        let body_timeout = IDLE_TIMEOUT.min(body_remaining);
+                        let response_bytes = timeout(
+                            body_timeout,
+                            Limited::new(response.into_body(), MAX_REPLY).collect(),
+                        )
+                        .await
+                        .map_err(|_| {
+                            if body_timeout < IDLE_TIMEOUT {
+                                WALL_CLOCK_EXCEEDED
+                            } else {
+                                TIMED_OUT
+                            }
+                        })?
+                        .map_err(body_error)?
+                        .to_bytes();
+                        Ok::<_, String>(response_bytes)
                     }
-                    let body_timeout = IDLE_TIMEOUT.min(body_remaining);
-                    let bytes = timeout(
-                        body_timeout,
-                        Limited::new(response.into_body(), MAX_REPLY).collect(),
-                    )
-                    .await
-                    .map_err(|_| {
-                        if body_timeout < IDLE_TIMEOUT {
-                            WALL_CLOCK_EXCEEDED
-                        } else {
-                            TIMED_OUT
+                    .await;
+                    let bytes = match model_response {
+                        Ok(value) => value,
+                        Err(error)
+                            if may_resume
+                                && round < budget.max_rounds
+                                && (error == TIMED_OUT || super::interrupted_request(&error)) =>
+                        {
+                            // Tool responses already belong to this provider session. Retry
+                            // from its head, charging both rounds to the original budget.
+                            // The next iteration rechecks cancellation and disclosure.
+                            may_resume = false;
+                            cache = None;
+                            on_diag(ToolDiagnostic {
+                                round: round as u32,
+                                stage: DiagnosticStage::Recovery,
+                                error_code: "window_model_interrupted",
+                                tool_category: "none",
+                                tool_name_for_digest: None,
+                            });
+                            cancel.check()?;
+                            continue;
                         }
-                    })?
-                    .map_err(body_error)?
-                    .to_bytes();
+                        Err(error) => return Err(error),
+                    };
+                    #[cfg(test)]
+                    if let Some(probe) = &self.live_probe {
+                        probe.response(&bytes);
+                    }
                     if active_elapsed_now(total_approval_wait) > budget.max_wall_clock {
                         on_diag(ToolDiagnostic {
                             round: round as u32,
@@ -2527,6 +2571,9 @@ impl Endpoint {
                     })?;
                     accumulate_usage(&mut cache, session.usage(&value));
                     if final_only && !reply.calls.is_empty() {
+                        if update.answer_only {
+                            return Err(RECOVERABLE_LIMIT_EXCEEDED.into());
+                        }
                         return Err("本次操作未获许可，已停止继续调用工具。".into());
                     }
                     // Whole-batch pre-validation: if ANY call in this proposal has an
@@ -2577,7 +2624,11 @@ impl Endpoint {
                                     "success": false,
                                     "error_code": "invalid_arguments",
                                     "retryable": true,
-                                    "message": "工具参数必须是合法的 JSON 对象，请修正参数后重试。"
+                                    "message": match tool_call.name.as_str() {
+                                        "web_search" => "参数只能是 {\"query\":\"简短公开关键词\"}。已有候选时请改用 web_read 或直接作答。",
+                                        "web_read" => "参数只能是 {\"id\":整数编号}。使用已返回且尚未尝试的编号，不传网址、字符串或数组。已有足够正文请直接作答。",
+                                        _ => "请按工具参数定义检查 JSON 对象、必填字段和字段类型，勿添加多余字段。"
+                                    }
                                 }),
                                 None => json!({
                                     "success": false,
@@ -2898,6 +2949,12 @@ impl Endpoint {
                                 });
                             }
                             DispatchOutcome::FailedBeforeDispatch { error } => {
+                                if tool_call.name == "board_complete" && error == BOARD_RECHECK {
+                                    return Err(
+                                        "原审批已失效，本次未结项。请在任务板重新核对材料和进度。"
+                                            .into(),
+                                    );
+                                }
                                 return Err(
                                     article_pre_dispatch_failure(article, &error).to_owned()
                                 );
@@ -3955,6 +4012,61 @@ pub(crate) mod tests {
             assert!(output.is_empty());
             assert_eq!(error, RECOVERABLE_LIMIT_EXCEEDED);
             assert!(!error.contains(secret) && !error.contains("private"));
+        }
+    }
+
+    #[test]
+    fn window_retry_rechecks_grants_and_never_retries_denials_or_an_ordinary_chat() {
+        use std::io::Write;
+        for (code, window, retry) in [
+            (401, true, false),
+            (403, true, false),
+            (429, true, false),
+            (504, false, false),
+            (504, true, true),
+            (408, true, true),
+            (200, true, true),
+        ] {
+            let (base, server) = crate::inference::tests::serve(move |socket, _, _| {
+                // A short HTTP 200 body exercises loss after headers.
+                write!(
+                    socket,
+                    "HTTP/1.1 {code} Test\r\nContent-Length: 600\r\nConnection: close\r\n\r\n{{"
+                )
+                .unwrap();
+            });
+            let mut rounds = vec![];
+            let error = Endpoint::local(&base, "")
+                .unwrap()
+                .with_tools_bounded(
+                    MODEL,
+                    messages(),
+                    Arc::default(),
+                    tools(),
+                    ToolBudget {
+                        resume_window_request: window,
+                        ..ToolBudget::browse()
+                    },
+                    |round, _| {
+                        rounds.push(round);
+                        if round > 1 {
+                            return Err("授权已撤销".into());
+                        }
+                        Ok(())
+                    },
+                    |_, _| panic!("no model response"),
+                    |_, _, _| panic!("never execute a tool"),
+                    |_| panic!("never render a partial response"),
+                    |_| {},
+                )
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(
+                rounds.len(),
+                if retry { 2 } else { 1 },
+                "HTTP {code}: {error}"
+            );
+            assert_eq!(error == "授权已撤销", retry);
         }
     }
 

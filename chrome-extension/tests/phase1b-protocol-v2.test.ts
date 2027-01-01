@@ -165,10 +165,16 @@ test("Phase 1B: WSClient capability negotiation covers Old-Host V1Only exact mat
       tier: "off",
       grant_version: 2,
       action_class_v2: true,
+      cruise_scope_v1: true,
+      confirm_each_v1: true,
+      pending_each: true,
     })
     const sanitizedV1 = received.at(-1)
     assert.equal(sanitizedV1.action_class_v2, false)
     assert.equal("grant_version" in sanitizedV1, false)
+    assert.equal("cruise_scope_v1" in sanitizedV1, false)
+    assert.equal("confirm_each_v1" in sanitizedV1, false)
+    assert.equal("pending_each" in sanitizedV1, false)
 
     // Disconnect clears capability state and reconnect negotiates full v2!
     sock1.close()
@@ -216,15 +222,26 @@ test("Phase 1B: WSClient capability negotiation covers Old-Host V1Only exact mat
     assert.equal(client.supportsV2Capability("partial_snapshot_v2"), true)
     assert.equal(client.supportsV2Capability("single_tab_auth_v2"), true)
     assert.equal(client.supportsV2Cruise(), true)
+    assert.equal(client.supportsV2Capability("cruise_scope_v1"), true)
     // Negotiating `action_class_v2` triggers an immediate `native.cruise.get` refresh.
     const refreshCruiseFrame = JSON.parse(sock2Full.sent.shift()!)
     assert.equal(refreshCruiseFrame.type, "native.cruise.get")
     assert.equal(client.send({ type: "native.cruise.set", id: "v2-up", tier: "browser" }), true)
     assert.equal(JSON.parse(sock2Full.sent.shift()!).tier, "browser")
+    const ask = {type:"native.cruise.ask_each",id:"each",expected_revision:crypto.randomUUID(),user_gesture:true}
+    assert.equal(client.send(ask),false)
+    assert.equal(client.send({type:"chat.create",native_text_only:true}),false)
+    sock2Full.simulateMessage({type:"native.cruise.status",grant_version:2,action_class_v2:true,
+      confirm_each_v1:true,pending_each:false,tier:"off",tools_enabled:false,available:true,pending:null,
+      revision:ask.expected_revision,remaining:0,expires_at:0,reason:""})
+    assert.equal(client.supportsConfirmEach(),true)
+    assert.equal(client.send(ask),true)
+    assert.deepEqual(JSON.parse(sock2Full.sent.shift()!),ask)
 
     // Disconnect immediately resets v2 caps back to pending/false.
     sock2Full.close()
     await flush()
+    assert.equal(client.supportsConfirmEach(),false)
     assert.equal(client.getProtocolMode(), "pending")
     assert.equal(client.supportsV2Capability("activate_link_v2"), false)
     // Unauthenticated handshake socket MUST NOT buffer `browser.tab.authorize` (`R3-P1-06`)!

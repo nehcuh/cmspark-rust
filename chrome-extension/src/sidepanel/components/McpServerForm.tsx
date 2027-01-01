@@ -322,7 +322,7 @@ export function McpServerForm() {
                 />
                 {!native && <div style={styles.hint}>
                   filesystem 必须带允许目录：Windows 用主目录如 <code>C:/Users/你</code>；macOS 用{" "}
-                  <code>/Users/你</code>。缺省时 companion 会自动补主目录。含空格参数请用双引号。
+                  <code>/Users/你</code>。缺省时桌面端会自动补主目录。含空格参数请用双引号。
                 </div>}
               </div>
               {!native && <div style={styles.field}>

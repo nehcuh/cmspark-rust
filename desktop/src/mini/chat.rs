@@ -7,6 +7,7 @@ use uuid::Uuid;
 // Only a pending, unsent draft holds bytes. Never persist the expanded file
 // content, borrow an extension upload slot or return it as conversation history.
 pub(crate) struct Files {
+    pub(crate) parts: Vec<(usize, [u8; 32])>,
     pub(crate) names: Vec<String>,
     pub(crate) background: String,
     pub(crate) pictures: Vec<inference::Picture>,
@@ -15,14 +16,25 @@ pub(crate) struct Files {
     pub(crate) selection: Uuid,
 }
 
+mod editors;
+pub(crate) use editors::Editors;
+
 pub(crate) struct Project {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) revision: i64,
 }
 
+// The original boolean record (1) did not distinguish files from a project.
+// New drafts can require both, and choosing one must not dismiss the other.
+const RESELECT_LEGACY: u8 = 1;
+const RESELECT_FILES: u8 = 2;
+const RESELECT_PROJECT: u8 = 4;
+
 #[derive(Default)]
 pub(crate) struct State {
+    parked: std::collections::HashMap<String, editors::Parked>,
+    missing: Vec<String>,
     pub(crate) token: Option<Uuid>,
     pub(crate) window: Option<AnyWindowHandle>,
     pub(crate) thread: String,
@@ -32,6 +44,11 @@ pub(crate) struct State {
     pub(crate) project: Option<Project>,
     pub(crate) last_reply: Option<String>,
     pub(crate) ticket: Option<u64>,
+    recovery_notice: Option<&'static str>,
+    reselect: u8,
+    unread_draft: bool,
+    saved_on_teardown: bool,
+    checkpoint: Option<gpui_kit::Task<()>>,
     closed_at: Option<std::time::Instant>,
 }
 
@@ -49,7 +66,27 @@ pub(crate) fn open(s: &mut Workspace, cx: &mut Context<Workspace>) {
         return; // GPUI is still opening the first window.
     }
     if let Some(db) = s.local.as_ref() {
+        if chat.unread_draft {
+            *chat = State::restore(db);
+            if chat.unread_draft {
+                s.notice = "暂时无法读取 Mini 草稿，原稿已保留，请稍后再打开。".into();
+                cx.notify();
+                return;
+            }
+        }
         chat.reopen(db);
+        if chat.thread.is_empty()
+            && chat.draft.is_empty()
+            && chat.files.is_none()
+            && chat.reselect == 0
+            && chat.project.is_none()
+            && chat.parked("")
+            && chat.switch_editor(db, "", None).is_err()
+        {
+            s.notice = "无法恢复 Mini 草稿，请稍后再试。".into();
+            cx.notify();
+            return;
+        }
     }
     let token = Uuid::new_v4();
     chat.token = Some(token);
@@ -58,6 +95,111 @@ pub(crate) fn open(s: &mut Workspace, cx: &mut Context<Workspace>) {
 }
 
 impl State {
+    pub(crate) fn restore(db: &Store) -> Self {
+        let mut state = Self::restore_active(db);
+        if let (Ok(rows), Ok(mut names)) = (db.mini_shelf(), db.editor_reminders()) {
+            state.parked = rows
+                .into_iter()
+                .map(|d| (d.thread.clone(), editors::Parked::saved(d)))
+                .collect();
+            state.missing = names.remove(&-1).unwrap_or_default();
+        } else {
+            state.unread_draft = true;
+        }
+        state
+    }
+    fn restore_active(db: &Store) -> Self {
+        let saved = match db.quick_draft() {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return Self::default(),
+            Err(_) => {
+                return Self {
+                    unread_draft: true,
+                    ..Self::default()
+                };
+            }
+        };
+        let mut chat = Self {
+            draft: saved.body,
+            draft_taints: saved.taints,
+            ..Self::default()
+        };
+        let detached = if saved.thread.is_empty() {
+            false
+        } else if let Ok(last) = db
+            .quick_target(&saved.thread)
+            .and_then(|target| target.reply())
+            && Some(&last) == saved.last_reply.as_ref()
+        {
+            chat.resume(saved.thread, last);
+            false
+        } else {
+            true
+        };
+        chat.reselect = saved.reselect;
+        chat.recovery_notice = Some(if detached {
+            "原对话无法继续，草稿已恢复到新对话，未发送。"
+        } else {
+            "Mini 草稿已恢复，未发送。"
+        });
+        chat
+    }
+
+    pub(crate) fn recovery_hint(&self) -> Option<String> {
+        let needed = match self.reselect {
+            0 => return self.recovery_notice.map(str::to_owned),
+            RESELECT_FILES => "附件",
+            RESELECT_PROJECT => "项目",
+            RESELECT_LEGACY => "附件或项目",
+            _ => "附件和项目",
+        };
+        let notice = self.recovery_notice.unwrap_or_default();
+        let names = if self.missing.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", self.missing.join("、"))
+        };
+        Some(format!("{notice}请重新选择{needed}{names}。"))
+    }
+
+    pub(crate) fn edit_draft(&mut self, draft: String) {
+        self.draft = draft;
+        self.recovery_notice = None;
+        if self.draft.is_empty() && self.missing.is_empty() {
+            self.reselect = 0;
+        }
+    }
+
+    pub(crate) fn attach(&mut self, files: Files) {
+        self.files = Some(files);
+        self.missing.clear();
+        self.recovery_notice = None;
+        self.reselect &= !(RESELECT_LEGACY | RESELECT_FILES);
+    }
+
+    pub(crate) fn set_project(&mut self, project: Option<Project>) {
+        if project.is_some() {
+            self.recovery_notice = None;
+            self.reselect &= !(RESELECT_LEGACY | RESELECT_PROJECT);
+        }
+        self.project = project;
+    }
+
+    pub(crate) fn stash(&self, db: &Store) -> crate::Result<()> {
+        // Keep an unread record intact. A restored but untouched draft can
+        // also stay in place until the user opens or edits it.
+        if self.unread_draft
+            || (!self.draft.is_empty()
+                && self.recovery_notice.is_some()
+                && self.token.is_none()
+                && self.closed_at.is_none())
+        {
+            return Ok(());
+        }
+        db.write_mini(&self.snapshot(false))
+            .map_err(|_| "Mini 草稿保存失败，请稍后重试退出。".to_owned())
+    }
+
     pub(crate) fn release(&mut self, token: Uuid) {
         if self.token == Some(token) {
             self.window = None;
@@ -72,6 +214,7 @@ impl State {
         if self.thread.is_empty()
             || !self.draft.is_empty()
             || self.files.is_some()
+            || self.reselect != 0
             || self.running(db)
         {
             return;
@@ -82,8 +225,10 @@ impl State {
         }
     }
     pub(crate) fn reset(&mut self) {
+        self.recovery_notice = None;
         self.thread.clear();
-        if self.draft.is_empty() {
+        if self.draft.is_empty() && self.missing.is_empty() {
+            self.reselect = 0;
             self.draft_taints = crate::store::taints::TaintSet::public();
         }
         self.project = None;
@@ -92,6 +237,8 @@ impl State {
         self.last_reply = None;
     }
     pub(crate) fn resume(&mut self, thread: String, last: String) {
+        self.recovery_notice = None;
+        self.reselect = 0;
         self.thread = thread;
         self.project = None;
         self.files = None;
@@ -117,6 +264,53 @@ impl State {
 }
 
 impl Workspace {
+    /// Read the latest committed editor state when the timer fires. In
+    /// particular, never write a pre-send snapshot after a successful send.
+    pub(crate) fn checkpoint_mini_later(&mut self, cx: &mut Context<Self>) {
+        if self.studio.quick.checkpoint.is_some() || self.studio.quitting {
+            return;
+        }
+        self.studio.quick.checkpoint = Some(cx.spawn(async move |this, cx| {
+            for attempt in 0..3 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(320))
+                    .await;
+                let retry = this.update(cx, |s, cx| {
+                    if !s.studio.quitting
+                        && let Some(db) = &s.local
+                        && db
+                            .with_nonblocking_busy_timeout_ref(|db| s.studio.quick.stash(db))
+                            .is_err()
+                    {
+                        if attempt < 2 {
+                            return true;
+                        }
+                        if s.notice.is_empty() {
+                            s.notice = "Mini 草稿暂时无法保存，意外退出可能丢失最近的编辑。".into();
+                            cx.notify();
+                        }
+                    }
+                    s.studio.quick.checkpoint = None;
+                    false
+                });
+                if !matches!(retry, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Both GPUI quit and entity release can run after a normal close. Only
+    /// write if close was bypassed, and only retry a failed fallback write.
+    pub(crate) fn stash_mini_on_teardown(&mut self) {
+        if !self.studio.quitting
+            && !self.studio.quick.saved_on_teardown
+            && let Some(db) = &self.local
+        {
+            self.studio.quick.saved_on_teardown = self.studio.quick.stash(db).is_ok();
+        }
+    }
+
     pub(crate) fn quick_scope(&self, cx: &gpui_kit::App) -> crate::Result<Option<String>> {
         if self.studio.quitting || self.studio.migration.busy() {
             return Err("工作区正在关闭或导入。请稍后再试。".into());
@@ -163,7 +357,7 @@ impl Workspace {
             &draft_taints,
             &crate::store::taints::TaintSet::public(),
         );
-        let research = matches!(plan, crate::Prepared::PublicResearch)
+        let research = matches!(plan, crate::Prepared::PublicResearch(_))
             || (delivery == crate::Delivery::Automatic
                 && matches!(plan, crate::Prepared::Text)
                 && !has_files
@@ -241,7 +435,7 @@ impl Workspace {
                         text_routing_reason,
                         "none",
                     ),
-                    crate::Prepared::PublicResearch => (
+                    crate::Prepared::PublicResearch(_) => (
                         crate::store::diagnostics::DeliveryMode::PublicResearch,
                         crate::store::diagnostics::RoutingReason::PublicResearchEligible,
                         "research_v2",
@@ -303,7 +497,8 @@ impl Workspace {
         chat.thread = turn.thread;
         chat.last_reply = Some(turn.reply);
         chat.ticket = Some(req.ticket);
-        chat.draft.clear();
+        chat.missing.clear();
+        chat.edit_draft(String::new());
         chat.draft_taints = crate::store::taints::TaintSet::public();
         if assigned {
             self.host.quick_projects_changed(db);
@@ -330,6 +525,157 @@ mod tests {
     use super::*;
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
     use serde_json::{Value, json};
+
+    fn private_files(db: &Store) -> Files {
+        Files {
+            parts: Vec::new(),
+            names: vec!["不应恢复的附件.txt".into()],
+            background: "只在内存的附件内容".into(),
+            pictures: vec![],
+            digest: String::new(),
+            limits: db.upload_limits().unwrap(),
+            selection: Uuid::new_v4(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn mini_restore_attachment_reminder_survives_open_and_second_exit(cx: &mut TestAppContext) {
+        let db = Store::memory();
+        let mut original = State::default();
+        original.edit_draft("核对材料".into());
+        original.attach(private_files(&db));
+        original.stash(&db).unwrap();
+        let (_, app) = crate::tests::fixture_with_store(cx, db, false);
+        cx.update(|cx| app.update(cx, open));
+        cx.run_until_parked();
+        let quick = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+        cx.update_window(quick, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("quick-draft-restored").visible());
+            assert!(app.read(cx).studio.quick.files.is_none());
+        })
+        .unwrap();
+        cx.update(|cx| {
+            app.update(cx, |s, cx| {
+                assert!(!s.try_close(cx));
+                assert!(s.studio.edits.quit_prompt);
+                s.studio.edits.quit_prompt = false;
+                s.studio.edits.quit_save = Some(true);
+                assert!(s.try_close(cx), "{}", s.notice);
+                // A late editor release must not overwrite a successful normal exit.
+                s.studio.quick.edit_draft(String::new());
+                s.perform_app_quit_cleanup(cx);
+                let db = s.local.as_ref().unwrap();
+                let mut reopened = State::restore(db);
+                assert_eq!(reopened.draft, "核对材料");
+                assert!(reopened.recovery_hint().unwrap().contains("重新选择附件"));
+                reopened.edit_draft("核对材料一".into());
+                assert_eq!(
+                    reopened.recovery_hint().as_deref(),
+                    Some("请重新选择附件。")
+                );
+                reopened.stash(db).unwrap();
+                let mut edited = State::restore(db);
+                assert!(edited.recovery_hint().unwrap().contains("重新选择附件"));
+                edited.attach(private_files(db));
+                assert!(edited.recovery_hint().is_none());
+                edited.files = None;
+                edited.stash(db).unwrap();
+                assert_eq!(db.quick_draft().unwrap().unwrap().reselect, 0);
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mini_restore_fallback_saves_once_and_choices_clear_only_their_own_reminder(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, app) = crate::tests::fixture(cx, false);
+        cx.update(|cx| {
+            app.update(cx, |s, cx| {
+                let project = || {
+                    Some(Project {
+                        id: "old".into(),
+                        name: "项目".into(),
+                        revision: 7,
+                    })
+                };
+                s.studio.quick.edit_draft("未发送".into());
+                s.studio
+                    .quick
+                    .attach(private_files(s.local.as_ref().unwrap()));
+                s.studio.quick.set_project(project());
+                s.perform_app_quit_cleanup(cx);
+                s.studio.quick.edit_draft(String::new());
+                s.stash_mini_on_teardown();
+                let db = s.local.as_ref().unwrap();
+                let mut recovered = State::restore(db);
+                assert_eq!(recovered.draft, "未发送");
+                assert!(recovered.recovery_hint().unwrap().contains("附件和项目"));
+                recovered.set_project(project());
+                assert_eq!(
+                    recovered.recovery_hint().as_deref(),
+                    Some("请重新选择附件。")
+                );
+                recovered.attach(private_files(db));
+                assert!(recovered.recovery_hint().is_none());
+                let mut other = State::restore(db);
+                other.attach(private_files(db));
+                assert_eq!(other.recovery_hint().as_deref(), Some("请重新选择项目。"));
+                other.edit_draft(String::new());
+                assert!(other.recovery_hint().is_none());
+                other.stash(db).unwrap();
+                assert_eq!(db.quick_draft().unwrap().unwrap().reselect, RESELECT_FILES);
+                other.files = None;
+                other.stash(db).unwrap();
+                assert!(db.quick_draft().unwrap().is_none());
+            })
+        });
+    }
+
+    #[test]
+    fn mini_restore_reopens_only_the_original_tail_and_keeps_the_main_draft() {
+        use crate::store::taints::{TaintClass, TaintSet};
+        let root = crate::store::private_test_dir();
+        let mut db = Store::open(root.path()).unwrap();
+        db.save_draft("主窗独立草稿").unwrap();
+        let (request, turn) = db.begin_quick("", "小窗话题").unwrap();
+        db.delta(request.ticket, "第一条回复");
+        db.finish(request.ticket, Ok(())).unwrap();
+        let mut chat = State::default();
+        chat.resume(turn.thread.clone(), turn.reply.clone());
+        chat.draft = "未发送的追问".into();
+        chat.draft_taints = TaintSet::singleton(TaintClass::PrivateLocal);
+        chat.draft_taints.insert(TaintClass::LoggedInChrome);
+        chat.attach(private_files(&db));
+        chat.stash(&db).unwrap();
+        drop(db);
+
+        let mut db = Store::open(root.path()).unwrap();
+        let restored = State::restore(&db);
+        assert_eq!(restored.draft, chat.draft);
+        assert_eq!(restored.draft_taints, chat.draft_taints);
+        assert_eq!(restored.thread, turn.thread);
+        assert_eq!(restored.last_reply.as_ref(), Some(&turn.reply));
+        assert!(restored.files.is_none() && restored.project.is_none());
+        assert!(restored.recovery_hint().unwrap().contains("重新选择附件"));
+        assert!(restored.ticket.is_none() && restored.token.is_none() && restored.window.is_none());
+        assert!(db.live_tickets().is_empty());
+        assert_eq!(db.draft().unwrap(), "主窗独立草稿");
+
+        let (new, _) = db.begin_quick(&turn.thread, "其他窗口已追问").unwrap();
+        db.delta(new.ticket, "第二条回复");
+        db.finish(new.ticket, Ok(())).unwrap();
+        let mut detached = State::restore(&db);
+        assert!(detached.thread.is_empty() && detached.last_reply.is_none());
+        assert_eq!(detached.draft, chat.draft);
+        assert_eq!(detached.draft_taints, chat.draft_taints);
+        assert!(detached.recovery_hint().unwrap().contains("原对话无法继续"));
+        detached.edit_draft(String::new());
+        detached.stash(&db).unwrap();
+        assert!(db.quick_draft().unwrap().is_none());
+        assert_eq!(db.draft().unwrap(), "主窗独立草稿");
+    }
 
     #[test]
     fn reopen_respects_idle_without_abandoning_a_draft_or_running_turn() {
@@ -401,6 +747,62 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn mini_crash_checkpoint_tracks_edits_and_only_success_consumes_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, app) = crate::tests::fixture(cx, false);
+        cx.update(|cx| app.update(cx, open));
+        cx.run_until_parked();
+        let window = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("overlay-input", cx);
+            w.input("核对", cx);
+            w.input("材料", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(650));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            app.update(cx, |s, _| {
+                let db = s.local.as_mut().unwrap();
+                db.save_draft("主窗口草稿").unwrap();
+                assert_eq!(State::restore(db).draft, "核对材料");
+                assert!(
+                    db.begin_quick_with("no-such-thread", "核对材料", None, None)
+                        .is_err()
+                );
+                assert_eq!(State::restore(db).draft, "核对材料");
+                // A side-panel handoff must never consume the independent Mini row.
+                db.expand_editor_draft("", None, "侧栏草稿", None).unwrap();
+                assert_eq!(State::restore(db).draft, "核对材料");
+                // An edit can arrive between checkpoints. Failure to append
+                // the new turn must roll back consumption of the old row.
+                db.exec_sql_for_test(
+                    "CREATE TEMP TRIGGER reject_mini BEFORE INSERT ON lines
+                     BEGIN SELECT RAISE(ABORT,'write failed'); END;",
+                )
+                .unwrap();
+                assert!(db.begin_quick_with("", "核对材料二", None, None).is_err());
+                assert_eq!(State::restore(db).draft, "核对材料");
+                db.exec_sql_for_test("DROP TRIGGER reject_mini").unwrap();
+                let (run, _) = db.begin_quick_with("", "核对材料二", None, None).unwrap();
+                assert!(db.quick_draft().unwrap().is_none());
+                db.delta(run.ticket, "已核对");
+                db.finish(run.ticket, Ok(())).unwrap();
+                s.studio.quick.stash(db).unwrap();
+                let row = db.expand_quick("", None, "核对材料").unwrap();
+                assert!(db.quick_draft().unwrap().is_none());
+                assert_eq!(db.draft().unwrap(), "主窗口草稿");
+                db.select(row).unwrap();
+                assert_eq!(db.draft().unwrap(), "核对材料");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
     fn stop_and_new_chat_release_only_the_quick_turn(cx: &mut TestAppContext) {
         use std::sync::atomic::Ordering;
         let (_, app) = crate::tests::fixture(cx, false);
@@ -453,7 +855,11 @@ mod tests {
         assert!(!main.cancel.load(Ordering::Acquire));
         assert!(!new.cancel.load(Ordering::Acquire));
         app.read_with(cx, |s, _| {
-            assert_eq!(s.studio.quick.draft, "下一条");
+            assert!(s.studio.quick.draft.is_empty());
+            assert_eq!(
+                s.local.as_ref().unwrap().mini_shelf().unwrap()[0].body,
+                "下一条"
+            );
             assert!(s.studio.quick.thread.is_empty());
             assert_eq!(s.local.as_ref().unwrap().ticket_for(row), Some(new.ticket));
         });
@@ -515,6 +921,9 @@ mod tests {
         cx.update(|cx| {
             app.update(cx, |s, cx| {
                 assert_eq!(s.studio.quick.draft, "快速提问");
+                let db = s.local.as_ref().unwrap();
+                s.studio.quick.stash(db).unwrap();
+                assert_eq!(State::restore(db).draft, "快速提问");
                 open(s, cx);
                 assert_eq!(s.studio.quick.window, Some(window));
             })
@@ -536,6 +945,10 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert!(app.read_with(cx, |s, _| s.busy()));
+        app.read_with(cx, |s, _| {
+            let ticket = s.studio.quick.ticket.unwrap();
+            assert_eq!(s.running_chat_source(ticket), "Mini");
+        });
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.read_with(cx, |s, _| s.busy()) {
             while let Ok(event) = rx.try_recv() {
@@ -556,6 +969,7 @@ mod tests {
             assert_eq!(db.selected, 0);
             assert_eq!(s.input.read(cx).value().as_ref(), "主窗口草稿");
             assert!(s.studio.quick.draft.is_empty());
+            assert!(db.quick_draft().unwrap().is_none());
             assert!(s.panel_owns_input());
             assert!(s.host.server.is_none());
         });

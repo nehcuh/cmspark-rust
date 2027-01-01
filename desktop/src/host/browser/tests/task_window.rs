@@ -2,6 +2,52 @@ use super::*;
 use crate::host::web_intent::{Intent, window_tool};
 
 #[test]
+fn page_read_opt_in_is_one_live_turn_and_one_receiver_only() {
+    use crate::{inference::Provider, store::taints::Receiver};
+    let mut b = fixture();
+    list(&mut b, "web");
+    let reads = PageReads::default();
+    for (session, model, choose, prompt) in [
+        (&reads, "fixture", false, true),
+        (&reads, "fixture", true, true),
+        (&reads, "fixture", false, false),
+        (&PageReads::default(), "fixture", false, true),
+        (&reads, "changed", false, true),
+        (&reads, "fixture", false, true),
+    ] {
+        let (mut frames, rx) = b
+            .dispatch_chat(1, "web", "get_page_text", json!({"tabId":4}), None, None)
+            .unwrap();
+        b.set_pending_receiver_for_test(
+            "web",
+            Receiver::new(Provider::Local, "http://127.0.0.1:1234/v1", model),
+            None,
+            None,
+        );
+        b.mark_inline_review(&mut frames);
+        b.prepare_page_reads(&mut frames, session);
+        let frame = &frames[0].1;
+        assert_eq!(frame["browser_page_read_offer"] == true, prompt);
+        let call = if prompt {
+            let mut approval = approve(frame);
+            approval["allow_task_page_reads"] = json!(choose);
+            reply(&mut b, 1, approval)
+        } else {
+            frame.clone()
+        };
+        assert_eq!(call["type"], "tool.execute");
+        assert_eq!(call["navigation_key"], "d".repeat(64));
+        b.handle(
+            1,
+            &receipt(&call, json!({"text":"ok",
+                    "provenance":{"capture_status":"eligible","frame":"top","scope":{"kind":"document"},
+                        "target":{"tab_id":4,"origin":"https://ex.test","path":"/p","navigation_key":"d".repeat(64)}}})),
+        );
+        assert!(rx.try_recv().unwrap().is_ok());
+    }
+}
+
+#[test]
 fn current_page_hmac_rejects_retargeting_and_never_reaches_the_model() {
     let source = "a".repeat(64);
     let mut intent = Intent::detect("点击当前网页的按钮并读取结果").unwrap();
@@ -72,6 +118,66 @@ fn all_current_page_requests_preserve_the_pin_even_for_media_and_links() {
             .dispatch_chat(1, "web", "list_tabs", json!({}), None, Some(&intent))
             .unwrap();
         assert_eq!(requests[0].1["auto_confirm_eligible"], false);
+    }
+}
+
+#[test]
+fn only_bound_observations_and_explicit_task_launch_offer_inline_approval() {
+    use crate::{inference::Provider, store::taints::Receiver};
+    for (name, allowed) in [
+        ("list_tabs", true),
+        ("scroll", true),
+        ("scroll_to", true),
+        ("task", true),
+        ("open", false),
+    ] {
+        let mut b = fixture();
+        let intent = Intent::desktop(if name == "task" {
+            "在任务窗口打开 https://example.com/"
+        } else {
+            "打开 https://example.com/"
+        });
+        let (mut frames, _rx) = if name == "list_tabs" {
+            b.dispatch_chat(1, "web", "list_tabs", json!({}), None, None)
+                .unwrap()
+        } else if matches!(name, "scroll" | "scroll_to") {
+            list(&mut b, "web");
+            b.dispatch_chat(1, "web", name, json!({"tabId":4,"deltaY":420}), None, None)
+                .unwrap()
+        } else {
+            b.open_requested(1, "web", intent.target.as_ref().unwrap())
+                .unwrap()
+        };
+        let original = frames[0].1.clone();
+        b.mark_inline_review(&mut frames);
+        assert_eq!(original, frames[0].1);
+        b.set_pending_receiver_for_test(
+            "web",
+            Receiver::new(Provider::Local, "http://127.0.0.1:1234/v1", "fixture"),
+            None,
+            None,
+        );
+        let mut altered = frames.clone();
+        altered[0].1["full_preview"] = json!("截断的详情");
+        b.mark_inline_review(&mut altered);
+        assert!(altered[0].1.get("browser_inline_review").is_none());
+        b.mark_inline_review(&mut frames);
+        let prompt = &frames[0].1;
+        assert_eq!(prompt["browser_inline_review"] == true, allowed);
+        assert_eq!(prompt["browser_requested_url"] == true, name == "task");
+        assert_eq!(prompt["nonce_challenge"], original["nonce_challenge"]);
+        assert_eq!(prompt["full_preview"], original["full_preview"]);
+        assert_eq!(prompt["auto_confirm_eligible"], false);
+        if allowed {
+            assert!(
+                prompt["browser_receiver"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fixture")
+            );
+            assert_eq!(prompt["risk_score"], 35);
+        }
+        assert_eq!(b.pending_confirmations(None).len(), 1);
     }
 }
 

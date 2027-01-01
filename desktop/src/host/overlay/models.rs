@@ -12,9 +12,12 @@ pub(super) struct Picker {
 impl Workspace {
     // A page switch cancels editors and approvals in the main window. Do
     // not abandon an in-progress settings form on a compact-window click.
-    pub(super) fn can_leave_main_page(&self, cx: &App) -> bool {
-        self.page != Page::Settings
-            && self.task_models.is_none()
+    pub(in crate::host) fn can_leave_main_page(&self, cx: &App) -> bool {
+        self.page != Page::Settings && self.main_editors_idle(cx)
+    }
+
+    pub(in crate::host) fn main_editors_idle(&self, cx: &App) -> bool {
+        self.task_models.is_none()
             && self.studio.tools.plugin_idle()
             && !self.studio.minutes_setup.editing()
             && !self.review_unsaved(cx)
@@ -25,7 +28,7 @@ impl Workspace {
         self.studio.quick.token == Some(token)
             && !self.studio.quitting
             && !self.studio.migration.busy()
-            && !self.busy()
+            && !self.has_active_model_work()
             && !self.linked()
             && self.local.is_some()
             && self.connection_state.request.is_none()
@@ -130,13 +133,7 @@ impl Overlay {
                         {
                             return Err("请核对模型 ID，勿输入密钥。".into());
                         }
-                        let previous = app.chosen.clone();
-                        app.model
-                            .update(cx, |i, cx| i.set_value(name.clone(), window, cx));
-                        app.update_connection(true, false, window, cx);
-                        if app.chosen != name {
-                            app.model
-                                .update(cx, |i, cx| i.set_value(previous, window, cx));
+                        if !app.switch_chat_model(&name, false, window, cx) {
                             return Err("模型未切换，请在主窗口检查连接。".into());
                         }
                     } else {
@@ -230,7 +227,7 @@ impl Overlay {
             ));
         }
         let generation = token.clone();
-        let action = if app.connection_state.request.is_some() {
+        let action = if app.page != Page::Settings && app.connection_state.request.is_some() {
             "读取中…"
         } else {
             "获取模型"
@@ -242,7 +239,7 @@ impl Overlay {
             .overflow_y_scroll()
             .gap_1()
             .children(
-                app.models
+                app.committed_model_catalog()
                     .iter()
                     .enumerate()
                     .filter(|(_, name)| name.to_lowercase().contains(&filter))
@@ -258,10 +255,9 @@ impl Overlay {
                             .child(div().truncate().min_w_0().child(name.clone()))
                             .disabled(!ready)
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                if s.workspace
-                                    .upgrade()
-                                    .is_some_and(|a| a.read(cx).models.get(idx) == Some(&name))
-                                {
+                                if s.workspace.upgrade().is_some_and(|a| {
+                                    a.read(cx).committed_model_catalog().get(idx) == Some(&name)
+                                }) {
                                     s.pick_model(Some(name.clone()), &token, w, cx);
                                 }
                             }))
@@ -269,6 +265,8 @@ impl Overlay {
             );
         let hint = if !self.error.is_empty() {
             self.error.clone()
+        } else if app.page == Page::Settings {
+            "请先在主窗口保存或取消连接草稿。".to_owned()
         } else if !ready && app.connection_state.request.is_none() {
             "请先完成当前操作，或在主窗口核对模型配置。".into()
         } else {

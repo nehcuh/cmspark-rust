@@ -24,7 +24,7 @@ export interface ScopedRunBusyView {
   scopeKind: FleetScope["kind"]
   scopedWorkers: FleetWorkerLike[]
   stopAll: ReturnType<typeof buildFleetStopAllMessage>
-  /** Scoped worst worker status for fleet classification (holding_tabs > paused > idle). */
+  /** Pause-only fleets yield the band. Mixed fleets still have visible work or reports. */
   worstStatus: "holding_tabs" | "paused" | "idle" | "none"
   /** True when a scoped worker's LLM run is still in flight. */
   llmActive: boolean
@@ -98,14 +98,14 @@ export function useScopedRunBusy(): ScopedRunBusyView {
     const { lockCount, openIntents } = runBusyInput
     const runBusyLabel = runBusy
       ? intentOnly
-        ? `任务板 · ${openIntents} intent`
-        : threadBusy
-          ? `子任务还在跑 · ${workerCount || "…"}`
-          : `子任务还在跑 · ${workerCount || lockCount || openIntents}`
+        ? `还有 ${openIntents} 步待处理`
+        : lockCount
+          ? `占用 ${lockCount} 个标签页`
+          : "有子任务正在执行"
       : null
     const worstStatus = scopedWorkers.some((w) => w.status === "holding_tabs")
       ? "holding_tabs"
-      : scopedWorkers.some((w) => w.status === "paused")
+      : workerCount > 0 && scopedWorkers.every((w) => w.agent_role !== "worker" || w.status === "paused")
         ? "paused"
         : scopedWorkers.length > 0
           ? "idle"

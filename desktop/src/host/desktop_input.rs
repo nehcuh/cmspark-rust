@@ -354,7 +354,9 @@ mod tests {
             let db=s.local.as_mut().unwrap();
             let (request,turn)=db.begin_quick("","已绑定").unwrap();
             db.delta(request.ticket,"记录");
-            db.finish(request.ticket,Ok(())).unwrap();
+            // Only interrupted or failed replies offer the retry action.
+            // Exercise that real path as well as submitting the next draft.
+            db.finish(request.ticket,Err("已停止生成".into())).unwrap();
             db.select(turn.row).unwrap();
             let rev=db.host_config(&json!({"type":"config.get"})).response["config_revision"].clone();
             let create=db.host_config(&json!({"type":"model.center.save","id":"model-center-1","config_revision":rev,
@@ -366,10 +368,12 @@ mod tests {
             s.chosen="other".into();
             for retry in [false,true]{
                 s.submit(retry,w,cx);
-                assert!(s.notice.contains("bound-local"),"{}",s.notice);
+                assert!(s.notice.contains("bound-local"),"retry={retry}: {}",s.notice);
                 let db=s.local.as_ref().unwrap();
                 assert!(db.ticket_for(turn.row).is_none());
                 assert_eq!(db.lines.len(),2);
+                assert_eq!(db.lines[1].body,"记录");
+                assert!(!db.lines[1].state.is_empty());
                 assert_eq!(s.input.read(cx).value().as_str(),"保留这份内容");
             }
             s.local.as_ref().unwrap().host_update(turn.row,&json!({"updates":{"config_override":{},"tool_whitelist":["list_tabs"]}})).unwrap();

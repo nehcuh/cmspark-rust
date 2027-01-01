@@ -39,7 +39,7 @@ impl Workspace {
         };
         let hint = if let Some(p) = &state.prepared {
             format!(
-                "{title} · 会前资料待带入。请在目标转写的「纪要设置」中选择。共 {} 份附件，{} 字笔记。",
+                "{title} · 会前资料临时保留到退出。在目标转写的「纪要设置」中预览并带入。共 {} 份附件，{} 字笔记。",
                 p.selected.len(),
                 p.reference.chars().count()
             )
@@ -119,7 +119,11 @@ impl Workspace {
                     .gap_2()
                     .child(
                         Textarea::new(&e.reference)
-                            .aria_label("本场参考笔记")
+                            .aria_label(if id.is_some() {
+                                "本场参考笔记"
+                            } else {
+                                "临时会前笔记"
+                            })
                             .disabled(blocked),
                     )
                     .child(muted(
@@ -129,13 +133,44 @@ impl Workspace {
                 Tab::Skill | Tab::Knowledge => self.minutes_material_picker(e, blocked, cx),
             };
         let detail = match id {
-            None => "只将模板设为通用。会前笔记和附件暂存在内存中，退出后清空。".to_string(),
+            None => {
+                "模板保存在本机。会前笔记和附件仅临时保留，退出即清空。两项分别保存。".to_string()
+            }
             Some(id) => {
                 format!("只用于转写 #{id}。保存后在本机保留模板和资料副本，生成前会再次确认。")
             }
         };
         let mut body = v_flex().gap_3().child(muted(detail, cx));
-        if id.is_some() && state.prepared.is_some() && !e.applied {
+        if id.is_some()
+            && let Some(p) = &state.prepared
+            && !e.applied
+        {
+            let mut lines = vec![format!(
+                "待带入 · {} 字笔记 · {} 份附件（退出即清空）",
+                p.reference.chars().count(),
+                p.selected.len()
+            )];
+            if !p.reference.is_empty() {
+                lines.push(p.reference.clone());
+            }
+            for item in &p.selected {
+                lines.push(format!(
+                    "{} · {}",
+                    item["name"].as_str().unwrap_or_default(),
+                    item["text"].as_str().unwrap_or_default()
+                ));
+            }
+            body = body.child(
+                div()
+                    .id("minutes-prepared-preview")
+                    .max_h(px(104.))
+                    .overflow_y_scroll()
+                    .rounded(px(8.))
+                    .p_2()
+                    .bg(cx.theme().muted)
+                    .text_size(px(13.))
+                    .child(lines.join("\n")),
+            );
             body = body.child(
                 h_flex()
                     .gap_2()
@@ -147,8 +182,13 @@ impl Workspace {
                             .disabled(blocked)
                             .on_click(cx.listener(|s, _, w, cx| s.apply_prepared(w, cx))),
                     )
-                    .child(muted("合并参考笔记和附件，保留当前模板。", cx)),
+                    .child(muted("合并到本场编辑区，保存后才归入本场。", cx)),
             );
+        } else if e.applied {
+            body = body.child(muted(
+                "会前资料已带入编辑区。取消可保留临时资料，保存后仅归入本场。",
+                cx,
+            ));
         }
         let can_run = id.is_some()
             && !self.studio.runtime.busy(Service::Meeting)
@@ -156,77 +196,90 @@ impl Workspace {
             && self
                 .task_target(crate::store::host_config::ModelTask::Minutes)
                 .is_ok();
-        body =
-            body.child(tabs)
-                .child(panel)
-                .when(!e.error.is_empty(), |v| {
-                    v.child(
-                        div()
-                            .text_size(px(13.))
-                            .p_2()
-                            .rounded(px(8.))
-                            .bg(cx.theme().accent)
-                            .child(e.error.clone()),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .when(id.is_some_and(|key| state.has_snapshot(key)), |v| {
-                            v.child(
-                                Button::new("minutes-reset")
-                                    .small()
-                                    .ghost()
-                                    .disabled(blocked)
-                                    .label(if e.reset {
-                                        "确认清空本场资料并恢复通用模板"
-                                    } else {
-                                        "恢复通用设置"
-                                    })
-                                    .on_click(cx.listener(|s, _, w, cx| {
-                                        s.save_minutes_setup(true, false, w, cx)
-                                    })),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("minutes-cancel")
+        body = body
+            .child(tabs)
+            .child(panel)
+            .when(!e.error.is_empty(), |v| {
+                v.child(
+                    div()
+                        .text_size(px(13.))
+                        .p_2()
+                        .rounded(px(8.))
+                        .bg(cx.theme().accent)
+                        .child(e.error.clone()),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(id.is_some_and(|key| state.has_snapshot(key)), |v| {
+                        v.child(
+                            Button::new("minutes-reset")
                                 .small()
                                 .ghost()
-                                .label("取消")
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.studio.minutes_setup.editor = None;
-                                    cx.notify()
-                                })),
-                        )
-                        .child(
-                            Button::new("minutes-save")
-                                .small()
                                 .disabled(blocked)
-                                .when(!can_run, |v| v.primary())
-                                .label(if id.is_some() {
-                                    "保存本场"
+                                .label(if e.reset {
+                                    "确认清空本场资料并恢复通用模板"
                                 } else {
-                                    "保存模板与会前准备"
+                                    "恢复通用设置"
                                 })
                                 .on_click(cx.listener(|s, _, w, cx| {
-                                    s.save_minutes_setup(false, false, w, cx)
+                                    s.save_minutes_setup(true, false, w, cx)
                                 })),
                         )
-                        .when(can_run, |v| {
-                            v.child(
-                                Button::new("minutes-save-run")
-                                    .small()
-                                    .primary()
-                                    .disabled(blocked)
-                                    .label("保存并生成…")
-                                    .on_click(cx.listener(|s, _, w, cx| {
-                                        s.save_minutes_setup(false, true, w, cx)
-                                    })),
-                            )
-                        }),
-                );
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("minutes-cancel")
+                            .small()
+                            .ghost()
+                            .label("取消")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.studio.minutes_setup.editor = None;
+                                cx.notify()
+                            })),
+                    )
+                    .when(id.is_none(), |v| {
+                        v.child(
+                            Button::new("minutes-keep")
+                                .small()
+                                .disabled(blocked)
+                                .label("临时保留到退出")
+                                .on_click(cx.listener(|s, _, _, cx| s.save_preparation(true, cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("minutes-save")
+                            .small()
+                            .disabled(blocked)
+                            .when(!can_run, |v| v.primary())
+                            .label(if id.is_some() {
+                                "保存至本场会议"
+                            } else {
+                                "保存模板"
+                            })
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if id.is_none() {
+                                    s.save_preparation(false, cx)
+                                } else {
+                                    s.save_minutes_setup(false, false, w, cx)
+                                }
+                            })),
+                    )
+                    .when(can_run, |v| {
+                        v.child(
+                            Button::new("minutes-save-run")
+                                .small()
+                                .primary()
+                                .disabled(blocked)
+                                .label("保存本场并生成…")
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.save_minutes_setup(false, true, w, cx)
+                                })),
+                        )
+                    }),
+            );
         Some(if id.is_some() {
             box_view(cx).child(body)
         } else {

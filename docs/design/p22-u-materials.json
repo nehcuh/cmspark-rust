@@ -1,0 +1,143 @@
+[
+  {
+    "id": "U1",
+    "goal": "下周要换一批机器。请把维护同事的问题分别写成可以直接转发的短答，保留操作细节和适用范围。",
+    "docs": [
+      {
+        "title": "Windows 独立包升级",
+        "question": "我用解压包给当前用户装了新版，现在要退回上一版。安装命令里的哪个参数该换成什么？程序和数据库各会回到什么状态？",
+        "text": "2. 备份独立工作区并退出原生版。Linux 数据位于 `$XDG_DATA_HOME/cmspark-native` 或 `~/.local/share/cmspark-native`，Windows 优先使用 `%LOCALAPPDATA%\\CMspark Native`。在解压目录执行下列命令，安装到当前用户，升级时也使用同一命令。\n\n| 系统 | 命令 | 安装位置 |\n| --- | --- | --- |\n| Linux 终端 | `chmod +x ./cmspark-native && ./cmspark-native --install-user` | 数据目录旁的 `cmspark-native-app`，同时添加应用菜单入口 |\n| Windows PowerShell | `(Start-Process -Wait -PassThru -FilePath '.\\CMsparkNative.exe' -ArgumentList '--install-user').ExitCode` | `%LOCALAPPDATA%\\Programs\\CMspark Native`，同时添加开始菜单快捷方式 |\n\n手动保存更新包时，Linux 需要支持用户扩展属性的目录。Windows 使用系统附件服务验证下载并检查来源标记。如未能标记来源，系统不会发布下载文件。\n\n退出码为 0 表示成功。升级会保留上一份程序。需要回退时，在解压包中将 `--install-user` 换成 `--rollback-user`。回退只替换程序，数据库仍保留当前状态。换成 `--uninstall-user` 可清除应用、程序备份、安装记录和菜单入口，保留数据、无关文件和用于防止并发安装的空锁文件。安装器不会强停应用或接管旧版服务。遇到菜单冲突、文件已改动或占用，请先确认原因。",
+        "claim": ""
+      },
+      {
+        "title": "chrome-extension 维护说明",
+        "question": "小猫图标改好了。只跑一遍普通扩展构建够吗？告诉我该在哪个目录执行什么命令，交给发布同事的改动要包含哪些图标产物。",
+        "text": "## 独立任务窗口\n\n使用同版本桌面端和本机模型，直接输入「打开 https://example.com/，读取正文」。勾选「本次在独立任务窗口打开」，再确认访问范围。任务窗口会共享登录和站点状态。确认台仍需用户核对，切入任务窗口或点「停止并接手」可停止后续操作。需要本人操作的页面请手动完成。详情见[任务窗口与权限](../desktop/README.md#使用独立任务窗口)。\n\n## 从源码构建\n\n在本目录中运行以下命令。\n\n```sh\nnvm use\nnpm ci\nnpm test\nnpm run build\n```\n\n本地加载时选择 `build/chrome-mv3-prod`。构建会生成图标、打包 Manifest V3 客户端，并写入音频编码器的许可与对应源码说明。随发行版分发时，请保留构建目录中的 `licenses/` 和音频处理脚本。\n\n桌面端和扩展共用 [Mini 小猫](../desktop/assets/mini.svg)。更换图标时在本目录运行 `npm run icons`，将生成的扩展 PNG、桌面 PNG、macOS 图标集和 Windows ICO 一并提交。普通扩展构建只刷新扩展资源，桌面端可以独立构建。\n\n## 验证范围\n\n`npm test` 检查界面规范，编译测试并运行本地用例，覆盖配对、断开与重连、浏览器操作、会议、任务和授权回执。测试使用合成消息及本目录内的协议样本，未操作已登录的浏览器。桌面端与真实 Chrome 的联调需另行验证。\n\n共享消息定义、会议音频工作线程和测试样本来自拆分时的源码快照 `bb8e53182539aadbfbbe6774f5de29aa51279875`。构建和测试均在本目录内完成。",
+        "claim": ""
+      },
+      {
+        "title": "Mac 视觉定位服务",
+        "question": "在 Mac 上，oMLX 0.8.5 已经列出了这个 Dexter 模型，能据此告诉同事可以推理了吗？请用那次合成图请求的具体结果解释。",
+        "text": "# 用已有的 Dexter MXFP8 权重提供本机视觉定位\n\n这是独立运行的示例，适用于 Apple Silicon Mac。CMspark 只连接你选定的本机服务，不会安装或启动本示例。已有其他兼容服务时可以直接配置。\n\n**复用的是磁盘上的权重。** 本机 oMLX 0.8.5 将 `Dexter-1-0.8B-MXFP8` 列为 `llm`，用一张合成图向它的对话接口发出请求，实际返回 HTTP 409，模型加载器未找到权重。这个版本的 Dexter 是预测鼠标动作的视觉策略，使用独立的动作头。仅能在模型列表里看到它，不能证明服务能推理。\n\n桥接程序按固定版本校验 [OsaurusAI 的 11 个数据文件](https://huggingface.co/OsaurusAI/Dexter-1-0.8B-MXFP8/tree/5fc06cd0a8b463a02b5b20e84f9e911200102f69)，在内存中将 237 组 MXFP8 权重还原为 BF16，再交给 [Steelman 的官方推理代码](https://github.com/Steelman-Labs/dexter/tree/959f53a545d23359ad28ee374ba9b7fcd1718692)。因此会额外占用统一内存。它不修改 oMLX 配置、覆盖模型或保存转换后的权重，不需要 oMLX 的 API 密钥。\n\n## 使用\n\n需要 Git、[uv](https://docs.astral.sh/uv/) 和已经下载的上述权重。下面的命令从本仓库根目录运行。\n\n1. 创建独立环境。这一步会联网获取固定版本的 Python、官方推理代码和锁定依赖，`--runtime-only` 跳过模型下载。安装目录必须是新的绝对路径。",
+        "claim": ""
+      }
+    ],
+    "sources": [
+      {
+        "path": "desktop/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 534,
+        "end_line": 543,
+        "sha256": "d9c463ffc20940cd7f951ab029863a58d3f2a93bcbb73596a7a98c820a798199"
+      },
+      {
+        "path": "chrome-extension/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 45,
+        "end_line": 68,
+        "sha256": "8ec86b81d5d79a03e179a7abce4d8c7d89026fd7054722bbf8c67eb81b0ad085"
+      },
+      {
+        "path": "verification/dexter/BRIDGE.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 1,
+        "end_line": 13,
+        "sha256": "842fd86e58d9b85609d5b2375ce0c75810ef1ff08da454561d9c146dbec8e444"
+      }
+    ]
+  },
+  {
+    "id": "U2",
+    "goal": "给发布评审准备三份答复。说明相关记录能支持到哪一步，保留复核所需的细节。",
+    "docs": [
+      {
+        "title": "租约版本比较实验",
+        "question": "我接手做离线核对，只跑带 --check-receipts 的脚本。它实际查了哪些东西？这对证明本身和回执来源分别说明了什么？",
+        "text": "# 租约版本比较的 Anneal 实验\n\n该实验随 [会话输入权](../lease/README.md) 一起保留。生产构建无需安装 Anneal。\n\n[请求](request.json)直接把 [revision.rs](../lease/src/revision.rs) 当作独立的 Rust 库编译，仅选择 `matches_revision`。它由 [Registry::claim](../lease/src/lib.rs) 调用。[规约](Spec.lean)要求对任意两个合法的 `u64`，程序正常终止，返回值恰好是两个自然数值是否相等。Anneal 用 128 位载体表示标量，所以两个截断前提只限定输入宽度，覆盖零、最大值和任意不相等的值。[证明](Proof.lean)检查捕获的 MIR 指令、所有合法实参的执行安全性以及返回值。\n\n这项结论只覆盖所选函数在指定 MIR 模型中的语义。它没有证明调用方一定执行比较、旧请求不写状态、递增不溢出、浮窗互斥、线程调度或发布二进制的行为。调用方的状态变化由[注册表单元测试](../lease/src/lib.rs)另行检查。\n\n## 离线核对\n\n在仓库根目录执行以下命令。第一条用 Bash、`jq` 和 `shasum` 核对两份存档回执、正例 Rust 与 Lean 源摘要和负例诊断。它不会重跑证明，也无法独立验证回执来源。第二条运行当前工作区中的注册表测试。\n\n```sh\nbash verification/check.sh --check-receipts\ncargo test --locked -p cmspark-lease\n```",
+        "claim": "这次证明覆盖了发布二进制中旧请求不会写入状态的行为。"
+      },
+      {
+        "title": "macOS 语音联调",
+        "question": "测试同事要给 macOS 的基础转写联调准备合成 WAV。请写清交付的采样率、声道、位深和时长要求。",
+        "text": "## 可选的完整场景\n\n- 在 `chrome-extension` 目录运行 `npm run build`，再设置 `CMSPARK_TEST_CHROME` 为 Chrome for Testing 的可执行文件绝对路径。测试使用临时浏览器资料，默认加载 `chrome-extension/build/chrome-mv3-prod`。可用 `CMSPARK_TEST_EXTENSION` 指向另一份测试构建。\n- macOS 可同时设置 `CMSPARK_SYNTHETIC_WAV` 和 `CMSPARK_TEST_WHISPER_GGML`，分别指向 16 kHz 单声道 16 位、时长不足 10 秒的合成 WAV 和测试用 Whisper 权重。另设 `CMSPARK_SYNTHETIC_WEBM` 验证视频流程，音视频轨需要对齐。设置 `CMSPARK_TEST_SPEAKER_ONNX`、`CMSPARK_GROUP_SMOKE=1`、`CMSPARK_GROUP_NEURAL=1` 和另一种合成语音 `CMSPARK_SYNTHETIC_WAV_SECOND`，可核对两组声音、手工改名和重复回执。仅使用合成测试素材。\n\n### 外部助手验收\n\n先按上文准备 Chrome for Testing、生产扩展和依赖，在仓库根目录执行下列命令。测试会使用临时桌面资料、真实 stdio 进程和隔离浏览器，检查只读与逐次交互的工具清单、认领单页、取消、导航及撤销。",
+        "claim": "这轮 macOS 联调已经跑通了两组声音的区分、手工改名和重复回执检查。"
+      },
+      {
+        "title": "3.0.0 浏览器任务演示",
+        "question": "按这版发布说明，演示时我想先看浏览器任务的过程和隔离页面，再视情况亲自操作。在哪儿能看到什么，又从哪里接手？",
+        "text": "## CMspark Native 3.0.0\n\n### 独立桌面 AI 助手：开箱即用，告别未授权误报\n\nCMspark Native 3.0.0 完成底层架构重构，定位为独立的模型无关 Rust 桌面 AI 助手，同时支持后台隔离无头浏览器与安全 Chrome 扩展协同：\n\n- **直接对话与公网研究**：配置任意本机或远程模型即可流畅聊天；按需开启公开研究（支持多搜索引擎与严格来源防伪校验），所有对外披露严格按接收方指纹与数据污点隔离，根除普通对话误触发工具授权拦截的问题。\n- **后台隔离无头 Chrome（`--headless=new`）**：桌面端可直接按需拉起临时隔离 Profile 的后台无头浏览器完成公开网页阅读与操作，内置 Anti-SSRF / DNS / 代理持续核验、进程树防孤儿清理以及同目标人工接管与恢复。\n- **安全 Chrome 扩展协同（v2 能力协商）**：向下兼容 v1 鉴权帧，统一由 `TaskCoordinator` 编排本机对话、隔离无头浏览与已登录 Chrome 标签页任务；所有写操作均经过统一接收方审批卡片确认，遇到未确认状态（`OutcomeUnknown`）严格失败关闭且禁止自动重放。\n\n### 全新 Calm-Precision 界面与证据抽屉\n\n- **精简导航与统一能力中心**：左侧栏收口为「对话 / 会议（可隐藏）/ 能力」，旧版独立手动浏览器表单页正式退役，单页分享与扩展配对统一归口至「设置 → 浏览器扩展」。\n- **内联证据抽屉与按需只读预览**：浏览器任务自动展示步骤时间线、来源与可验证结果；支持按需开启隔离页面只读预览，以及在抽屉内直接进行人工接管交互。\n- **Mini 悬浮快聊同步**：主窗口与 Mini 快速对话共享模型、模式与统一内联审批卡片，并严格隔离各窗口的停止与会话归属权；支持 WCAG AA 双主题高对比度与完整键盘焦点导航。",
+        "claim": "按这版说明，扩展写操作的结果未确认时，程序不得自动重放该操作。"
+      }
+    ],
+    "sources": [
+      {
+        "path": "verification/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 1,
+        "end_line": 16,
+        "sha256": "39981d2dc8b4608d48c90fb7ec62251b24219bb5b91bbcbbabd03d0b868800c1"
+      },
+      {
+        "path": "desktop/tests/integration/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 19,
+        "end_line": 26,
+        "sha256": "740a447bc31c9b7ceaa8d129f922d54bc08b585afb002a68d6ae8bc086b92548"
+      },
+      {
+        "path": "RELEASE.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 1,
+        "end_line": 15,
+        "sha256": "914ba9cd8845b1f86b30cb19131e903b2fe484d6df05f202dd52455f31c13bd1"
+      }
+    ]
+  },
+  {
+    "id": "U3",
+    "goal": "把下面三张支持工单分别回复给提问人。请说明具体限制，别让人把其他功能的规则用在自己这里。",
+    "docs": [
+      {
+        "title": "外部助手单页共享",
+        "question": "我让一个外部助手看当前页面，一次最多能共享多久、发多少次浏览器请求？我切换标签后还想继续，要怎么做？",
+        "text": "| 登记范围 | 可请求的工具 |\n| --- | --- |\n| 只读 | `cmspark__list_tabs`、`cmspark__get_page_text`、`cmspark__wait_for` |\n| 逐次交互 | 另可申请 `cmspark__click`、`cmspark__type`、`cmspark__navigate` |\n\n每次只允许一个助手进程共享一个页面，最长 2 分钟，最多 32 次浏览器请求。切页、关闭、文档变动或连接中断后需要重新选页。助手异常退出时，闲置共享会在最后一次存活确认约 7 秒后释放。正文最多 24 KiB，敏感内容可能无法全部识别。交互先在本机核对唯一可见控件，再单独确认动作。导航只支持同站同源且无参数的链接。点击或填写可能产生真实结果。网页巡航和桌面权限不会转授给其他助手。\n\n- **没有工具**　检查桌面是否运行、登记是否有效，是否只打开一个已配对的 Chrome 侧栏。点「检查连接」查看本机状态。带同一专用环境变量的客户端可把启动参数 `mcp-serve` 临时换成 `mcp-check` 诊断，避免在命令行直接填写密钥。\n- **暂停和撤销**　「停止共享」结束本次任务。「暂停全部」跨重启生效。「撤销登记」只撤回该助手，请再手动删除客户端中的旧配置。已发出的操作无法撤回。若提示结果未确认，请先查看网页，以免重复提交。\n- **应用位置变化**　配置内的程序路径需要指向当前独立版。更新时建议保留原安装路径。移动应用后请检查命令，必要时撤销并重新登记。",
+        "claim": "点过「暂停全部」后，重新启动应用也会保持暂停。"
+      },
+      {
+        "title": "本机工具连接",
+        "question": "我想让可信的 MCP 或 ACP 连接一直用同一个进程。默认怎么处理？选择保留后还需要逐次同意吗？什么时限会让它关闭？",
+        "text": "| 能力 → 工具与资料 → 程序与工具 | 选择可信可执行文件及工作目录。手动配置可填写 JSON 字符串数组，已安装的 npm 包也可使用[参数表单](#配置已安装的-npm-包)。查看准确的启动内容后批准一次，90 秒失效。最长等待 3 分钟，标准输出上限 1 MiB，仅保留在内存中 | 子进程以当前用户权限运行，可以访问网络和目录外文件。停止会终止当前进程组，无法撤销已完成的外部操作。请勿输入凭据。加入草稿或复制后会额外留存 |\n| MCP 与 ACP | 默认每次新建 stdio 会话。可为可信连接保留同一进程，仍按操作逐次批准。闲置 5 分钟或累计 30 分钟后关闭。MCP 支持列目录、指定工具调用、读取文本资源和提示词。只接受支持的参数结构。ACP 支持在同一会话追加文字任务 | 不授予反向终端、文件或权限请求。工具程序本身须可信。MCP 与 ACP 使用临时 HOME 和临时目录，子进程不会继承终端的密钥或服务登录环境。需要用户配置的服务可能无法启动。可将受信连接保存在桌面并选择是否与扩展分享。共享连接仍需审批，未开放多智能体复用子进程 |\n| macOS 交互终端 | 在本机选择工作目录并单独确认，键盘焦点在终端时才能输入 | 临时 HOME，不继承用户密钥。切换对话或离开页面会清理终端，闲置 15 分钟或两小时后关闭。终端仍以当前用户权限运行 |",
+        "claim": "我把受信连接分享给扩展后，多个智能体就能复用同一个子进程。"
+      },
+      {
+        "title": "输入缓存统计",
+        "question": "设置里有几轮没报用量，还有异常值。显示的命中率按什么口径算？今晚退出应用，明天重开能不能接着累计？",
+        "text": "## 输入缓存与完成提示\n\n独立版在「设置 → 输入缓存」显示当前连接已保存回复的读数。服务主动返回的用量会自动统计。本机及 OpenAI 兼容协议可选择「开启用量请求」，后续流式调用会附带 `stream_options.include_usage`。开关默认关闭并立即保存。服务不支持时请关闭，客户端不会自动重发。读取 [oMLX 的用量结构](https://github.com/jundot/omlx/blob/main/omlx/server.py) 和兼容的 `prompt_cache_hit_tokens` 字段。命中率按有报告的输入 token 加权，未报告和异常值单独计数。更换模型、服务地址、密钥或退出后统计重置。已取消、未保存或过期回复不计入。该视图不能作为账单。\n\n对话结束后可以查看轮次上限、回复截断和缺少确认等提示。提示不写回历史，也不会触发自动重试。工作清单可在「能力 → 任务与交付」中核对。\n\n## 其他平台\n\nLinux 和 Windows 使用同一个 Rust 独立后台。快捷键中的 ⌘ 换成 Ctrl。两端支持对话与历史、模型连接、手动版本查询、Chrome 单页授权、后台任务、旧档预检与导入、本机目录选择、外部程序和 MCP/ACP。旧版 Chrome 的单轨 Opus WebM 由 Rust 解码，和 WAV 一样可用本机 Whisper 离线转写。配对扩展可以在逐项授权后提供会议音频、转写和录屏。Linux 和 Windows 已接入麦克风录音和选段回听，使用前需确认设备与权限。交互式终端的完整功能仍限 macOS。",
+        "claim": "这批没报用量的轮次都用了不支持用量请求的服务。"
+      }
+    ],
+    "sources": [
+      {
+        "path": "desktop/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 208,
+        "end_line": 217,
+        "sha256": "155cd888a02b885801deeb9ddfd424ae55b70d0b967e83d4d10de18eefff3833"
+      },
+      {
+        "path": "desktop/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 492,
+        "end_line": 494,
+        "sha256": "c7c3e7ca6f62b1b19b1dd7093174fd028a9308c1d00893adb8b82d6ef44099b9"
+      },
+      {
+        "path": "desktop/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 500,
+        "end_line": 508,
+        "sha256": "f8bb08cf7b8870a5f8f2794a391247fb7c503842cbec0de82f909eb8bebf48c0"
+      }
+    ]
+  }
+]

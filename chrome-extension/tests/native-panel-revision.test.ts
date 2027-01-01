@@ -17,7 +17,7 @@ test("native hotkey snapshot wins over late storage and stale config", () => {
 })
 
 test("late followup does not replace current selection after A-B-A or another panel snapshot", () => {
-  const state: AgentState = { ...initialState, activeThreadId: "A", activeThreadSelectionRevision: 5 }
+  const state: AgentState = { ...initialState, connectionState: "connected", activeThreadId: "A", activeThreadSelectionRevision: 5 }
   const base: FleetSnapshot = { workers: [], worker_count: 0, locks: [], lock_count: 0, worst_status: "none", orchestrator_runs: [] }
   const reply = (thread_id: string, selection_revision: number) => ({
     ...base, native_followup: { thread_id, selection_revision, view: null }

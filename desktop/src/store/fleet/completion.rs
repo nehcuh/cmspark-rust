@@ -9,7 +9,13 @@ impl Store {
             return Err("BOARD_LIMIT".into());
         }
         let mut data = board.clone();
-        data["intents"] = json!([]); // Projected from the one plan on read.
+        if data["status"] == "open" {
+            data["intents"] = json!([]);
+            if let Some(object) = data.as_object_mut() {
+                object.remove("material_check");
+                object.remove("run_id");
+            }
+        }
         let tx = self.savepoint("store_board")?;
         let preexisted: bool = tx
             .query_row(
@@ -36,7 +42,7 @@ impl Store {
 
     // A personal board may start with just a hint. Its server-assigned
     // hint UUID binds confirmations without creating a synthetic worker.
-    fn board_run(&self, owner: i64, board: &Value) -> Result<Value> {
+    pub(super) fn board_run(&self, owner: i64, board: &Value) -> Result<Value> {
         let row = self.host_row(owner)?;
         if row["agent_role"] == "orchestrator" && row["orchestrator_run_id"].is_string() {
             return Ok(row["orchestrator_run_id"].clone());
@@ -77,6 +83,17 @@ impl Store {
         board["abandoned_by"] = self.provenance(owner, "board.stop", &now)?;
         board["abandoned_at"] = json!(now);
         board["updated_at"] = json!(now);
+        for intent in board["intents"].as_array_mut().ok_or("INVALID_BOARD")? {
+            if intent["status"] != "done" {
+                intent["status"] = json!("abandoned");
+                intent["runtime_status"] = json!("abandoned");
+                intent["next_action"] = json!("none");
+                intent["claimed_by_worker_id"] = Value::Null;
+                intent["heartbeat_at"] = Value::Null;
+                intent["claim_expires_at"] = Value::Null;
+                intent["renewal_required"] = json!(false);
+            }
+        }
         self.store_board(owner, &board)?;
         let after = self.board(owner)?;
         tx.commit()?;
@@ -103,6 +120,30 @@ impl Store {
         let version = self.board_revision(owner, &board);
         let mut review = json!({"goal":board["goal"],"version":version});
         if close {
+            if let Some(check) = board.get("material_check") {
+                match check["status"].as_str() {
+                    Some("materials_complete") if params["empty_complete"] != true => (),
+                    Some("stale_input") => {
+                        return Err("原件或选择已变化，请重新确认核对范围。".into());
+                    }
+                    Some("conflict") => {
+                        return Err("同一验收项同时有通过和失败记录，请先核对冲突。".into());
+                    }
+                    Some("version_mismatch") => {
+                        return Err("测试版本与目标版本不符，不能结项。".into());
+                    }
+                    _ => return Err("请先补齐目标版本的测试依据，不能空白结项。".into()),
+                }
+                if params.get("goal_summary").is_some()
+                    || params
+                        .get("residual_risks")
+                        .is_some_and(|v| v.as_array().is_none_or(|list| !list.is_empty()))
+                {
+                    return Err("材料核对结项只采用原件逐项比对结果。请移除自拟总结和风险结论，使用空参数申请结项。".into());
+                }
+                review["material_check"] = check.clone();
+                self.label_coverage_sources(&mut review["material_check"])?;
+            }
             review["delegated_goals"] = board["delegated_goals"].clone();
             if board["goal"].as_str().is_none_or(|s| s.trim().is_empty()) {
                 let supplied = params["goal_summary"]
@@ -121,6 +162,10 @@ impl Store {
             {
                 return Err("BOARD_PENDING".into());
             }
+            // Called once for the preview and again inside complete_board's
+            // transaction. Even an explicit empty completion cannot reuse a
+            // changed source or a superseded summary.
+            self.check_completion_reports(owner)?;
             if params
                 .get("empty_complete")
                 .is_some_and(|v| !v.is_boolean())
@@ -144,7 +189,9 @@ impl Store {
                     return Err("BOARD_EMPTY_COMPLETE_REASON".into());
                 }
             } else {
-                if ids.is_empty() || params.get("empty_complete_reason").is_some() {
+                if (ids.is_empty() && review.get("material_check").is_none())
+                    || params.get("empty_complete_reason").is_some()
+                {
                     return Err("BOARD_SUPPORTING_FACTS_REQUIRED".into());
                 }
                 let mut claims = serde_json::Map::new();
@@ -215,6 +262,13 @@ impl Store {
         board["updated_at"] = json!(now);
         board["completion"] = json!({"supporting_fact_ids":args["supporting_fact_ids"],"residual_risks":args["residual_risks"],
             "goal_summary":args["goal_summary"],"empty_complete":args["empty_complete"]==true,"empty_complete_reason":args["empty_complete_reason"]});
+        if let Some(check) = board.get("material_check") {
+            let target = check["target"].as_str().ok_or("BOARD_CHANGED")?;
+            let count = check["covered"].as_array().ok_or("BOARD_CHANGED")?.len();
+            board["completion"]["goal_summary"] = json!(format!(
+                "目标 {target} 的 {count} 项验收均有通过记录。发布仍需人工决定。"
+            ));
+        }
         self.store_board(owner, &board)?;
         tx.commit()?;
         Ok(json!({"status":"completed","completed_at":now,"completion":board["completion"]}))

@@ -30,6 +30,7 @@ macro_rules! desktop_approval {
     }};
 }
 mod activity;
+mod approvals;
 #[cfg(target_os = "macos")]
 pub(crate) mod apps;
 mod attachment;
@@ -43,6 +44,7 @@ mod desktop_input;
 pub(crate) mod desktop_web;
 pub(crate) mod env;
 mod fleet;
+pub(crate) use fleet::material_notice;
 pub(crate) mod handoff;
 mod history;
 #[cfg(windows)]
@@ -60,9 +62,11 @@ mod meetings;
 pub(crate) mod mini;
 pub(crate) mod outbound;
 mod overlay;
+pub(crate) use overlay::prepare_local_files;
 mod plugins;
 mod probe;
 mod progress;
+mod public_receipt;
 mod resume;
 mod routes;
 #[cfg(test)]
@@ -380,6 +384,17 @@ pub(crate) struct RecheckDisclosureRequest {
     receiver: store::taints::Receiver,
     local_disclosure_approved: bool,
     reply: async_channel::Sender<Result<()>>,
+}
+
+impl Host {
+    pub(crate) fn generation_origin(
+        &self,
+        ticket: u64,
+    ) -> Option<(store::diagnostics::EntrySurface, bool)> {
+        self.live
+            .get(&ticket)
+            .map(|run| (run.entry_surface, run.worker.is_some()))
+    }
 }
 
 #[cfg(test)]
@@ -899,10 +914,18 @@ fn is_chrome_source_tool(name: &str) -> bool {
             .any(|t| t["function"]["name"] == name)
 }
 
+// Match the visible switch names. Never ask for every category just to retry.
+const TOOL_GRANT_GUIDANCE: &str = "当前模型接收方尚未授权所需工具的外发类别。请到「设置 → 浏览器扩展」核对模型和地址。分派任务或读取本机资料需「本机文件外发」，读取 Chrome 当前页请核对「标签元数据外发」和「已登录 Chrome 外发」。只开启本次需要且你愿意授权的类别，再回原对话重新发送。";
+
 pub(in crate::host) fn tool_required_categories(
     name: &str,
 ) -> &'static [store::taints::DataCategory] {
-    if name == "list_tabs" {
+    // This proposal only returns a fixed receipt. It does not read sources,
+    // claim work or grant access. Keep the fleet artifact / thread checks
+    // below, including their original disclosures on existing boards.
+    if name == "fleet_suggest_propose" {
+        &[]
+    } else if name == "list_tabs" {
         &[store::taints::DataCategory::TabMetadataDisclosure]
     } else if matches!(name, "screenshot" | "analyze_image") {
         &[
@@ -1021,9 +1044,12 @@ pub(in crate::host) fn check_tool_authorization(
 }
 struct Live {
     turn: Turn,
+    // The sidebar can be filtered while this turn awaits confirmation.
+    approval_title: Option<String>,
     peer: Option<u64>,
     mcp: Option<plugins::McpGrant>,
     fleet_revision: Option<u64>,
+    material_scope: store::fleet::MaterialScope,
     board_closed: bool,
     worker: Option<fleet::Owner>,
     overlay: bool,
@@ -1061,6 +1087,7 @@ struct Live {
         ),
     >,
     feedback: progress::Feedback,
+    page_reads: browser::PageReads,
 }
 
 impl Live {
@@ -1405,15 +1432,19 @@ pub(crate) struct PendingRestrictiveConsent {
 type PendingToolEvidenceMap = Arc<std::sync::Mutex<HashMap<i64, ToolEvidenceHint>>>;
 
 pub struct Host {
-    pub extension: Entity<InputState>,
+    pub(crate) extension: String,
     pub pair_advanced: bool,
     pub pair_settings: bool,
+    pub review_legacy_grants: bool,
     pub(crate) chat_setup: Option<(u64, inference::Provider)>,
     pairing_notice: Option<String>,
+    pub(crate) pair_copy_pending: bool,
+    pub(crate) pair_visible_until: Option<std::time::Instant>,
     pub server: Option<wire::Server>,
     pub status: String,
     pub tools: bool,
     pub(crate) web_draft: Option<(String, bool)>,
+    pub(crate) task_window_for: Option<String>,
     pub(crate) research_enabled: bool,
     pub(super) quick_research: bool,
     pub(crate) direct_browse_main: bool,
@@ -1462,7 +1493,9 @@ pub struct Host {
     pub(crate) coordinator: coordinator::TaskCoordinator,
     pub(crate) research_workers_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) task_mode: coordinator::TaskMode,
-    pub(crate) task_mode_epoch: u64,
+    pub(crate) mode_before_page: Option<coordinator::TaskMode>,
+    pub(crate) quick_task_mode: coordinator::TaskMode,
+    pub(crate) quick_mode_epoch: u64,
     pub(crate) ticket_coordinator_tasks: HashMap<u64, String>,
     pub(crate) message_coordinator_tasks: HashMap<(String, i64), String>,
     pub(crate) op_coordinator_tasks: HashMap<i64, String>,
@@ -1472,6 +1505,8 @@ pub struct Host {
     pub(in crate::host) receiver_grant_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) research_prompt: Option<uuid::Uuid>,
     pub(crate) research_status: HashMap<u64, &'static str>,
+    pub(crate) research_recovery: research::Recovery,
+    public_receipts: VecDeque<public_receipt::Receipt>,
     pub(crate) cruise: cruise::State,
     pub(crate) digests: manage::Digests,
     probes: HashMap<u64, probe::Running>,
@@ -1488,6 +1523,7 @@ pub struct Host {
     board_editors: HashMap<String, (u64, u64, uuid::Uuid)>,
     followup_key: ring::hmac::Key,
     advice: fleet::Advice,
+    briefs: fleet::brief_run::Sessions,
     live: HashMap<u64, Live>,
     loops: HashMap<String, progress::Permit>,
     queued: HashMap<String, VecDeque<(u64, Value)>>,
@@ -1551,7 +1587,7 @@ impl Host {
             self.cancel_queue(&id, "cancelled");
         }
     }
-    pub fn new(local: Option<&Store>, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    pub fn new(local: Option<&Store>) -> Self {
         let (
             research_consent,
             research_consent_indeterminate,
@@ -1588,23 +1624,27 @@ impl Host {
                 false,
             ),
         };
+        // Restoring a conversation database alone does not restore the
+        // pairing file. Keep the saved extension restriction for pair(), but
+        // do not offer a reconnect that can only fail with "请先配对".
         let extension = local
+            .filter(|s| !matches!(s.directory().and_then(wire::key::remembered), Ok(None)))
             .and_then(|s| s.get("paired_extension").ok().flatten())
             .unwrap_or_default();
         Self {
-            extension: cx.new(|cx| {
-                InputState::new(w, cx)
-                    .placeholder("Chrome 扩展 ID · 32 位")
-                    .default_value(extension)
-            }),
+            extension,
             pair_advanced: false,
             pair_settings: false,
+            review_legacy_grants: false,
             chat_setup: None,
             pairing_notice: None,
+            pair_copy_pending: false,
+            pair_visible_until: None,
             server: None,
             status: String::new(),
             tools: false,
             web_draft: None,
+            task_window_for: None,
             // Each surface derives its own enabled state independently.
             research_enabled: research_consent
                 .surfaces
@@ -1651,7 +1691,9 @@ impl Host {
             coordinator: coordinator::TaskCoordinator::new(),
             research_workers_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             task_mode: coordinator::TaskMode::Auto,
-            task_mode_epoch: 0,
+            mode_before_page: None,
+            quick_task_mode: coordinator::TaskMode::Auto,
+            quick_mode_epoch: 0,
             ticket_coordinator_tasks: HashMap::new(),
             message_coordinator_tasks: HashMap::new(),
             op_coordinator_tasks: HashMap::new(),
@@ -1661,6 +1703,8 @@ impl Host {
             receiver_grant_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             research_prompt: None,
             research_status: HashMap::new(),
+            research_recovery: Default::default(),
+            public_receipts: VecDeque::new(),
             cruise: Default::default(),
             digests: Default::default(),
             probes: Default::default(),
@@ -1676,6 +1720,7 @@ impl Host {
             handoff_status: String::new(),
             board_editors: Default::default(),
             advice: Default::default(),
+            briefs: Default::default(),
             followup_key: ring::hmac::Key::new(
                 ring::hmac::HMAC_SHA256,
                 uuid::Uuid::new_v4().as_bytes(),
@@ -1770,7 +1815,10 @@ impl Host {
         &self,
         thread: Option<&str>,
     ) -> Vec<browser::PendingConfirmationView> {
-        self.browser.pending_confirmations(thread)
+        let mut items = self.browser.pending_confirmations(thread);
+        // A socket can drop before its disconnect event reaches either editor.
+        items.retain(|item| self.active(item.peer));
+        items
     }
 
     pub(crate) fn in_flight_side_effect(&self, thread: &str) -> Option<&'static str> {
@@ -1903,13 +1951,29 @@ impl Host {
         self.send(peer, reply);
     }
     pub fn updated(&self, db: &Store, id: i64) {
+        let _ = self.broadcast_update_with_title(db, id);
+    }
+    fn broadcast_update_with_title(&self, db: &Store, id: i64) -> Option<String> {
         if !self.peers.is_empty()
             && let Ok(row) = db.host_row(id)
         {
+            let title = row["alias"].as_str().map(str::to_owned);
             self.broadcast(json!({"type":"thread.updated","thread":row}));
+            return title;
         }
+        None
+    }
+    pub(crate) fn ensure_desktop_removable(&self, id: &str) -> Result<()> {
+        self.ensure_removable(id)?;
+        if !self.template_idle(id) || !self.turn_writer(id, 0) {
+            return Err("请先结束这段对话中进行的任务或附件传输。".into());
+        }
+        Ok(())
     }
     pub(crate) fn ensure_removable(&self, id: &str) -> Result<()> {
+        if self.briefs.busy(id) {
+            return Err("请先在任务板停止按材料交付。".into());
+        }
         if self
             .overlay
             .as_ref()
@@ -2041,7 +2105,7 @@ impl Host {
         }
         if let Ok(turn) = db.host_turn(ticket) {
             self.digests.stop_thread(&turn.thread);
-            self.updated(db, turn.row);
+            let approval_title = self.broadcast_update_with_title(db, turn.row);
             if retry {
                 for &p in &self.peers {
                     if let Ok(history) =
@@ -2057,9 +2121,11 @@ impl Host {
                 ticket,
                 Live {
                     turn,
+                    approval_title,
                     peer,
                     mcp: None,
                     fleet_revision: None,
+                    material_scope: Default::default(),
                     board_closed: false,
                     worker: None,
                     overlay: false,
@@ -2096,6 +2162,7 @@ impl Host {
                     coordinator_task_id: None,
                     coordinator_steps: HashMap::new(),
                     feedback: Default::default(),
+                    page_reads: Default::default(),
                 },
             );
         }
@@ -2268,7 +2335,7 @@ impl Host {
                     self.coordinator.finish_task_with_mode(
                         tid,
                         coordinator::TaskStatus::AwaitingLoginEscalation,
-                        "检测到登录页或验证码表单，请手动切换到「我的 Chrome」继续。",
+                        "检测到登录页或验证码表单。可在 Chrome 侧栏继续，或点「当前页」核对要使用的标签页。",
                         false,
                     );
                 } else if terminal_ok {
@@ -2368,7 +2435,7 @@ impl Host {
                 self.coordinator.finish_task_with_mode(
                     tid,
                     coordinator::TaskStatus::AwaitingLoginEscalation,
-                    "检测到登录页或验证码表单，请手动切换到「我的 Chrome」继续。",
+                    "检测到登录页或验证码表单。可在 Chrome 侧栏继续，或点「当前页」核对要使用的标签页。",
                     false,
                 );
             } else if terminal_ok {
@@ -2689,6 +2756,7 @@ impl Host {
         self.live.insert(
             ticket,
             Live {
+                approval_title: None,
                 turn: Turn {
                     row: 1,
                     line: 1,
@@ -2699,6 +2767,7 @@ impl Host {
                 peer: Some(peer),
                 mcp: None,
                 fleet_revision: None,
+                material_scope: Default::default(),
                 board_closed: false,
                 worker: None,
                 overlay: false,
@@ -2723,6 +2792,7 @@ impl Host {
                 coordinator_task_id: None,
                 coordinator_steps: HashMap::new(),
                 feedback: Default::default(),
+                page_reads: Default::default(),
             },
         );
     }
@@ -2872,6 +2942,8 @@ impl Host {
         }
     }
     pub fn close(&mut self) {
+        self.pair_copy_pending = false;
+        self.pair_visible_until = None;
         self.outbound_abort("BROWSER_DISCONNECTED");
         self.suggestions.clear();
         self.probes.clear();
@@ -2952,6 +3024,7 @@ impl Workspace {
         let thread_public = run.turn.thread.clone();
         let run_peer = run.peer;
         let run_receiver = run.receiver.clone();
+        let material_scope = run.material_scope.clone();
         let run_web_intent = run.web_intent.clone();
         let run_desktop_web_epoch = run.desktop_web_epoch;
         let run_worker_is_some = run.worker.is_some();
@@ -3209,6 +3282,7 @@ impl Workspace {
                     thread_row,
                     run_peer,
                     run_receiver.as_ref(),
+                    &material_scope,
                     name,
                     args,
                     &mut browser_state,
@@ -3378,9 +3452,11 @@ impl Workspace {
                 }
             }
         }
-        if !self.host.dispatch_checked(db, call, live)
-            && let Some((ticket, name, op_id, cell)) = started_op
-        {
+        let launch = matches!(call.name.as_str(), "spawn_worker" | "board_claim_intent")
+            .then(|| (call.ticket, call.op_id.clone()));
+        let mut handback = None;
+        let dispatched = self.host.dispatch_checked(db, call, live, &mut handback);
+        if !dispatched && let Some((ticket, name, op_id, cell)) = started_op {
             self.host.settle_coordinator_tool_receipt(
                 ticket,
                 &name,
@@ -3395,6 +3471,11 @@ impl Workspace {
                 store::diagnostics::Outcome::Failed,
             );
             cell.store(0, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(command) = handback {
+            self.execute_fleet(command, fleet::HandbackChoice::Use);
+        } else if dispatched && let Some((ticket, op)) = launch {
+            self.offer_handback(ticket, &op);
         }
     }
 }
@@ -3472,13 +3553,14 @@ impl Host {
 
     #[cfg(test)]
     fn dispatch(&mut self, db: &Store, call: ToolRequest) {
-        let _ = self.dispatch_checked(db, call, None);
+        let _ = self.dispatch_checked(db, call, None, &mut None);
     }
     fn dispatch_checked(
         &mut self,
         db: &Store,
         mut call: ToolRequest,
         live: Option<cruise::Binding>,
+        handback: &mut Option<fleet::Command>,
     ) -> bool {
         let answer = (|| {
             let run = self.live.get(&call.ticket).ok_or("任务已结束")?;
@@ -3561,6 +3643,7 @@ impl Host {
                         }
                     }
                 }
+                self.browser.mark_inline_review(&mut frames);
                 self.commit_prepared_frames(db, frames)?;
                 return Ok(rx);
             }
@@ -3662,7 +3745,28 @@ impl Host {
                 }
                 return res;
             }
-            fleet::prepare(db, run.turn.row, &mut call)?;
+            fleet::prepare(
+                db,
+                run.turn.row,
+                &mut call,
+                run.receiver.as_ref(),
+                &run.material_scope,
+            )?;
+            // A launch can include explicit consent for this exact worker's
+            // first report. Validate the ordinary request and attach telemetry
+            // below before taking it off the prompt path.
+            let handback_worker = if call.name == "collect_handback"
+                && let Some(worker) = call.args["worker_id"].as_str()
+                && let Some(grant) = self
+                    .browser
+                    .take_handback_once(worker, peer, &run.turn.thread)
+                && grant.epoch_matches(self)
+                && grant.permits(db, run, worker, &call.args)
+            {
+                Some(worker.to_owned())
+            } else {
+                None
+            };
             // No delegated, transferred or separately bound turn inherits a grant.
             let authority = run
                 .cruise_ticket
@@ -3701,6 +3805,14 @@ impl Host {
                 Some(call.stage_gate.clone()),
                 call.terminal_outcome.clone(),
             );
+            if let Some(worker) = handback_worker
+                && let Some(command) =
+                    self.browser
+                        .prepared_handback(&frames, peer, &run.turn.thread, &worker)
+            {
+                *handback = Some(command);
+                return Ok(rx);
+            }
             if let Some(notice) = remote_notice {
                 self.browser
                     .attach_remote_notice(&run.turn.thread, notice.clone());
@@ -3740,6 +3852,14 @@ impl Host {
                         frame["full_preview"] = json!(preview);
                     }
                 }
+            } else if !run.overlay {
+                self.browser.mark_inline_review(&mut frames);
+                if run.remote_read.is_none()
+                    && !run.web_intent.as_ref().is_some_and(|i| i.single_read())
+                {
+                    self.browser
+                        .prepare_page_reads(&mut frames, &run.page_reads);
+                }
             }
             self.commit_prepared_frames(db, frames)?;
             Ok(rx)
@@ -3759,8 +3879,7 @@ impl Workspace {
             return Err("请先关闭当前配对".into());
         }
         let db = self.local.as_ref().ok_or("请使用独立版本")?;
-        let extension = self.host.extension.read(cx).value();
-        let extension = extension.trim();
+        let extension = self.host.extension.trim();
         let service = if restoring {
             wire::Server::resume(db.directory()?, port, extension, self.tx.clone())?
         } else if extension.is_empty() {
@@ -3771,7 +3890,7 @@ impl Workspace {
                 self.tx.clone(),
             )?
         } else {
-            wire::Server::start(db.directory()?, port, extension, self.tx.clone())?
+            wire::Server::selected_port(db.directory()?, port, extension, self.tx.clone())?
         };
         self.start_host(service, cx)
     }
@@ -3779,12 +3898,20 @@ impl Workspace {
     pub fn reopen_host(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let db = self.local.as_ref().ok_or("请使用独立版本")?;
         let (id, port, _) = wire::key::remembered(db.directory()?)?.ok_or("请先配对")?;
-        if !matches!(port,p if p==wire::PORT || p==wire::PORT+1)
-            || self.host.extension.read(cx).value().as_str() != id
-        {
+        if !wire::PAIRING_PORTS.contains(&port) || self.host.extension != id {
             return Err("扩展或端口已变化，请重新配对。".into());
         }
         self.open_host(port, true, cx)
+    }
+
+    pub(crate) fn replace_extension(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        if self.studio.quitting || !self.has_extension_binding() {
+            return Err("连接状态已变化，请重新核对。".into());
+        }
+        self.close_host(false)?;
+        let db = self.local.as_ref().ok_or("请使用独立版本")?;
+        let service = wire::Server::replace_extension(db.directory()?, self.tx.clone())?;
+        self.start_host(service, cx)
     }
 
     pub fn pair_extension(&mut self, cx: &mut Context<Self>) -> Result<()> {
@@ -3793,6 +3920,9 @@ impl Workspace {
         }
         if self.host.server.as_ref().is_some_and(wire::Server::expired) {
             self.close_host(false)?;
+            if self.has_extension_binding() {
+                return Err("配对码已过期，请再次点「配对新扩展」。".into());
+            }
         }
         if self.host.server.is_some() {
             return Ok(());
@@ -3809,7 +3939,8 @@ impl Workspace {
     fn start_host(&mut self, service: wire::Server, cx: &mut Context<Self>) -> Result<()> {
         let db = self.local.as_ref().ok_or("请使用独立版本")?;
         let extension = service.extension_id();
-        if let Some(saved) = db.get("restore_paired_extension")?
+        if !service.moving_port()
+            && let Some(saved) = db.get("restore_paired_extension")?
             && !saved.is_empty()
             && extension.is_none_or(|id| saved != format!("{}:{}", id, service.port()))
         {
@@ -3818,11 +3949,14 @@ impl Workspace {
         }
         if let Some(id) = extension {
             db.set("paired_extension", id)?;
+            self.host.extension = id.to_owned();
         }
         self.host.pair_advanced = false;
         self.host.server_generation = self.host.server_generation.wrapping_add(1);
         self.host.pending_pairing_id = None;
         self.host.server = Some(service);
+        self.host.pair_copy_pending = false;
+        self.host.pair_visible_until = None;
         for ticket in db.live_tickets() {
             self.host.track(db, ticket, None, true);
         }
@@ -3845,9 +3979,29 @@ impl Workspace {
     /// worker-reaper, and UI refresh paths strictly nonblocking under SQLite `BEGIN EXCLUSIVE`
     /// so queued Stop requests are never delayed by 5s timeouts.
     pub(crate) fn run_host_tick_once(&mut self, cx: &mut Context<Self>) {
+        if self
+            .host
+            .pair_visible_until
+            .is_some_and(|end| end <= std::time::Instant::now())
+        {
+            self.host.pair_visible_until = None;
+            cx.notify();
+        }
         if self.host.server.as_ref().is_some_and(wire::Server::expired) {
+            let moving = self
+                .host
+                .server
+                .as_ref()
+                .is_some_and(wire::Server::moving_port);
             let _ = self.close_host(false);
-            self.host.status = "配对码已过期，点击「配对」重新生成。".into();
+            self.host.status = if moving {
+                "新端口的配对码已过期。原配对已保留，可重连原扩展。"
+            } else if self.has_extension_binding() {
+                "配对码已过期。可重连原扩展，或再次点「配对新扩展」。"
+            } else {
+                "配对码已过期，点击「配对」重新生成。"
+            }
+            .into();
             if self.notice.is_empty() {
                 self.announce_pairing(self.host.status.clone());
             }
@@ -3893,6 +4047,12 @@ impl Workspace {
             cx.notify();
         }
         let frames = self.host.browser.tick();
+        if frames
+            .iter()
+            .any(|(_, frame)| frame["type"] == "security.confirmation.expired")
+        {
+            cx.notify();
+        }
         self.host.send_all(frames);
         let gone = self
             .host
@@ -3977,6 +4137,7 @@ impl Workspace {
         }
     }
     pub(in crate::host) fn host_disconnected(&mut self, peer: u64) {
+        self.host.briefs.disconnect(peer);
         if let Some(srv) = self.host.server.as_ref() {
             srv.forget_disconnected(peer);
         }
@@ -4093,7 +4254,12 @@ impl Workspace {
         self.stop_extension_turns();
         // Invalidate the startup grant before attempting rotation. In case of
         // a crash or failed replacement we cannot resume with the old key.
-        let opted_in = self.host.resume;
+        let moving = self
+            .host
+            .server
+            .as_ref()
+            .is_some_and(wire::Server::moving_port);
+        let opted_in = self.host.resume && !moving;
         let clear = if opted_in {
             self.set_host_resume(false)
         } else {
@@ -4135,16 +4301,17 @@ impl Workspace {
             self.host.status = "旧配对码和已连接的扩展均已撤销。请重新复制配对码。".into();
         } else {
             self.host.close();
-            self.host.status = "已关闭扩展连接。".into();
+            self.host.status = if moving {
+                "已取消端口切换。原配对已保留，可重连原扩展。"
+            } else {
+                "已关闭扩展连接。"
+            }
+            .into();
             clear.map_err(|_| "连接已关闭，但未能取消下次自动连接。请检查磁盘后重试。")?;
         }
         Ok(())
     }
-    fn sync_pairing_id_nonblocking(
-        &mut self,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
+    fn sync_pairing_id_nonblocking(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let id = self
             .host
             .server
@@ -4152,17 +4319,23 @@ impl Workspace {
             .and_then(wire::Server::extension_id)
             .ok_or("请重新配对")?
             .to_owned();
-        if self.host.extension.read(cx).value().as_str() != id.as_str() {
-            self.host
-                .extension
-                .update(cx, |i, cx| i.set_value(id.clone(), w, cx));
-        }
+        self.host.extension.clone_from(&id);
         let db = self.local.as_ref().ok_or("请使用独立版")?;
         // Use nonblocking `busy_timeout = 0` (`R25-P1-06`) so a real `Update::Connect` or
         // `Update::Enrolled` ahead of a queued `task_loop.stop` NEVER stalls behind SQLite's
         // 5-second busy timeout! On `SQLITE_BUSY`, defer persisting `paired_extension` via
         // `pending_pairing_id` and schedule deferred reconciliation.
         let res: Result<()> = db.with_nonblocking_busy_timeout_ref(|db| {
+            // Startup approval is scoped to the old port. Never carry it
+            // over to a different endpoint or invalidate it on cancellation.
+            if self.host.resume
+                && let Some(server) = self.host.server.as_ref()
+                && db.get("restore_paired_extension")?.as_deref()
+                    != Some(&format!("{id}:{}", server.port()))
+            {
+                db.set("restore_paired_extension", "")?;
+                self.host.resume = false;
+            }
             if db.get("paired_extension")?.as_deref() != Some(id.as_str()) {
                 db.set("paired_extension", &id)?;
             }
@@ -4190,26 +4363,6 @@ impl Workspace {
         }
     }
 
-    #[allow(dead_code)]
-    fn sync_pairing_id(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        let id = self
-            .host
-            .server
-            .as_ref()
-            .and_then(wire::Server::extension_id)
-            .ok_or("请重新配对")?;
-        let db = self.local.as_ref().ok_or("请使用独立版")?;
-        if self.host.extension.read(cx).value().as_str() != id {
-            self.host
-                .extension
-                .update(cx, |i, cx| i.set_value(id.to_owned(), w, cx));
-        }
-        if db.get("paired_extension")?.as_deref() != Some(id) {
-            db.set("paired_extension", id)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn announce_pairing(&mut self, status: String) {
         self.host.status.clone_from(&status);
         self.notice.clone_from(&status);
@@ -4225,6 +4378,8 @@ impl Workspace {
     }
 
     fn pairing_status(&mut self, status: &str) {
+        self.host.pair_copy_pending = false;
+        self.host.pair_visible_until = None;
         // Enrollment may finish before the panel opens its working socket.
         // Update only the banner owned by this pairing attempt.
         if self.clear_pairing_notice() {
@@ -4259,7 +4414,7 @@ impl Workspace {
                         .and_then(wire::Server::extension_id)
                         == Some(id.as_str()) =>
             {
-                let status = if self.sync_pairing_id_nonblocking(w, cx).is_ok() {
+                let status = if self.sync_pairing_id_nonblocking(cx).is_ok() {
                     "扩展身份已验证。若侧栏未连上，请再次粘贴原配对码。"
                 } else {
                     "扩展身份已验证，但未能保存连接设置。请检查本机存储。"
@@ -4304,7 +4459,7 @@ impl Workspace {
                 if lost_remote {
                     self.host_config_changed_nonblocking(cx);
                 }
-                let status = if self.sync_pairing_id_nonblocking(w, cx).is_ok() {
+                let status = if self.sync_pairing_id_nonblocking(cx).is_ok() {
                     "Chrome 扩展已连接。"
                 } else {
                     "已连接。暂时无法保存自动连接设置。"
@@ -4433,6 +4588,7 @@ impl Workspace {
         // No authorization may survive an error while saving the interruption.
         // Closing a tool turn is narrower than a user stopping a whole board.
         self.host.tools = false;
+        self.host.browser.revoke_handbacks();
         self.host.cruise.reset();
         let mailto_revoked = self.host.browser.revoke_pending_mailto();
         self.host.send_all(mailto_revoked);
@@ -4479,6 +4635,7 @@ impl Workspace {
         self.stop_extension_turns_inner(false);
     }
     fn stop_extension_turns_inner(&mut self, nonblocking: bool) {
+        self.host.browser.revoke_handbacks();
         self.host.remote_read = None;
         self.host.remote_browser = None;
         for (peer, id) in self.host.mini.cancel() {
@@ -4617,11 +4774,7 @@ impl Workspace {
                         tool_name_for_digest: None,
                     },
                 );
-                self.fail_ticket_now(
-                    ticket,
-                    "当前模型接收方尚未授权所需工具的外发类别，请在设置中为该接收方单独授权后重试。"
-                        .into(),
-                );
+                self.fail_ticket_now(ticket, TOOL_GRANT_GUIDANCE.into());
                 return;
             }
         }
@@ -5298,6 +5451,7 @@ impl Workspace {
                         .map(|(id, _, du)| (*id, du.as_str()));
                     web_intent::guide(&mut messages, intent.as_ref(), opened, st_ref);
                 }
+                let steps = std::cell::RefCell::new(desktop_web::steps::WindowSteps::default());
                 let tx_preflight = tx.clone();
                 let cancel_preflight = cancel.clone();
                 let preflight_batch = |batch: &[(String, Value)],
@@ -5310,6 +5464,35 @@ impl Workspace {
                     // reaches preflight (even if the batch is rejected and retried without
                     // calling `dispatch_detailed`) (`R30-P2-05`).
                     final_text.borrow_mut().clear();
+                    if task {
+                        let steps = steps.borrow();
+                        let mut proposed = std::collections::HashSet::new();
+                        let denials=batch.iter().map(|(name,args)| {
+                            match steps.pending(name,args) {
+                                Ok(Some(step)) => if proposed.insert(step) {None} else {
+                                    Some(inference::PreflightDenial::InvalidArguments(
+                                        "同一批不能重复操作同一个控件。请每次只请求一步并核对回执。".into()))
+                                },
+                                Ok(None) => None,
+                                Err(reason) => Some(inference::PreflightDenial::InvalidArguments(reason.into())),
+                            }
+                        }).collect::<Vec<_>>();
+                        if denials.iter().any(Option::is_some) {
+                            return Err(denials);
+                        }
+                    }
+                    if receipts.readback_only()
+                        && (batch.len() != 1
+                            || batch[0].0 != "get_page_text"
+                            || batch[0].1["tabId"].as_u64() != opened)
+                    {
+                        return Err(vec![
+                            Some(inference::PreflightDenial::InvalidArguments(
+                                "操作已有回执，仅可读回原标签页正文。".into()
+                            ));
+                            batch.len()
+                        ]);
+                    }
                     let deadline = std::time::Instant::now() + remaining_active;
                     latest_active_deadline.set(deadline);
                     let (reply, rx) = async_channel::bounded(1);
@@ -5370,7 +5553,8 @@ impl Workspace {
                                        remaining_active: Duration|
                  -> inference::DispatchOutcome {
                     if task
-                        && (!web_intent::window_tool(name)
+                        && ((receipts.readback_only() && name != "get_page_text")
+                            || !web_intent::window_tool(name)
                             || opened.is_none()
                             || args["tabId"].as_u64() != opened)
                     {
@@ -5378,8 +5562,27 @@ impl Workspace {
                             error: "任务窗口仅限操作已核对的网页。".into(),
                         };
                     }
+                    let step = if task {
+                        match steps.borrow().pending(name, &args) {
+                            Ok(key) => key,
+                            Err(reason) => {
+                                return inference::DispatchOutcome::FailedBeforeDispatch {
+                                    error: reason.into(),
+                                };
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let out = dispatch_detailed(name, args, remaining_active);
-                    if let inference::DispatchOutcome::Completed { approval_wait, .. } = &out {
+                    if let inference::DispatchOutcome::Completed {
+                        approval_wait,
+                        value,
+                    } = &out
+                    {
+                        if task && let Some(tab) = opened {
+                            steps.borrow_mut().observe(name, tab, step, value);
+                        }
                         latest_active_deadline.set(
                             latest_active_deadline
                                 .get()
@@ -5394,15 +5597,19 @@ impl Workspace {
                 budget.initial_tool_calls = initial_tool_calls;
                 budget.initial_side_effect_actions = initial_side_effect_actions;
                 budget.initial_active_elapsed = initial_active_elapsed;
+                budget.resume_window_request = task && opened.is_some();
                 let chunks_dropped = std::cell::Cell::new(false);
                 let chunk_wall_clock_hit = std::cell::Cell::new(false);
-                let mut result = endpoint.with_tools_bounded(
+                let mut result = endpoint.tool_exchange::<true>(
                     &model,
                     messages,
                     cancel.clone(),
                     tools,
                     budget,
-                    recheck_disclosure,
+                    |round, remaining| {
+                        recheck_disclosure(round, remaining)?;
+                        Ok(inference::BeforeRoundUpdate::default())
+                    },
                     preflight_batch,
                     scoped_dispatch,
                     |chunk| {
@@ -5450,6 +5657,16 @@ impl Workspace {
                             },
                         ));
                     },
+                    |round, _| {
+                        if task
+                            && round < budget.max_rounds
+                            && let Some(tab) = opened
+                        {
+                            Ok(receipts.window_checkpoint(round, tab))
+                        } else {
+                            Ok(inference::FinalResponseGate::Commit)
+                        }
+                    },
                 );
                 if result.is_ok() && chunk_wall_clock_hit.get() && !cancel.load(Ordering::Acquire) {
                     result = Err(inference::WALL_CLOCK_EXCEEDED.into());
@@ -5457,7 +5674,16 @@ impl Workspace {
                 {
                     result = Err(crate::QUEUE_OVERFLOW_OUTPUT_LOSS.into());
                 }
-                if task && result.is_err() {
+                if task && let Err(error) = &result {
+                    if error == inference::TIMED_OUT || inference::interrupted_request(error) {
+                        return Err("模型连接中断或超时，已停止续做，未重放网页操作。请在原窗口核对结果，只继续未完成的步骤。".into());
+                    }
+                    if matches!(
+                        error.as_str(),
+                        inference::CANCELLED | inference::OUTCOME_UNKNOWN_NOTICE
+                    ) {
+                        return result;
+                    }
                     return Err("任务窗口未取得完整回执。若页面未响应、需要登录或人工操作，请接手核对，勿重复提交。".into());
                 }
                 result
@@ -5542,14 +5768,27 @@ impl Workspace {
         stop_thread: bool,
         cx: &mut Context<Self>,
     ) {
+        self.resolve_desktop_decision(confirmation_id, approved, stop_thread, false, false, cx);
+    }
+
+    fn resolve_desktop_decision(
+        &mut self,
+        confirmation_id: &str,
+        approved: bool,
+        stop_thread: bool,
+        combine: bool,
+        reads: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.validate_cruise();
         let Some(db) = self.local.as_ref() else {
             return;
         };
-        let (events, stopped_thread) = self.host.browser.resolve_desktop_confirmation(
+        let (events, stopped_thread) = self.host.browser.resolve_desktop_choice(
             confirmation_id,
             approved,
             stop_thread,
+            reads,
             Some(db),
         );
         if let Some(target) = stopped_thread {
@@ -5596,7 +5835,16 @@ impl Workspace {
             self.notice = e;
         }
         if let Some(command) = self.host.browser.take_approved() {
-            self.run_fleet_command(command, cx);
+            if combine
+                && approved
+                && !stop_thread
+                && fleet::can_combine_handback(command.tool, &command.args)
+            {
+                self.execute_fleet(command, fleet::HandbackChoice::Grant);
+                self.refresh(cx);
+            } else {
+                self.run_fleet_command(command, cx);
+            }
         }
         cx.notify();
     }

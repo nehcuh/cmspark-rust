@@ -10,6 +10,7 @@ pub(super) struct Selections {
 }
 pub(super) struct Selection {
     pub(super) ticket: Uuid,
+    pub(super) window: Option<u64>,
     thread: String,
     row: i64,
     revision: u64,
@@ -17,11 +18,27 @@ pub(super) struct Selection {
     pub(super) identity: (u64, u64),
 }
 
+// Browser windows share the extension's socket. A window id narrows an
+// existing picker grant, and never substitutes for the grant or the peer.
+pub(super) fn window_id(m: &Value) -> Option<u64> {
+    m["acp_window_id"]
+        .as_u64()
+        .filter(|id| (1..=i32::MAX as u64).contains(id))
+}
+
 pub(super) fn allowed(db: &Store, row: i64) -> bool {
-    panel::acp_enabled(db).unwrap_or(false)
-        && db
-            .host_row(row)
-            .is_ok_and(|r| r["agent_role"] != "worker" && r["execution_policy"] != "plan_readonly")
+    allowed_project(db, row).is_ok()
+}
+
+pub(super) fn allowed_project(db: &Store, row: i64) -> Result<Option<String>> {
+    if !panel::acp_enabled(db).unwrap_or(false) {
+        return Err(EXPIRED.into());
+    }
+    let r = db.host_row(row).map_err(|_| EXPIRED)?;
+    if r["agent_role"] == "worker" || r["execution_policy"] == "plan_readonly" {
+        return Err(EXPIRED.into());
+    }
+    Ok(r["project_id"].as_str().map(str::to_owned))
 }
 
 impl Selections {
@@ -218,6 +235,10 @@ impl Workspace {
         let row = db.host_id(&thread, false)?;
         self.host.browser.gate(peer, &thread).map_err(|_| EXPIRED)?;
         let revision = self.host.browser.revision(&thread).ok_or(EXPIRED)?;
+        let window = window_id(m);
+        if m.get("acp_window_id").is_some() && window.is_none() {
+            return Err(EXPIRED.into());
+        }
         let mut reply = json!({"type":"workspace.pick_result","thread_id":thread});
         for field in ["id", "request_id"] {
             if let Some(id) = m.get(field) {
@@ -317,6 +338,7 @@ impl Workspace {
                             peer,
                             Selection {
                                 ticket,
+                                window,
                                 thread,
                                 row,
                                 revision,

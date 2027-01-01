@@ -80,7 +80,7 @@ function ConnectionForm({ active, connected, chat }: Props) {
       {needsGrant ? "在桌面端选择「查看扩展授权」，允许扩展本次使用此远程模型。"
         : protocol === "local" ? "在桌面端填写本机地址，获取或填写模型并保存。"
         : "在桌面端确认协议、填写密钥并获取模型。启用后，需在「浏览器扩展」单独授权。"}
-      {protocol && protocol !== "local" && " 授权后，对话、附件和所选资料会发送到该服务。远程网页阅读需另行授权并逐次确认，自动操作仅限本机模型。"}
+      {protocol && protocol !== "local" && " 授权后，对话、附件和所选资料会发送到该服务。在桌面端「浏览器扩展」可另行允许远程网页阅读或浏览器交互。读取、点击和输入等操作都要逐次确认。自动操作仅限本机模型。"}
     </p>
     <div className="cm-native-chat-actions" style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
       <button className="cm-native-chat-configure" type="button" disabled={!active || !chat || !protocol || !!pending}

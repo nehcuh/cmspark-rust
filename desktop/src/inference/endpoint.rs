@@ -23,7 +23,8 @@ pub(crate) use effort::Effort;
 
 const BAD_ENDPOINT: &str = "远程服务需要 HTTPS 域名和接口前缀，不能包含账号、参数或密钥";
 const BAD_KEY: &str = "请填写有效的 API Key";
-const CONNECT: &str = "无法连接模型服务，请检查地址、网络和端口";
+pub(super) const CONNECT: &str = "无法连接模型服务，请检查地址、网络和端口";
+pub(super) const LOCAL_CONNECT: &str = "连接失败，请确认本机模型服务已启动且端口正确";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,6 +93,7 @@ pub fn validate_endpoint(provider: Provider, base: &str) -> Result<(), String> {
 #[derive(Clone)]
 struct Remote {
     target: TlsTarget,
+    proxy_compat: bool,
     authority: String,
     prefix: String,
 }
@@ -121,6 +123,7 @@ impl Remote {
         }
         Ok(Self {
             target,
+            proxy_compat: false,
             authority: authority.to_owned(),
             prefix,
         })
@@ -135,6 +138,8 @@ enum Route {
 
 #[derive(Clone)]
 pub struct Endpoint {
+    #[cfg(test)]
+    pub(crate) live_probe: Option<crate::tests::remote_live::Probe>,
     provider: Provider,
     base: String,
     key: Arc<Zeroizing<String>>,
@@ -181,6 +186,8 @@ impl Endpoint {
             return Err(BAD_KEY.into());
         }
         Ok(Self {
+            #[cfg(test)]
+            live_probe: None,
             provider,
             base: base.to_owned(),
             key: Arc::new(Zeroizing::new(key.to_owned())),
@@ -228,10 +235,22 @@ impl Endpoint {
         !self.key.is_empty() && text.contains(self.key.as_str())
     }
 
+    pub(crate) fn model_proxy_compat(&self) -> bool {
+        matches!(&self.route, Route::Remote(r) if r.proxy_compat)
+    }
+
+    pub(crate) fn with_model_proxy_compat(mut self, enabled: bool) -> Self {
+        if let Route::Remote(r) = &mut self.route {
+            r.proxy_compat = enabled;
+        }
+        self
+    }
+
     pub(crate) fn same_connection(&self, other: &Self) -> bool {
         self.provider == other.provider
             && self.base == other.base
             && self.key.as_str() == other.key.as_str()
+            && self.model_proxy_compat() == other.model_proxy_compat()
             && !self.is_revoked()
     }
 
@@ -297,6 +316,10 @@ impl Endpoint {
         }
         let request = match post {
             Some((model, bytes)) => {
+                #[cfg(test)]
+                if let Some(probe) = &self.live_probe {
+                    probe.request(&bytes);
+                }
                 let path = match self.provider {
                     Provider::Local | Provider::OpenAi => format!("{prefix}/chat/completions"),
                     Provider::Responses => format!("{prefix}/responses"),
@@ -362,13 +385,21 @@ impl Endpoint {
                 let socket = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
                     .await
                     .map_err(|_| CONNECT)?
-                    .map_err(|_| "连接失败，请确认本机模型服务已启动且端口正确")?;
+                    .map_err(|_| LOCAL_CONNECT)?;
                 exchange(socket, request, || cancel.check()).await?
             }
             Route::Remote(remote) => {
-                let socket = timeout(CONNECT_TIMEOUT, remote.target.connect())
-                    .await
-                    .map_err(|_| CONNECT)??;
+                let socket = timeout(
+                    CONNECT_TIMEOUT,
+                    remote.target.connect_approved_model(remote.proxy_compat),
+                )
+                .await
+                .map_err(|_| CONNECT)?
+                .map_err(|e| match e {
+                    crate::transport::ConnectError::NonPublic if !remote.proxy_compat =>
+                        "模型地址未解析到公网。若使用可信代理的 198.18/15 合成地址，可在模型设置中开启代理兼容。".to_owned(),
+                    _ => String::from(e),
+                })?;
                 exchange(socket, request, || cancel.check()).await?
             }
         };
@@ -379,10 +410,35 @@ impl Endpoint {
                 Err("请检查模型服务的 API Key 和访问权限".into())
             }
             StatusCode::NOT_FOUND => Err("找不到接口或模型，请检查服务地址和模型名称".into()),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
+                Err(super::TIMED_OUT.into())
+            }
             StatusCode::TOO_MANY_REQUESTS => Err("模型服务限流，请稍后重试或检查配额".into()),
             status if status.is_redirection() => Err("为保护对话隐私，已拒绝服务重定向".into()),
             status => Err(format!("模型服务请求失败（HTTP {}）", status.as_u16())),
         }
+    }
+}
+
+#[test]
+fn http_timeouts_are_distinct_from_permissions_and_rate_limits() {
+    use std::io::Write;
+
+    let auth = "请检查模型服务的 API Key 和访问权限";
+    for (code, expected) in [
+        (408, super::TIMED_OUT),
+        (504, super::TIMED_OUT),
+        (401, auth),
+        (403, auth),
+        (429, "模型服务限流，请稍后重试或检查配额"),
+        (503, "模型服务请求失败（HTTP 503）"),
+    ] {
+        let (base, server) = super::tests::serve(move |socket, _, _| {
+            write!(socket, "HTTP/1.1 {code} Error\r\n\r\nprivate-body").unwrap();
+        });
+        let error = super::models(&base).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error, expected, "HTTP {code}");
     }
 }
 

@@ -14,6 +14,8 @@
 // is automatically gated behind auth. While not yet paired, we stop reconnecting
 // (no storm) until a secret is provided.
 
+import { ACP_DRAFT_BINDING } from "../shared/acp-draft-binding"
+
 export const EXT_V2_CAPS = [
   "receipt_v2",
   "activate_link_v2",
@@ -22,6 +24,7 @@ export const EXT_V2_CAPS = [
   "partial_snapshot_v2",
   "single_tab_auth_v2",
   "action_class_v2",
+  "cruise_scope_v1",
   "desktop_confirm_v2",
 ] as const
 
@@ -34,6 +37,28 @@ export type PairingFailureReason =
   | "handshake_rejected"
   | "storage_read_error"
   | "storage_error"
+
+export const reconnectDesktop = "请打开桌面端。连接已开启时会自动恢复，未开启时点「重连扩展」。无需重新粘贴。"
+export const replaceExtension = "重装扩展或换浏览器后，在桌面端点「配对新扩展」（旧版叫「更换扩展」）。旧版没有此项时，请先更新桌面端。"
+
+export function pairingFailureMessage(reason?: PairingFailureReason | string): string {
+  switch (reason) {
+    case "unreachable":
+      return "暂时未能连接。请打开桌面端，首次配对请点「配对并复制」，已配对请点「重连扩展」，无需重新粘贴。" + replaceExtension
+    case "handshake_rejected":
+      return "未通过验证，扩展保留了原配对信息。请从桌面端重新复制有效配对码。" + replaceExtension
+    case "storage_read_error":
+      return "读取扩展本地存储失败，未更改现有配对。请重试。"
+    case "storage_error":
+      return "桌面端验证已通过，但扩展本地存储写入失败，扩展仍保留原配对信息。请在桌面端复制最新配对码后重试。"
+    case "busy":
+      return "当前正在处理配对或重连，请稍候再试。"
+    case "invalid_code":
+      return "配对码不完整，请从本机桌面端重新复制。"
+    default:
+      return "配对未更改。请从桌面端「设置 → 浏览器扩展」重新复制配对码，再粘贴一次。"
+  }
+}
 
 type ConnectionState = "connected" | "connecting" | "disconnected"
 
@@ -80,7 +105,7 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
 }
 
 type NativeReceipt = { transcript: string; proof: string }
-type Auth = { fileUploadParts: boolean; chatContextControls: boolean; browserTaskWindows:boolean; native: boolean; receipt?: NativeReceipt }
+type Auth = { fileUploadParts: boolean; chatContextControls: boolean; browserTaskWindows:boolean; browserHandoff:boolean; native: boolean; receipt?: NativeReceipt }
 const HANDSHAKE_MS = 8000
 const legacyCode = (s: string) => s.length === 64 && /^[a-f0-9]+$/.test(s)
 
@@ -147,7 +172,8 @@ function authenticate(socket: WebSocket, url: string, load: () => Promise<string
     const version = msg.negotiated_protocol_version ?? msg.protocol_version
     if (version != null && version !== 1) return reject()
     ready({ fileUploadParts: msg.file_upload_parts === 1, chatContextControls: msg.chat_context_controls === 1,
-      browserTaskWindows: msg.browser_task_windows === 1, native: expected !== null, receipt })
+      browserTaskWindows: msg.browser_task_windows === 1, browserHandoff:msg.browser_handoff === 1,
+      native: expected !== null, receipt })
   }
 }
 
@@ -171,6 +197,7 @@ export class WSClient {
   private fileUploadParts = false
   private chatContextControls = false
   private browserTaskWindows = false
+  private browserHandoff = false
   private receipt?: NativeReceipt
   private native = false
   private meetingAuth: object = {}
@@ -191,12 +218,14 @@ export class WSClient {
    *  behalf of the current connection. */
   private generation = 0
   private protocolMode: ProtocolMode = "pending"
+  private confirmEach = false
   private negotiatedCaps = new Set<string>()
   private capProbe: { socket: WebSocket; gen: number; id: string } | null = null
   private cockpitIdle: { socket: WebSocket; gen: number; id: string; settled: boolean;
     resolve: (value: { state: "IDLE" | "BUSY" | "UNKNOWN"; isCurrent(): boolean }) => void } | null = null
 
   private resetCapabilities(): void {
+    this.confirmEach = false
     this.capProbe = null
     this.protocolMode = "pending"
     this.negotiatedCaps.clear()
@@ -360,12 +389,23 @@ export class WSClient {
         if (msg.type === "native.cruise.status") {
           msg.action_class_v2 = false
           delete msg.grant_version
+          delete msg.confirm_each_v1
+          delete msg.pending_each
         }
         if ((msg.type === "config.updated" || msg.type === "config.conflict") && msg.config?.native_cruise && typeof msg.config.native_cruise === "object") {
           msg.config.native_cruise.action_class_v2 = false
           delete msg.config.native_cruise.grant_version
+          delete msg.config.native_cruise.confirm_each_v1
+          delete msg.config.native_cruise.pending_each
         }
       }
+      if (!this.supportsV2Capability("cruise_scope_v1")) {
+        if (msg.type === "native.cruise.status") delete msg.cruise_scope_v1
+        if (msg.config?.native_cruise && typeof msg.config.native_cruise === "object") delete msg.config.native_cruise.cruise_scope_v1
+      }
+      const cruiseStatus = msg.type === "native.cruise.status" ? msg :
+        (msg.type === "config.updated" || msg.type === "config.conflict") ? msg.config?.native_cruise : undefined
+      if (cruiseStatus) this.confirmEach = this.supportsV2Cruise() && cruiseStatus.confirm_each_v1 === true
       if (msg.type === "security.confirmation.request" || msg.type === "security.confirmation.resolved" ||
           msg.type === "security.confirmation.expired" || msg.type === "computer.task.event") this.invalidateCockpitIdle()
       if (msg.type === "error" && this.cockpitIdle?.id === msg.id) this.invalidateCockpitIdle()
@@ -459,6 +499,7 @@ export class WSClient {
       this.fileUploadParts = auth.fileUploadParts
       this.chatContextControls = auth.chatContextControls
       this.browserTaskWindows = auth.browserTaskWindows
+      this.browserHandoff = auth.browserHandoff
       this.native = auth.native
       this.receipt = auth.receipt
       this.reconnectAttempts = 0
@@ -593,7 +634,9 @@ export class WSClient {
         } else this.connect()
         saved?.(true)
       }
-      try { chrome.storage.local.set({ [WS_SECRET_KEY]: secret }, commit) }
+      // Rotate only on successful pairing. Socket reconnects never reach
+      // this write and therefore never invalidate drafts or receipts.
+      try { chrome.storage.local.set({ [WS_SECRET_KEY]: secret, [ACP_DRAFT_BINDING]: crypto.randomUUID() }, commit) }
       catch { fail("storage_error") }
     }, () => { challenged = true })
   }
@@ -617,17 +660,24 @@ export class WSClient {
 
   send(data: object): boolean {
     if (Object.hasOwn(data,"browser_task_window") && !this.supportsTaskWindows()) return false
+    if (Object.hasOwn(data,"browser_handoff") && !this.supportsTaskHandoff()) return false
     if ((data as any)?.queue_contract !== undefined) return this.sendMeetingPcm(data)
     if ((data as { chat_context?: unknown }).chat_context !== undefined && !this.supportsChatContext()) return false
     const type = (data as { type?: unknown }).type
+    if ((type === "native.cruise.ask_each" || Object.hasOwn(data,"native_text_only")) && !this.supportsConfirmEach()) return false
     // Do not buffer authorization across pairing, socket replacement or a
     // switch back to the legacy companion, even during frame preparation.
     const cruise = typeof type === "string" && type.startsWith("native.cruise.")
-    if (cruise || type === "security.confirmation.response") {
-      if ((cruise && !this.isNativeDesktop()) || !this.ws) return false
+    const brief = typeof type === "string" && type.startsWith("brief.")
+    const acpAction = typeof type === "string" && type.startsWith("acp.") && type !== "acp.list"
+    if (cruise || brief || acpAction || type === "security.confirmation.response") {
+      if ((type === "acp.ui_start" || type === "acp.session.prompt" || type === "acp.session.followup") &&
+          Object.hasOwn(data,"submission_id") !== this.isNativeDesktop()) return false
+      if (((cruise || brief) && !this.isNativeDesktop()) || !this.ws) return false
       if (type === "native.cruise.set" && (data as { tier?: unknown }).tier !== "off" && !this.supportsV2Cruise()) {
         return false
       }
+      if (type === "native.cruise.set" && Object.hasOwn(data, "scope") && !this.supportsV2Capability("cruise_scope_v1")) return false
       const current = this.desktopBrowserConnectionCurrent()
       const wire = JSON.stringify(data)
       if (!current()) return false
@@ -729,11 +779,16 @@ export class WSClient {
     return this.isNativeDesktop() && this.supportsV2Capability("action_class_v2")
   }
 
+  supportsConfirmEach(): boolean {
+    return this.supportsV2Cruise() && this.confirmEach
+  }
+
   supportsChatContext() {
     return this.authenticated && this.chatContextControls && this.ws?.readyState === WebSocket.OPEN
   }
 
   supportsTaskWindows() { return this.isNativeDesktop() && this.browserTaskWindows }
+  supportsTaskHandoff() { return this.supportsTaskWindows() && this.browserHandoff }
 
   supportsFileUploadParts(): boolean {
     return this.authenticated && this.fileUploadParts && this.ws?.readyState === WebSocket.OPEN
@@ -819,9 +874,10 @@ export class WSClient {
    * Checks if the WebSocket is still alive; reconnects if dead.
    */
   checkAndReconnect() {
-    if (this.storageUnavailable && !this.changing) { void this.connectStored(); return }
+    if (this.pairing || this.changing) return
+    if (this.storageUnavailable) { void this.connectStored(); return }
     // No secret stored — nothing to reconnect with; wait for setSecret().
-    if (this.unpaired || this.changing) return
+    if (this.unpaired) return
     if (this.ws && !this.authenticated && Date.now() - this.handshakeStarted >= HANDSHAKE_MS) {
       this.discardSocket()
       this.setState("disconnected")
@@ -847,13 +903,17 @@ export class WSClient {
    * P1 C-RACE-07: user-initiated reconnect from DisconnectedBanner.
    * Resets backoff and forces a fresh socket even if mid-retry.
    */
-  forceReconnect() {
-    if (this.storageUnavailable && !this.changing) { void this.connectStored(); return }
-    if (this.unpaired) return
+  forceReconnect(): "busy" | "unpaired" | "connecting" {
+    // Another panel can request a reconnect during a provisional switch. Keep
+    // the original connection alive until the candidate has been committed.
+    if (this.pairing || this.changing) return "busy"
+    if (this.storageUnavailable) { void this.connectStored(); return "connecting" }
+    if (this.unpaired) return "unpaired"
     this.discardSocket()
     this.reconnectAttempts = 0
     this.setState("connecting")
     this.connect(true)
+    return "connecting"
   }
 
   private setState(state: ConnectionState, silent = false) {

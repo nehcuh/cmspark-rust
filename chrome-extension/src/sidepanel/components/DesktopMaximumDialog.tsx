@@ -10,7 +10,7 @@ type Offer = { scope?: string; review_id: string; apps: { token: string; name: s
 type ArmBlocker = "offer" | "apps" | "images" | "unattended" | "phrase"
 
 const ARM_BLOCKER_MESSAGES: Record<ArmBlocker, string> = {
-  offer: "尚未收到 Companion 的授权范围，请检查连接。",
+  offer: "尚未收到桌面端的授权范围，请检查连接。",
   apps: "暂时不能确认授权：没有符合条件的应用。请在“应用”面板确认“全局 App”和“坐标操作”已开启，至少一个 GUI 应用已“启用”，并在其“···”菜单选择“允许坐标操作”。完成后关闭并重新打开此弹窗。",
   images: "已选择发送窗口图，但当前没有可用的接收模型。请关闭并重新打开弹窗以取消发图，或先在设置中启用视觉分析并复用支持图片的主模型。",
   unattended: "无人值守已武装，不能同时开启桌面最大权限。请关闭弹窗，在“运行自主度”中解除无人值守后重新打开。",
@@ -98,7 +98,7 @@ export function DesktopMaximumDialog({ onClose }: { onClose(): void }) {
       setError(reason)
     }
     const timeout = !active ? setTimeout(() => {
-      fail(native ? "桌面端没有返回清单，请检查扩展连接后重新检查。" : "尚未收到 Companion 的授权范围，请检查连接和版本。")
+      fail(native ? "桌面端没有返回清单，请检查扩展连接后重新检查。" : "尚未收到桌面端的授权范围，请检查连接和版本。")
     }, 8000) : undefined
     const receive = (msg: any, sender: chrome.runtime.MessageSender) => {
       if (!mounted || sender.id !== chrome.runtime.id || sender.tab) return
@@ -148,11 +148,11 @@ export function DesktopMaximumDialog({ onClose }: { onClose(): void }) {
     if (!active) chrome.runtime.sendMessage({ type: "computer.maximum.review" }).then(r => {
       if (!received && !r?.ok) {
         clearTimeout(timeout)
-        fail(native ? "无法读取应用清单，请检查桌面端连接。" : "请重新加载扩展，并连接支持桌面最大权限的 Companion。")
+        fail(native ? "无法读取应用清单，请检查桌面端连接。" : "请重新加载扩展，并连接支持桌面最大权限的桌面端。")
       }
     }).catch(() => {
       clearTimeout(timeout)
-      if (!received) fail(native ? "无法连接桌面端，请重新检查。" : "无法连接 Companion。")
+      if (!received) fail(native ? "无法连接桌面端，请重新检查。" : "无法连接桌面端。")
     })
     return () => {
       mounted = false
@@ -245,7 +245,7 @@ export function DesktopMaximumDialog({ onClose }: { onClose(): void }) {
         : blocker === "apps" ? <p id="desktop-maximum-arm-reason" role="alert">{ARM_BLOCKER_MESSAGES.apps}</p> : null) : !error && <p role="status">正在读取已授权应用…</p>}
       {offer?.receiver && <label><input type="checkbox" checked={images} onChange={e => setImages(e.target.checked)} /> 同时允许把目标窗口图发给 {offer.receiver.model}（{offer.receiver.endpoint}），并自动执行模型建议的点击。窗口图可能包含私人内容，模型也可能点错。</label>}
       {offer?.receiver && images && <p role="note" id="desktop-maximum-retention">{offer.retention_disclosure ?? "外部留存：这张窗口图会发送给上面显示的接收地址所属的服务方；CMspark 不承诺对方不留存、不留存多久，也不承诺对方已删除。"}</p>}
-      <p>默认仅使用本机无障碍接口和文字识别。授权最长 8 小时，连接断开或 Companion 重启即失效。点击“急停”可中断任务，也可以随时在此解除。</p>
+      <p>默认仅使用本机无障碍接口和文字识别。授权最长 8 小时，连接断开或桌面端重启即失效。点击“急停”可中断任务，也可以随时在此解除。</p>
       <label>输入“{AUTOPILOT_ARM_PHRASE}”确认 <input value={phrase} onChange={e => setPhrase(e.target.value)}
         onCompositionEnd={e => setPhrase(e.currentTarget.value)} autoComplete="off" /></label>
     </>}
@@ -255,7 +255,7 @@ export function DesktopMaximumDialog({ onClose }: { onClose(): void }) {
     <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
       <button type="button" onClick={onClose}>关闭</button>
       <button type="button" disabled={pending || blocker !== null}
-        title={pending ? "正在等待 Companion 响应。" : blocker ? ARM_BLOCKER_MESSAGES[blocker] : undefined}
+        title={pending ? "正在等待桌面端响应。" : blocker ? ARM_BLOCKER_MESSAGES[blocker] : undefined}
         aria-describedby={blocker === "apps" || blocker === "images" || blocker === "unattended" ? "desktop-maximum-arm-reason" : undefined}
         onClick={submit}>{active ? "解除桌面最大权限" : "确认授权"}</button>
     </div>

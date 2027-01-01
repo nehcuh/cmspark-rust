@@ -53,7 +53,7 @@ fn credentials(state: &State) -> (u16, String) {
 }
 fn authenticated() -> (State, Uuid, Receiver<Update>, Socket) {
     let mut s = State::default();
-    let (owner, updates) = s.start(ID).unwrap();
+    let (owner, updates) = s.start(None).unwrap();
     let (port, key) = credentials(&s);
     let mut socket = request(port, &format!("chrome-extension://{ID}"), "cmspark/tab/v1").unwrap();
     let hello = packet(&mut socket);
@@ -89,7 +89,7 @@ fn share() -> Value {
 #[test]
 fn accepted_connection_waits_for_the_first_http_bytes() {
     let mut s = State::default();
-    let (_, _updates) = s.start(ID).unwrap();
+    let (_, _updates) = s.start(Some(ID)).unwrap();
     let (port, _) = credentials(&s);
     let raw = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     // Simulate a peer that has connected but hasn't been scheduled for the
@@ -138,8 +138,14 @@ fn pin_origin_and_reject_unauthenticated_or_wrong_path() {
         ),
     ] {
         let mut s = State::default();
-        let (_, updates) = s.start(ID).unwrap();
+        let (_, updates) = s.start(Some(ID)).unwrap();
         assert!(request(credentials(&s).0, origin, path).is_none());
+        assert!(matches!(next(&updates), Update::End(_)));
+    }
+    for origin in ["https://example.org", "chrome-extension://invalid", "null"] {
+        let mut s = State::default();
+        let (_, updates) = s.start(None).unwrap();
+        assert!(request(credentials(&s).0, origin, "cmspark/tab/v1").is_none());
         assert!(matches!(next(&updates), Update::End(_)));
     }
     for frame in [
@@ -147,7 +153,7 @@ fn pin_origin_and_reject_unauthenticated_or_wrong_path() {
         json!({"op":"auth","nonce":"1".repeat(32),"proof":"2".repeat(64)}),
     ] {
         let mut s = State::default();
-        let (_, updates) = s.start(ID).unwrap();
+        let (_, updates) = s.start(None).unwrap();
         let mut ws = request(
             credentials(&s).0,
             &format!("chrome-extension://{ID}"),
@@ -228,7 +234,7 @@ fn reject_invalid_origin_or_private_extra_fields() {
         "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
         "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
     ] {
-        assert!(s.start(bad).is_err() && s.code().is_none())
+        assert!(s.start(Some(bad)).is_err() && s.code().is_none())
     }
     for (k, v) in [
         ("origin", json!("https://user:password@site.org")),
@@ -256,15 +262,16 @@ fn cancellation_and_stale_connection_cannot_grant_or_restore_data() {
     s.request(owner, 0);
     assert_eq!(packet(&mut ws)["op"], "propose");
     s.clear();
+    assert!(updates.is_closed());
     let _ = ws.send(Message::text(r#"{"op":"accept","index":0}"#));
     assert!(ws.read().is_err());
-    let (new, rx) = s.start(ID).unwrap();
-    s.apply(owner, next(&updates));
+    let (new, rx) = s.start(Some(ID)).unwrap();
+    s.apply(owner, Update::End(CLOSED));
     s.request(owner, 0);
     assert_eq!(s.owner(), Some(new));
     assert!(!s.requested && s.page.is_none());
     s.clear();
-    assert!(matches!(next(&rx), Update::End(_)));
+    assert!(rx.is_closed());
 }
 
 #[test]
@@ -276,7 +283,7 @@ fn expired_listener_never_accepts() {
     assert_eq!(
         transport::serve(
             listener,
-            ID,
+            Some(ID),
             "test",
             Instant::now(),
             &stop,

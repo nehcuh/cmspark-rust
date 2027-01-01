@@ -18,6 +18,31 @@ pub(crate) const OUTCOME_UNKNOWN_STOP: &str =
 /// Originating browser `(tab_id, origin_peer, navigation_key)` tuple for an uncertain operation (`R48-P1-10`).
 pub(crate) type OperationTarget = (i64, Option<String>, Option<String>);
 
+/// Only actions on the page. A browser receipt confirms the interaction,
+/// never a completed payment, submission or other outcome on the site.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TaskWindowProgress {
+    pub actions: BTreeMap<String, ActionCounts>,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActionCounts {
+    pub acknowledged: usize,
+    pub uncertain: usize,
+    pub not_sent: usize,
+}
+
+impl TaskWindowProgress {
+    pub fn needs_review(&self) -> bool {
+        self.incomplete
+            || self
+                .actions
+                .values()
+                .any(|a| a.acknowledged > 0 || a.uncertain > 0)
+    }
+}
+
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS native_operations(
@@ -35,6 +60,8 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             line INTEGER NOT NULL REFERENCES lines(id) ON DELETE CASCADE
         );
         CREATE UNIQUE INDEX IF NOT EXISTS pending_operation ON native_operations(line) WHERE outcome IS NULL;
+        CREATE INDEX IF NOT EXISTS window_action_line ON native_operations(line)
+            WHERE tool IN ('click','select_option','type');
         CREATE INDEX IF NOT EXISTS operation_time ON native_operations(started);
         CREATE TABLE IF NOT EXISTS operation_dispatched(
             operation_id INTEGER PRIMARY KEY REFERENCES native_operations(id) ON DELETE CASCADE,
@@ -455,6 +482,46 @@ pub(crate) fn error(m: &Value, reason: &str) -> Value {
 }
 
 impl Store {
+    /// Read one consistent snapshot for the selected interrupted reply. This
+    /// also runs during render, so a busy database must not hang the editor.
+    pub(crate) fn task_window_progress(&self, line: i64) -> Result<TaskWindowProgress> {
+        self.with_nonblocking_busy_timeout_ref(|db| {
+            let mut stmt = db.db.prepare_cached(
+                "SELECT COUNT(o.id) FILTER (WHERE o.outcome='ok' AND u.operation_id IS NULL),
+                        COUNT(o.id) FILTER (WHERE u.operation_id IS NOT NULL OR
+                            (d.operation_id IS NOT NULL AND o.outcome IS NOT 'ok')),
+                        COUNT(o.id) FILTER (WHERE o.outcome IN ('cancelled','failed','denied')
+                            AND d.operation_id IS NULL AND u.operation_id IS NULL),
+                        m.created < ?3 OR instr(l.state, ?4)>0 OR
+                            EXISTS(SELECT 1 FROM uncertain_lines WHERE line=l.id), o.tool
+                 FROM desktop_task_window_turns w
+                 JOIN lines l ON l.id=w.line
+                 JOIN host_messages m ON m.line=l.id AND m.thread=l.thread
+                 LEFT JOIN native_operations o ON o.line=l.id AND o.tool IN ('click','select_option','type')
+                 LEFT JOIN operation_dispatched d ON d.operation_id=o.id
+                 LEFT JOIN operation_uncertain u ON u.operation_id=o.id
+                 WHERE l.id=?1 AND l.thread=?2 AND l.user=0 AND l.state NOT IN ('','live')
+                    AND l.id=(SELECT MAX(id) FROM lines WHERE thread=?2)
+                 GROUP BY l.id,o.tool"
+            ).map_err(db_error)?;
+            let mut rows = stmt.query(params![line, db.selected, cutoff(), OUTCOME_UNKNOWN_STOP])
+                .map_err(db_error)?;
+            let mut result = None;
+            while let Some(row) = rows.next().map_err(db_error)? {
+                let progress = result.get_or_insert_with(TaskWindowProgress::default);
+                progress.incomplete = row.get(3).map_err(db_error)?;
+                if let Some(tool) = row.get::<_, Option<String>>(4).map_err(db_error)? {
+                    progress.actions.insert(tool, ActionCounts {
+                        acknowledged: row.get(0).map_err(db_error)?,
+                        uncertain: row.get(1).map_err(db_error)?,
+                        not_sent: row.get(2).map_err(db_error)?,
+                    });
+                }
+            }
+            result.ok_or_else(|| UNAVAILABLE.to_owned())
+        })
+    }
+
     // Caller passes a name from the native registry after the inference layer
     // matches it against the exact list advertised to this turn. Returns the
     // immutable AUTOINCREMENT `operation_id` so late receipts can never settle
@@ -2146,6 +2213,68 @@ fn render(reply: &Value, failures: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::taints::TaintSet;
+
+    #[test]
+    fn task_window_progress_survives_restart_and_cannot_claim_a_later_turn() {
+        let dir = crate::store::private_test_dir();
+        let (thread, line) = {
+            let mut db = Store::open(dir.path()).unwrap();
+            let request = db
+                .begin_web_with_taint("申请并核对", TaintSet::public(), true)
+                .unwrap();
+            let ticket = request.ticket;
+            let line = db.line_for_ticket(ticket).unwrap();
+            assert!(db.task_window_progress(line).is_err());
+            for tool in [
+                "create_tab",
+                "get_interactive_snapshot",
+                "type",
+                "select_option",
+                "get_page_text",
+            ] {
+                let id = db.start_operation(ticket, tool).unwrap();
+                db.mark_operation_dispatched_by_id(id, tool, true).unwrap();
+                db.finish_operation(ticket, tool, Outcome::Ok).unwrap();
+            }
+            db.start_operation(ticket, "click").unwrap();
+            db.finish_operation(ticket, "click", Outcome::Denied)
+                .unwrap();
+            let id = db.start_operation(ticket, "click").unwrap();
+            db.mark_operation_dispatched_by_id(id, "click", true)
+                .unwrap();
+            // Simulate losing the process after dispatch and before a receipt.
+            (db.selected, line)
+        };
+        let mut db = Store::open(dir.path()).unwrap();
+        db.select(thread).unwrap();
+        let progress = db.task_window_progress(line).unwrap();
+        assert_eq!(progress.actions.len(), 3);
+        assert_eq!(progress.actions["type"].acknowledged, 1);
+        assert_eq!(progress.actions["select_option"].acknowledged, 1);
+        assert_eq!(progress.actions["click"].uncertain, 1);
+        assert_eq!(progress.actions["click"].not_sent, 1);
+        assert!(progress.needs_review());
+        let next = db
+            .begin_web_with_taint("另一项申请", TaintSet::public(), true)
+            .unwrap();
+        assert!(db.task_window_progress(line).is_err());
+        let next_line = db.line_for_ticket(next.ticket).unwrap();
+        db.start_operation(next.ticket, "click").unwrap();
+        db.stop_thread(thread).unwrap();
+        let next = db.task_window_progress(next_line).unwrap();
+        assert!(!next.needs_review());
+        assert_eq!(next.actions["click"].not_sent, 1);
+        db.db
+            .execute(
+                "UPDATE host_messages SET created=0 WHERE line=?",
+                [next_line],
+            )
+            .unwrap();
+        assert!(db.task_window_progress(next_line).unwrap().needs_review());
+        db.db.execute("DROP TABLE native_operations", []).unwrap();
+        assert!(db.task_window_progress(next_line).is_err());
+    }
     #[test]
     fn denials_are_separate_from_failures_and_success_breaks_a_streak() {
         let mut db = Store::memory();
