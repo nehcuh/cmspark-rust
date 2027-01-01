@@ -93,10 +93,9 @@ pub(super) fn locate(claim: &str, parts: Parts<'_>) -> Vec<Anchor> {
                             prefix,
                             "本次" | "这项" | "此项" | "当前" | "已有" | "相关" | "其他" | "单独"
                         )
+                        && (prefix.chars().count() > 1 || matches!(prefix, "读" | "写"))
                     {
-                        if prefix.chars().count() > 1 || matches!(prefix, "读" | "写") {
-                            add(name, Kind::Permission);
-                        }
+                        add(name, Kind::Permission);
                     }
                     break;
                 }

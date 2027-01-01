@@ -950,7 +950,7 @@ mod tests {
         .unwrap();
         let mut run = Delivery::new(brief, "本机".into(), "fp".into());
         let reply = |run: &mut Delivery, ids: Vec<usize>, checking: bool, items: Value| {
-            assert_eq!(run.groups(), [ids.clone()]);
+            assert_eq!(run.groups(), std::slice::from_ref(&ids));
             for &i in &ids {
                 assert_eq!(run.items[i].answer.is_some(), checking);
                 run.items[i].status = if checking {

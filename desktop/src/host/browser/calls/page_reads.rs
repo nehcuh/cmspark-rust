@@ -55,69 +55,6 @@ impl PageReads {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{inference::Provider, store::taints::Receiver};
-
-    fn document() -> Document {
-        Document {
-            peer: 1,
-            thread: "thread".into(),
-            receiver: Receiver::new(Provider::Local, "http://127.0.0.1:1234/v1", "test"),
-            tab: 4,
-            navigation_key: "a".repeat(64),
-            scope: PageScope::Task,
-        }
-    }
-
-    #[test]
-    fn never_revive_an_expired_exhausted_or_retargeted_grant() {
-        let now = Instant::now();
-        let reads = PageReads::default();
-        let allow = || {
-            Offer {
-                session: reads.clone(),
-                document: document(),
-            }
-            .accept(now)
-        };
-        allow();
-        for _ in 0..12 {
-            assert!(reads.consume(&document(), now));
-        }
-        assert!(!reads.consume(&document(), now));
-        allow();
-        assert!(!reads.consume(&document(), now + Duration::from_secs(600)));
-        for other in [
-            Document {
-                peer: 2,
-                ..document()
-            },
-            Document {
-                tab: 5,
-                ..document()
-            },
-            Document {
-                navigation_key: "b".repeat(64),
-                ..document()
-            },
-            Document {
-                scope: PageScope::Standard,
-                ..document()
-            },
-            Document {
-                thread: "another".into(),
-                ..document()
-            },
-        ] {
-            allow();
-            assert!(!reads.consume(&other, now));
-            assert!(!reads.consume(&document(), now));
-        }
-    }
-}
-
 impl Calls {
     // Called after the normal route, source, tool, grant, model and eligibility
     // checks. Only replace a newly prepared confirmation, before it is sent.
@@ -190,6 +127,69 @@ impl Calls {
             let (req, tx) = p.work.take().expect("validated work");
             p.active_clock.end_approval();
             *frame = self.issue(p, req, tx, now).1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{inference::Provider, store::taints::Receiver};
+
+    fn document() -> Document {
+        Document {
+            peer: 1,
+            thread: "thread".into(),
+            receiver: Receiver::new(Provider::Local, "http://127.0.0.1:1234/v1", "test"),
+            tab: 4,
+            navigation_key: "a".repeat(64),
+            scope: PageScope::Task,
+        }
+    }
+
+    #[test]
+    fn never_revive_an_expired_exhausted_or_retargeted_grant() {
+        let now = Instant::now();
+        let reads = PageReads::default();
+        let allow = || {
+            Offer {
+                session: reads.clone(),
+                document: document(),
+            }
+            .accept(now)
+        };
+        allow();
+        for _ in 0..12 {
+            assert!(reads.consume(&document(), now));
+        }
+        assert!(!reads.consume(&document(), now));
+        allow();
+        assert!(!reads.consume(&document(), now + Duration::from_secs(600)));
+        for other in [
+            Document {
+                peer: 2,
+                ..document()
+            },
+            Document {
+                tab: 5,
+                ..document()
+            },
+            Document {
+                navigation_key: "b".repeat(64),
+                ..document()
+            },
+            Document {
+                scope: PageScope::Standard,
+                ..document()
+            },
+            Document {
+                thread: "another".into(),
+                ..document()
+            },
+        ] {
+            allow();
+            assert!(!reads.consume(&other, now));
+            assert!(!reads.consume(&document(), now));
         }
     }
 }

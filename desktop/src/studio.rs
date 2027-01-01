@@ -459,20 +459,19 @@ impl Studio {
             .recording_setup
             .as_ref()
             .is_some_and(|r| r.view != self.meeting_context || !self.meetings.contains(&r.source))
+            && let Some(r) = self.recording_setup.take()
         {
-            if let Some(r) = self.recording_setup.take() {
-                if r.checking || r.download.is_some() && self.voice.transfer.is_some() {
-                    self.voice.cancel();
-                }
-                if self
-                    .voice
-                    .proposal
-                    .as_ref()
-                    .is_some_and(|p| Some(p.token) == r.download)
-                {
-                    self.voice.proposal = None;
-                    self.weight_timer = None;
-                }
+            if r.checking || r.download.is_some() && self.voice.transfer.is_some() {
+                self.voice.cancel();
+            }
+            if self
+                .voice
+                .proposal
+                .as_ref()
+                .is_some_and(|p| Some(p.token) == r.download)
+            {
+                self.voice.proposal = None;
+                self.weight_timer = None;
             }
         }
         self.minutes_setup.refresh(db, &self.meetings)?;

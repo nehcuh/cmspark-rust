@@ -119,7 +119,7 @@ impl Workspace {
                         .label(if filter { "查看全部".to_owned() } else { format!("只看需核对（{problems}）") })
                         .on_click(cx.listener(move |s,_,_,cx|{
                             let r=&mut s.studio.migration.report;
-                            r.problems=!filter;
+                            r.problems = !filter;
                             r.page=0;
                             cx.notify();
                         }))))
@@ -129,7 +129,7 @@ impl Workspace {
                         .tooltip("仅在本窗口显示旧版标题，导出仍会脱敏")
                         .on_click(cx.listener(|s,_,_,cx|{
                             let r=&mut s.studio.migration.report;
-                            r.show_titles=!r.show_titles;
+                            r.show_titles = !r.show_titles;
                             cx.notify();
                         }))))
                 .child(Button::new("migration-export").small()

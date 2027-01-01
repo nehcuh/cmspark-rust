@@ -304,43 +304,6 @@ fn receipt_text(entry: &EvidenceEntry) -> (&str, &str) {
     (title, detail)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{EvidenceEntry, TrustDomain, VerificationState, receipt_text, visible_step_label};
-
-    #[test]
-    fn collaboration_catalog_has_readable_actions_and_receipts() {
-        for definition in crate::host::fleet_and_local_tools_for_test() {
-            let tool = definition["function"]["name"].as_str().unwrap();
-            let label = visible_step_label(tool);
-            assert_ne!(label, tool);
-            let mut receipt = EvidenceEntry {
-                id: 1,
-                task_id: "fixture".into(),
-                domain: TrustDomain::LocalTools,
-                tool_name: tool.into(),
-                display_url: format!("local-tool/{tool}"),
-                title: tool.into(),
-                excerpt: String::new(),
-                verification: VerificationState::Verified,
-                captured_at_ms: 0,
-                published_hint: None,
-                taints: crate::store::taints::TaintSet::public(),
-            };
-            for status in ["执行已核验", "已被拒绝", "未派发", "未完成"] {
-                receipt.excerpt = format!("工具 {tool} {status}");
-                let (title, detail) = receipt_text(&receipt);
-                assert_eq!(title, label);
-                assert!(!detail.contains(tool));
-            }
-            receipt.display_url = "https://example.org/".into();
-            let (title, detail) = receipt_text(&receipt);
-            assert_eq!(title, tool);
-            assert_eq!(detail, receipt.excerpt);
-        }
-    }
-}
-
 fn step_row_compact(step: &TaskStep, place: &str, dark: bool, cx: &App) -> Div {
     let t = cx.theme();
     let label = visible_step_label(&step.label).to_owned();
@@ -1832,5 +1795,42 @@ impl Workspace {
             .child(body)
             .when(has_actions, |c| c.child(actions))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EvidenceEntry, TrustDomain, VerificationState, receipt_text, visible_step_label};
+
+    #[test]
+    fn collaboration_catalog_has_readable_actions_and_receipts() {
+        for definition in crate::host::fleet_and_local_tools_for_test() {
+            let tool = definition["function"]["name"].as_str().unwrap();
+            let label = visible_step_label(tool);
+            assert_ne!(label, tool);
+            let mut receipt = EvidenceEntry {
+                id: 1,
+                task_id: "fixture".into(),
+                domain: TrustDomain::LocalTools,
+                tool_name: tool.into(),
+                display_url: format!("local-tool/{tool}"),
+                title: tool.into(),
+                excerpt: String::new(),
+                verification: VerificationState::Verified,
+                captured_at_ms: 0,
+                published_hint: None,
+                taints: crate::store::taints::TaintSet::public(),
+            };
+            for status in ["执行已核验", "已被拒绝", "未派发", "未完成"] {
+                receipt.excerpt = format!("工具 {tool} {status}");
+                let (title, detail) = receipt_text(&receipt);
+                assert_eq!(title, label);
+                assert!(!detail.contains(tool));
+            }
+            receipt.display_url = "https://example.org/".into();
+            let (title, detail) = receipt_text(&receipt);
+            assert_eq!(title, tool);
+            assert_eq!(detail, receipt.excerpt);
+        }
     }
 }

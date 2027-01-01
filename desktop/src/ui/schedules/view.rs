@@ -10,18 +10,6 @@ fn incomplete_delivery(saved: usize, expected: usize) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::incomplete_delivery;
-
-    #[test]
-    fn incomplete_delivery_reports_what_can_actually_be_reviewed() {
-        assert!(incomplete_delivery(0, 1).contains("没有保存"));
-        assert!(incomplete_delivery(1, 2).contains("其余步骤不会自动补跑"));
-        assert!(incomplete_delivery(2, 2).contains("未收到完成确认"));
-    }
-}
-
 impl Schedules {
     fn status(&self, row: &Schedule, now: i64) -> &'static str {
         let details = self.details.get(&row.plan);
@@ -523,5 +511,17 @@ impl Workspace {
                         .child(text.clone()),
                 )
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::incomplete_delivery;
+
+    #[test]
+    fn incomplete_delivery_reports_what_can_actually_be_reviewed() {
+        assert!(incomplete_delivery(0, 1).contains("没有保存"));
+        assert!(incomplete_delivery(1, 2).contains("其余步骤不会自动补跑"));
+        assert!(incomplete_delivery(2, 2).contains("未收到完成确认"));
     }
 }

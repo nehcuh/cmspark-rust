@@ -367,10 +367,10 @@ impl Schedules {
         if previous == Some(id) && !current.is_empty() {
             return;
         }
-        if let Some(old) = previous.filter(|old| *old != id) {
-            if !current.is_empty() {
-                self.time_drafts.insert(old, current);
-            }
+        if let Some(old) = previous.filter(|old| *old != id)
+            && !current.is_empty()
+        {
+            self.time_drafts.insert(old, current);
         }
         let value = self
             .time_drafts

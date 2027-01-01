@@ -1359,32 +1359,30 @@ impl Workspace {
                     ),
             );
         }
-        if running {
-            if paired > 0 {
-                let granted = host.peers.iter().any(|p| host.env.enabled(*p));
-                form = form.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .justify_between()
-                        .child(muted(
-                            "仅允许指定扩展增删和更新本机变量。不会向它回传密钥。",
-                            cx,
-                        ))
-                        .child(
-                            Button::new("host-edit-vars")
-                                .label(if granted {
-                                    "关闭变量编辑"
-                                } else {
-                                    "允许编辑 5 分钟"
-                                })
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.toggle_variable_edits();
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            }
+        if running && paired > 0 {
+            let granted = host.peers.iter().any(|p| host.env.enabled(*p));
+            form = form.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .child(muted(
+                        "仅允许指定扩展增删和更新本机变量。不会向它回传密钥。",
+                        cx,
+                    ))
+                    .child(
+                        Button::new("host-edit-vars")
+                            .label(if granted {
+                                "关闭变量编辑"
+                            } else {
+                                "允许编辑 5 分钟"
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.toggle_variable_edits();
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
         form.child(self.chrome_handoff_card(cx))
             .child(

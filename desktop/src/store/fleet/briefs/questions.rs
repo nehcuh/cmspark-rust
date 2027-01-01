@@ -76,36 +76,34 @@ fn focus(question: &mut Value, text: &str, passages: &[(String, &str)]) {
             .trim_start()
             .strip_prefix(*clause)
             .is_some_and(|s| s.trim_start().starts_with(['，', ',', '。', '；', ';']))
+        && let Some((before, verb)) = clause.split_once('已')
+        && matches!(
+            before,
+            "" | "我"
+                | "我们"
+                | "本人"
+                | "刚刚"
+                | "现在"
+                | "后来"
+                | "之前"
+                | "目前"
+                | "我刚刚"
+                | "我现在"
+                | "我后来"
+                | "我之前"
+                | "我目前"
+        )
+        && (2..=12).contains(&verb.chars().count())
+        && !verb.contains(['吗', '否', '没', '未', '不', '或', '若', '如'])
     {
-        if let Some((before, verb)) = clause.split_once('已')
-            && matches!(
-                before,
-                "" | "我"
-                    | "我们"
-                    | "本人"
-                    | "刚刚"
-                    | "现在"
-                    | "后来"
-                    | "之前"
-                    | "目前"
-                    | "我刚刚"
-                    | "我现在"
-                    | "我后来"
-                    | "我之前"
-                    | "我目前"
-            )
-            && (2..=12).contains(&verb.chars().count())
-            && !verb.contains(['吗', '否', '没', '未', '不', '或', '若', '如'])
-        {
-            let action = verb.strip_prefix('经').unwrap_or(verb);
-            let span = &clause[before.len()..];
-            let contrast = [format!("未{action}"), format!("未获{action}")]
-                .into_iter()
-                .find(|s| passages.iter().any(|(_, p)| p.contains(s)));
-            if let Some(contrast) = contrast {
-                done.push(span);
-                opposites.push(contrast);
-            }
+        let action = verb.strip_prefix('经').unwrap_or(verb);
+        let span = &clause[before.len()..];
+        let contrast = [format!("未{action}"), format!("未获{action}")]
+            .into_iter()
+            .find(|s| passages.iter().any(|(_, p)| p.contains(s)));
+        if let Some(contrast) = contrast {
+            done.push(span);
+            opposites.push(contrast);
         }
     }
     // When the instruction describes an uncompleted prerequisite, also
@@ -117,8 +115,8 @@ fn focus(question: &mut Value, text: &str, passages: &[(String, &str)]) {
             let line = sentence
                 .trim()
                 .trim_start_matches(|c: char| c.is_ascii_digit());
-            let line = if line.starts_with(". ") {
-                line[2..].trim_start()
+            let line = if let Some(rest) = line.strip_prefix(". ") {
+                rest.trim_start()
             } else {
                 sentence.trim()
             };

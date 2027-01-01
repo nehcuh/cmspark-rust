@@ -47,14 +47,14 @@ fn stamp(s: &str) -> String {
         .replace([' ', '　', ','], "")
         .replace('％', "%");
     // Common one-digit counters, e.g. 两件, 二件 and 2 件.
-    if let Some(first) = value.chars().next() {
-        if let Some(n) = "零一二三四五六七八九十两".chars().position(|c| c == first) {
-            let digit = if n == 11 { 2 } else { n };
-            if value[first.len_utf8()..]
-                .starts_with(|c: char| !"一二两三四五六七八九十百千万零".contains(c))
-            {
-                value.replace_range(..first.len_utf8(), &digit.to_string());
-            }
+    if let Some(first) = value.chars().next()
+        && let Some(n) = "零一二三四五六七八九十两".chars().position(|c| c == first)
+    {
+        let digit = if n == 11 { 2 } else { n };
+        if value[first.len_utf8()..]
+            .starts_with(|c: char| !"一二两三四五六七八九十百千万零".contains(c))
+        {
+            value.replace_range(..first.len_utf8(), &digit.to_string());
         }
     }
     value
@@ -372,21 +372,19 @@ pub(super) fn check(items: &[Item], sources: &[&str]) -> Result<()> {
                     item.source
                 ));
             }
-            if let Some((name, state)) = grant_state(part) {
-                if states
+            if let Some((name, state)) = grant_state(part)
+                && (states
                     .insert((scope, name, "有效期"), state)
                     .is_some_and(|x| x != state)
                     || context.iter().all(|s| {
                         clauses(s)
                             .filter_map(grant_state)
                             .any(|(n, v)| n == name && v != state)
-                    })
-                {
-                    return Err(
-                        "授权的持续范围前后不一致。请区分单次操作和授权有效期，逐项引用原话。"
-                            .into(),
-                    );
-                }
+                    }))
+            {
+                return Err(
+                    "授权的持续范围前后不一致。请区分单次操作和授权有效期，逐项引用原话。".into(),
+                );
             }
             if let Some((name, kind, state)) = status(part) {
                 let prior = states.insert((scope, name, kind), state);

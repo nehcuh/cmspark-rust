@@ -140,7 +140,7 @@ fn template_controls_have_unique_ids_and_valid_bounds() {
     assert!(left < x && x + w < left + width && top < y && y + h < top + height);
     assert!(controls[&NOTE][1] >= top + height);
     assert!(controls[&NOTE][1] + controls[&NOTE][3] <= DIVIDER);
-    assert!(DIVIDER < BUTTON_Y && BUTTON_Y + BUTTON_H < HEIGHT);
+    const { assert!(DIVIDER < BUTTON_Y && BUTTON_Y + BUTTON_H < HEIGHT) };
 
     let [install, cancel] = actions(Page::Fresh);
     let [open, finish] = actions(Page::Installed);

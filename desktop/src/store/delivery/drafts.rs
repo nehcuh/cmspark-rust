@@ -138,6 +138,7 @@ impl Store {
         tx.commit().map_err(db_error)?;
         Ok(skipped)
     }
+    #[cfg(any(test, not(feature = "snapshot")))]
     pub(crate) fn delivery_stack(&self) -> Result<Vec<String>> {
         self.db
             .prepare("SELECT body FROM delivery_editors WHERE slot<0 ORDER BY slot DESC")

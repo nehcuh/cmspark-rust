@@ -260,6 +260,7 @@ impl Editor {
 }
 
 impl Workspace {
+    #[cfg(any(test, not(feature = "snapshot")))]
     pub(crate) fn restore_delivery(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(db) = self.local.as_ref() else {
             return;
