@@ -34,8 +34,12 @@ check_set extension "$client" "$client.sha256" "$source"
 for item in "${archives[@]}"; do unzip -tqq "desktops/$item"; done
 unzip -p "desktops/$windows.zip" CMsparkNative.exe | cmp - "desktops/$installer" || fail "installer differs from portable executable"
 unzip -tqq "extension/$client"
-worker=$(unzip -p "extension/$client" manifest.json | jq -er --arg v "$version" '
-  select(.version == $v and .manifest_version == 3 and .name == "CMspark Browser Agent")
+worker=$(unzip -p "extension/$client" manifest.json | jq -ser --arg v "$version" '
+  select(length == 1) | .[0]
+  | select(.version_name == $v and .manifest_version == 3 and .name == "CMspark Browser Agent")
+  | (.version | strings | split(".") | last) as $build
+  | select(.version == ($v + "." + $build))
+  | select($build | test("\\A[1-9][0-9]{0,4}\\z") and (tonumber <= 65535))
   | .background.service_worker
   | select(type == "string" and test("\\Astatic/background/index\\.[a-f0-9]{16}\\.js\\z"))
 ') || fail "invalid Chrome worker entry or manifest"
