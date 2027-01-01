@@ -232,10 +232,7 @@ fn relative(cwd: &str, raw: &str) -> Option<String> {
     };
     #[cfg(windows)]
     let local = local.replace('\\', "/");
-    let mut local = &local[..];
-    while let Some(rest) = local.strip_prefix("./") {
-        local = rest;
-    }
+    let local = local.trim_start_matches("./");
     if local.len() > 512
         || local.split('/').count() > 16
         || !local.split('/').all(|name| {
