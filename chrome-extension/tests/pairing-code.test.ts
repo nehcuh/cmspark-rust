@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import React from "react"
 import { pairingCodeKind, pairingFailureMessage, WSClient, type PairingFailureReason } from "../src/background/ws-client"
-import { PairingCode, pairingRecovery } from "../src/sidepanel/components/PairingCode"
+import { PairingCode, pairingRecovery, needsWorkerReload } from "../src/sidepanel/components/PairingCode"
 import { tokens, workspacePalette } from "../src/sidepanel/ui/tokens"
 
 const legacy = "ab".repeat(32)
@@ -11,10 +11,10 @@ const code = "cmspark-rust-v1." + legacy
 test("cross-version recovery separates first pairing, saved native and Companion connections, and unreadable storage", () => {
   const first = pairingRecovery({ paired: false })
   assert.equal(first.paired, false)
-  assert.match(first.hint, /点「配对」.*粘贴一次/)
+  assert.match(first.hint, /配对并复制.*顶部「配对」.*粘贴一次.*配对新扩展/)
   const saved = pairingRecovery({ paired: true, desktop: "rust", port: 23401 })
   assert.equal(saved.paired, true)
-  assert.match(saved.hint, /重连扩展.*连接已配对扩展.*无需重新粘贴/)
+  assert.match(saved.hint, /自动恢复.*未开启时点「重连扩展」.*无需重新粘贴/)
   assert.match(pairingRecovery({ paired: true, desktop: "legacy" }).hint, /启动已配对的旧版桌面端/)
   for (const response of [undefined, {}, { unavailable: true, paired: false }]) {
     const unknown = pairingRecovery(response)
@@ -25,6 +25,20 @@ test("cross-version recovery separates first pairing, saved native and Companion
   for (const reason of ["unreachable", "handshake_rejected"]) {
     assert.match(pairingFailureMessage(reason), /更换扩展.*旧版.*先更新桌面端/)
   }
+  assert.match(pairingFailureMessage("unreachable"), /打开桌面端.*配对并复制.*重连扩展.*重装扩展.*配对新扩展.*更换扩展/)
+  assert.doesNotMatch(pairingFailureMessage("unreachable"), /端口|127\.0\.0\.1/)
+})
+
+test("only a mismatched registration in this extension needs a reload", () => {
+  const saved = (globalThis as any).chrome
+  ;(globalThis as any).chrome = {runtime:{id:"fixture"}}
+  try {
+    const expected = "chrome-extension://fixture/index.new.js"
+    assert.equal(needsWorkerReload(expected, "chrome-extension://fixture/index.old.js"), true)
+    assert.equal(needsWorkerReload(expected, expected), false)
+    assert.equal(needsWorkerReload(expected, "chrome-extension://foreign/index.old.js"), false)
+    assert.equal(needsWorkerReload(expected), false)
+  } finally { (globalThis as any).chrome = saved }
 })
 
 test("the password field uses the same complete native and legacy grammar as the socket probe", () => {
@@ -142,7 +156,7 @@ test("Phase 3A: PairingCode maps structured failure reasons clearly without ever
     assert.equal(f.feedback.at(-1), undefined)
 
     const reasons: Array<[PairingFailureReason, string]> = [
-      ["unreachable", "无法连接到桌面端本机端口"],
+      ["unreachable", "配对新扩展"],
       ["handshake_rejected", "更换扩展"],
       ["storage_read_error", "读取扩展本地存储失败"],
       ["storage_error", "本地存储写入失败"],

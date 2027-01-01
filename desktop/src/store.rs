@@ -13,6 +13,12 @@ type Result<T> = std::result::Result<T, String>;
 #[cfg(feature = "native-runtime")]
 mod acp;
 #[cfg(feature = "native-runtime")]
+pub(crate) mod acp_drafts;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod acp_history;
+#[cfg(feature = "native-runtime")]
+mod acp_trust;
+#[cfg(feature = "native-runtime")]
 pub(crate) mod delivery;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod diagnostics;
@@ -58,6 +64,9 @@ pub(crate) mod revision;
 
 #[derive(Debug)]
 pub struct Thread {
+    // A private connection name is local decoration, never a public title.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) acp_name: Option<String>,
     pub id: i64,
     pub public_id: String,
     pub title: String,
@@ -824,6 +833,9 @@ impl Store {
             packs::init(&setup)?;
             diagnostics::init(&setup)?;
             acp::init(&setup)?;
+            acp_history::init(&setup)?;
+            acp_drafts::init(&setup)?;
+            acp_trust::init(&setup)?;
             plans::init(&setup)?;
             delivery::init(&setup)?;
             schedules::init(&setup)?;
@@ -1209,6 +1221,12 @@ impl Store {
         );
         #[cfg(not(feature = "native-runtime"))]
         let (project, joins) = ("NULL, NULL", "");
+        #[cfg(feature = "native-runtime")]
+        let acp = ", CASE WHEN t.title = 'ACP 对话' OR t.title GLOB 'ACP 对话 ([0-9]*)'
+                     THEN (SELECT a.name FROM acp_history a WHERE a.thread=t.id
+                          AND a.project IS b.project_id ORDER BY a.job DESC LIMIT 1) END";
+        #[cfg(not(feature = "native-runtime"))]
+        let acp = "";
         let mut stmt = self
             .db
             .prepare(&format!(
@@ -1217,7 +1235,7 @@ impl Store {
                    hit.id,
                    substr(hit.body,max(1,instr({fold}(hit.body),?2)-6),length(?2)+48),
                    {project} AS history_project, json_extract(h.metadata,'$.topic_folder'),
-                   json_extract(h.metadata,'$.user_tags'), json_extract(h.metadata,'$.digest.tags')
+                   json_extract(h.metadata,'$.user_tags'), json_extract(h.metadata,'$.digest.tags') {acp}
                  FROM threads t
                  JOIN host_threads h ON h.thread=t.id
                  {joins}
@@ -1268,6 +1286,8 @@ impl Store {
                     }
                 }
                 Ok(Thread {
+                    #[cfg(feature = "native-runtime")]
+                    acp_name: r.get(14)?,
                     id: r.get(0)?,
                     public_id: r.get(4)?,
                     title: r.get(1)?,

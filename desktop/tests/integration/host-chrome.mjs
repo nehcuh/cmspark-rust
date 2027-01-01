@@ -19,8 +19,25 @@ if (process.argv.some(a=>["--local-steps","--local-handoff","--inject-504"].incl
   throw Error("Use host-chrome.mjs <test-host> --browser-window --continuous with a local scenario")
 
 if (process.argv[2] === "--installed") {
-  const { runInstalled } = await import("./installed-chrome-steps.mjs")
-  await runInstalled()
+  const manualAcp = process.argv.includes("--acp")
+  try {
+    if (manualAcp) {
+      const { checkInstalledAcp } = await import("./installed-acp-manual.mjs")
+      checkInstalledAcp()
+    }
+    const { runInstalled } = await import("./installed-chrome-steps.mjs")
+    await runInstalled()
+  } catch (error) {
+    if (!manualAcp) throw error
+    const reason = error?.code === "ACP_QA" || error?.message?.startsWith("Use CMSPARK_TEST_INSTALLED_ACP") ? error.message :
+      error?.code === "EEXIST" ? "choose a new steps file under TEMP" :
+      ["timeout production MV3", "timeout synthetic page", "timeout local HTTPS certificate and page",
+       "timeout visible button 打开侧边栏", "timeout actual side panel", "timeout pairing prompt or saved QA binding"].includes(error?.message)
+        ? error.message : error?.message?.startsWith("timeout ") ? "installed panel did not become ready" :
+      "check Chrome for Testing, the production extension, loopback ports and steps file"
+    console.log("FAIL installed-acp", reason)
+    process.exitCode = 1
+  }
 } else if (process.argv[3] === "--browser-window") {
   const { runWindowFixture } = await import("./installed-chrome-steps.mjs")
   await runWindowFixture(resolve(process.argv[2]))

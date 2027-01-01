@@ -29,6 +29,8 @@ fn acp_scope_is_present_in_each_turn_and_clarifies_direct_actions() {
             assert!(prompt.contains("执行命令、联网"));
             assert_eq!(prompt.starts_with("仅审查"), !draft);
             assert_eq!(prompt.contains("统一差异"), draft);
+            assert_eq!(prompt.contains("不要重新读取或生成补丁"), draft);
+            assert!(restricted_prompt(&prompt));
         }
     }
 }

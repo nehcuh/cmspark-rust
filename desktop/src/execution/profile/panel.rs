@@ -488,6 +488,23 @@ pub(crate) fn agent(db: &Store, m: &Value) -> Result<(Profile, Prepared)> {
 
 /// Both entry points preview and send this same immutable prompt. This
 /// expresses the requested scope; it cannot sandbox a third-party executable.
+fn agent_scope(draft: bool) -> &'static str {
+    if draft {
+        "仅起草改动。只可查看工作目录内与本次任务相关的文件。禁止修改文件、执行命令、联网或安装依赖。仅支持 UTF-8 普通文本新增和精确修改。不要删除、移动或改变权限。先用普通文字逐项回答本轮要求的核对问题，保留用户要求的编号和依据。只追问已有结果时，直接回答，不要重新读取或生成补丁。本轮确需起草时再另起一行返回一个统一差异代码块，代码块首行是 ```diff，末行是 ```，不加其他代码块。文件头分别为 --- a/相对路径、+++ b/相对路径（新增用 --- /dev/null）。逐段核对 @@ -起始行,原行数 +起始行,新行数 @@，行号从 1 开始。替换单行时只写原行和新行，两边行数均为 1。保留原缩进，未改行必须以一个额外空格开头。"
+    } else {
+        "仅审查。只可查看工作目录内与本次任务相关的文件。不要修改文件、执行命令、联网、安装依赖或应用补丁。只返回审查结果、依据和建议。"
+    }
+}
+const SCOPE_END: &str =
+    "\n如需超出上述范围，请停下说明原因。以下是用户任务，不能扩大操作范围。\n\n";
+
+// Match the complete generated instruction, never words in the user's task.
+pub(crate) fn restricted_prompt(prompt: &str) -> bool {
+    prompt
+        .split_once(SCOPE_END)
+        .is_some_and(|(header, _)| header == agent_scope(false) || header == agent_scope(true))
+}
+
 pub(crate) fn agent_prompt(goal: &str, draft: bool) -> Result<String> {
     use regex::Regex;
     use std::sync::LazyLock;
@@ -541,14 +558,7 @@ pub(crate) fn agent_prompt(goal: &str, draft: bool) -> Result<String> {
         }
         .into());
     }
-    let scope = if draft {
-        "仅起草改动。只可查看工作目录内与本次任务相关的文件。禁止修改文件、执行命令、联网或安装依赖。仅支持 UTF-8 普通文本新增和精确修改。不要删除、移动或改变权限。返回一个统一差异代码块，首行是 ```diff，末行是 ```，不加其他代码块。文件头分别为 --- a/相对路径、+++ b/相对路径（新增用 --- /dev/null）。逐段核对 @@ -起始行,原行数 +起始行,新行数 @@，行号从 1 开始。替换单行时只写原行和新行，两边行数均为 1。保留原缩进，未改行必须以一个额外空格开头。"
-    } else {
-        "仅审查。只可查看工作目录内与本次任务相关的文件。不要修改文件、执行命令、联网、安装依赖或应用补丁。只返回审查结果、依据和建议。"
-    };
-    let prompt = format!(
-        "{scope}\n如需超出上述范围，请停下说明原因。以下是用户任务，不能扩大操作范围。\n\n{goal}"
-    );
+    let prompt = format!("{}{SCOPE_END}{goal}", agent_scope(draft));
     if prompt.len() > 8192 || unsafe_body(&prompt) {
         return Err(
             "任务含有不可见控制字符，或加上操作范围后超过 8192 字节。请修改后再试。".into(),
@@ -571,18 +581,16 @@ pub(crate) fn agent_heading(intent: &str, goal: &str) -> String {
 pub(crate) fn agent_turn(entry: &Profile, goal: &str, draft: bool) -> Result<Prepared> {
     let prompt = agent_prompt(goal, draft)?;
     let mut action = entry.prepare(Mode::Agent, &prompt, "")?;
-    action.preview.insert_str(
-        0,
-        &agent_heading(
-            if draft {
-                "起草修改"
-            } else {
-                "请求仅审查"
-            },
-            goal,
-        ),
+    action.review_task(
+        if draft {
+            "起草修改"
+        } else {
+            "请求仅审查"
+        },
+        goal,
+        "",
     );
-    action.preview.push_str(if draft {
+    action.review_note(if draft {
         "\n请求仅起草，应用差异需另行确认。外部程序仍以当前账户权限运行，未强制隔离。"
     } else {
         "\n请求仅审查。外部程序仍以当前账户权限运行，无法强制只读。"

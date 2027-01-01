@@ -88,6 +88,17 @@ fn fingerprint(data: &impl Serialize) -> Result<String> {
     Ok(hex::encode(digest(&SHA256, &bytes)))
 }
 
+pub(crate) fn agent_origin(invocation: &Prepared) -> Option<(String, String)> {
+    let Route::Local(program) = &invocation.route else {
+        return None;
+    };
+    if invocation.mode != Mode::Agent {
+        return None;
+    }
+    let name = program.exe.file_name()?.to_string_lossy();
+    Some((format!("桌面 · {name}"), program.root.display().to_string()))
+}
+
 pub(crate) fn identity(invocation: &Prepared) -> Result<String> {
     let Route::Local(program) = &invocation.route else {
         return Err(INVALID.into());
@@ -121,6 +132,28 @@ impl Profile {
     pub(crate) fn targets(&self, target: &Target) -> bool {
         self.target == *target
     }
+    /// Configuration only. Never export the vault binding or environment value
+    /// to an editor which can change the executable.
+    pub(crate) fn agent_config(&self) -> Option<(&std::path::Path, &std::path::Path, &str)> {
+        match &self.target {
+            Target::Program {
+                agent: true,
+                program,
+                root,
+                args,
+            } => Some((program, root, args)),
+            _ => None,
+        }
+    }
+    pub(crate) fn local_agent_directory(&self) -> Option<&std::path::Path> {
+        match &self.target {
+            Target::Program {
+                agent: true, root, ..
+            } => Some(root.as_path()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn agent_root(&self) -> Option<&str> {
         match &self.target {
             Target::Program {
@@ -214,6 +247,11 @@ impl Profile {
         matches!(self.target, Target::HttpsOrLoopback { .. })
     }
 
+    /// Private local ID, regenerated on replacement. Not an authorization.
+    pub(crate) fn connection_id(&self) -> &str {
+        &self.id
+    }
+
     pub(crate) fn authenticated(&self) -> bool {
         !matches!(self.auth, Auth::Anonymous)
     }
@@ -247,9 +285,7 @@ impl Profile {
             }
             _ => return Err("连接或程序已变化，请重新保存并授权。".into()),
         };
-        prepared
-            .preview
-            .push_str(&format!("\n连接  {} · {label}", self.name));
+        prepared.review_note(&format!("\n连接  {} · {label}", self.name));
         prepared.provider = Some(self.account()?);
         if self.authenticated() {
             prepared.credential = Some(Credential {
@@ -300,6 +336,29 @@ pub(crate) fn change(db: &Store, entry: &Profile, remove: bool) -> Result<Vec<Pr
     }
     save(db, &profiles)?;
     Ok(profiles)
+}
+
+/// Only an explicitly reviewed private, uncredentialed connection can be
+/// replaced without touching extension grants or migrating a vault account.
+pub(crate) fn replace_local_agent(db: &Store, old: &Profile, new: &Profile) -> Result<()> {
+    if old.name != new.name
+        || [old, new]
+            .iter()
+            .any(|p| p.mode() != Mode::Agent || p.shared || p.disabled || p.authenticated())
+    {
+        return Err("涉及共享或凭据，请使用新名称另存连接。".into());
+    }
+    db.with_nonblocking_busy_timeout_ref(|db| {
+        let tx = db.savepoint("replace_local_agent")?;
+        let mut entries = list(db)?;
+        let slot = entries
+            .iter_mut()
+            .find(|p| *p == old)
+            .ok_or("连接已变化，未覆盖。请重选助手。")?;
+        *slot = new.clone();
+        save(db, &entries)?;
+        tx.commit()
+    })
 }
 
 fn save(db: &Store, profiles: &[Profile]) -> Result<()> {

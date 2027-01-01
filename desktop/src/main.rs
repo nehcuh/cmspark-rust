@@ -5,6 +5,8 @@
 )]
 
 #[cfg(feature = "native-runtime")]
+mod acp;
+#[cfg(feature = "native-runtime")]
 mod audio_licenses;
 pub mod bridge;
 #[cfg(feature = "native-runtime")]
@@ -90,6 +92,8 @@ enum Panel {
     Models,
     #[cfg(feature = "native-runtime")]
     Projects,
+    #[cfg(feature = "native-runtime")]
+    Agents,
     More,
     Rename,
     Delete,
@@ -1933,6 +1937,7 @@ impl Workspace {
         #[cfg(feature = "native-runtime")]
         {
             self.project_picker = None;
+            self.studio.tools.dismiss_agent_menu();
             self.host.pair_visible_until = None;
         }
         if self.panel == Panel::Models && self.connection_state.request.is_some() {

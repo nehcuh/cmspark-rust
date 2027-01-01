@@ -166,8 +166,13 @@ impl Workspace {
             })
             .unwrap_or_default();
         let detail = format!(
-            "{date} 删除 · {} 条消息{}{}",
+            "{date} 删除 · {} 条消息{}{}{}",
             entry.messages,
+            if entry.acp_turns > 0 {
+                format!(" · {} 轮 ACP", entry.acp_turns)
+            } else {
+                String::new()
+            },
             if entry.workers > 0 {
                 format!(" · {} 个子任务", entry.workers)
             } else {

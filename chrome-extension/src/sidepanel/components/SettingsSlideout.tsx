@@ -1,5 +1,5 @@
 import { QWEN_VL_DEFAULT_VARIANT, QWEN_VL_VARIANTS, type QwenVlVariant } from "../../shared/computer/qwen-vl-catalog"
-import { PairingCode, usePairingRecovery } from "./PairingCode"
+import { PairingCode, ExtensionManager, usePairingRecovery } from "./PairingCode"
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics"
 import { SettingsLogs } from "./LogBar"
 import { replaceExtension } from "../../background/ws-client"
@@ -207,10 +207,10 @@ export function SettingsSlideout() {
   const [showAuditLog, setShowAuditLog] = useState(false)
   const [autoApprovedConfirm, setAutoApprovedConfirm] = useState(false)
   const [wsPairingBusy, setWsPairingBusy] = useState(false)
-  const { status: pairing, recheck } = usePairingRecovery(state.settingsOpen, wsPairingBusy, state.connectionState)
+  const { status: pairing, needsReload, recheck } = usePairingRecovery(state.settingsOpen, wsPairingBusy, state.connectionState)
   const wsPaired = pairing?.paired ?? null
   const wsDesktop = pairing?.desktop
-  const pairingCheck = pairing ? "无法读取配对" : "正在检测连接"
+  const pairingCheck = needsReload ? "等待更新" : pairing ? "无法读取配对" : "正在检测连接"
   // PR-B God-mode: the typed-confirmation sub-panel + its input + feedback.
   const [godmodeConfirm, setGodmodeConfirm] = useState(false)
   const [godmodePhrase, setGodmodePhrase] = useState("")
@@ -1947,7 +1947,7 @@ export function SettingsSlideout() {
               {wsPaired !== null && state.connectionState === "connected"
                 ? "切换桌面端会中断任务和录制。请先结束，再粘贴配对码并点「验证并切换」。"
                 : pairing?.hint}
-              {pairing?.paired === null && <button type="button" onClick={recheck}>重新检查</button>}
+              {needsReload ? <ExtensionManager /> : pairing?.paired === null && <button type="button" onClick={recheck}>重新检查</button>}
             </div>
             {state.settingsOpen && activeDestination === "connection-pairing" && wsPaired !== null &&
               <PairingCode place="settings" paired={wsPaired || state.connectionState === "connected"} onBusy={setWsPairingBusy} />}

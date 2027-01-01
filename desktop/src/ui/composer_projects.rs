@@ -1,9 +1,11 @@
 //! Projects are conversation groups. Selection never contributes to the prompt,
 //! opens a directory or changes which tools can run.
 use super::*;
+use tools::launcher_project::AgentProject;
 
 pub(crate) struct Picker {
     owner: i64,
+    agent: Option<AgentProject>,
     revision: i64,
     current: Option<(String, String)>,
     rows: Vec<(String, String)>,
@@ -18,6 +20,23 @@ enum Choice {
 }
 
 impl Workspace {
+    pub(super) fn selected_project_name(&self) -> Option<&str> {
+        let db = self.local.as_ref()?;
+        if db.selected == 0 {
+            return db.draft_project.as_ref().map(|p| p.1.as_str());
+        }
+        self.rows
+            .iter()
+            .find(|t| t.id == db.selected)
+            .and_then(|t| t.project.as_deref())
+            .or_else(|| {
+                self.filtered_project
+                    .as_ref()
+                    .filter(|(id, _)| *id == db.selected)
+                    .map(|(_, name)| name.as_str())
+            })
+    }
+
     // Search can hide the current conversation from the sidebar. Keep its
     // project visible without doing SQLite work on every render.
     pub(crate) fn sync_filtered_project(&mut self) {
@@ -38,21 +57,8 @@ impl Workspace {
         let Some(db) = self.local.as_ref() else {
             return row;
         };
-        let group = if db.selected == 0 {
-            db.draft_project.as_ref().map(|p| &p.1)
-        } else {
-            self.rows
-                .iter()
-                .find(|t| t.id == db.selected)
-                .and_then(|t| t.project.as_ref())
-                .or_else(|| {
-                    self.filtered_project
-                        .as_ref()
-                        .filter(|(id, _)| *id == db.selected)
-                        .map(|(_, name)| name)
-                })
-        };
-        let label = group.map(String::as_str).unwrap_or("项目");
+        let group = self.selected_project_name();
+        let label = group.unwrap_or("项目");
         let tip = group
             .map(|p| format!("当前项目 · {p}，点击更改归属"))
             .unwrap_or_else(|| "选择或新建项目".to_string());
@@ -79,6 +85,13 @@ impl Workspace {
                 .on_click(cx.listener(move |s, _, w, cx| s.open_chat_projects(owner, w, cx))),
         );
         for (skill, id, icon_name, label, tip) in [
+            (
+                false,
+                "composer-acp",
+                "terminal",
+                if compact { "助手" } else { "外部助手" },
+                "交给外部助手 · ACP",
+            ),
             (false, "composer-mcp", "plug", "MCP", "配置 MCP 服务"),
             (
                 true,
@@ -117,6 +130,10 @@ impl Workspace {
                         }
                         // The Resources route opens the same manager as Settings,
                         // with Back returning directly to this composer.
+                        if id == "composer-acp" {
+                            s.show_agent_menu(w, cx);
+                            return;
+                        }
                         s.page(Page::Resources, w, cx);
                         s.open_hub_kind(skill, w, cx);
                         if let Some(hub) = &mut s.studio.tools.hub {
@@ -128,9 +145,11 @@ impl Workspace {
         row
     }
 
-    fn check_chat_project(&self, owner: i64) -> Result<()> {
-        if self.page != Page::Chat
-            || self.linked()
+    fn check_chat_project(&self, owner: i64, agent: Option<&AgentProject>, cx: &App) -> Result<()> {
+        if self.input.read(cx).is_composing() {
+            return Err(ime::FINISH.into());
+        }
+        if self.linked()
             || self.studio.migration.busy()
             || self.studio.quitting
             || self.unread_draft
@@ -138,6 +157,12 @@ impl Workspace {
             || self.local.as_ref().map(|db| db.selected) != Some(owner)
         {
             return Err("当前对话已切换或正在处理任务。".into());
+        }
+        if let Some(source) = agent {
+            return self.check_agent_project(source, cx);
+        }
+        if self.page != Page::Chat {
+            return Err("当前对话已切换。".into());
         }
         if owner != 0 {
             let db = self.local.as_ref().ok_or("工作区已关闭")?;
@@ -155,11 +180,20 @@ impl Workspace {
     }
 
     fn open_chat_projects(&mut self, owner: i64, w: &mut Window, cx: &mut Context<Self>) {
+        if self.panel == Panel::None {
+            self.open_project_picker(owner, None, w, cx);
+        }
+    }
+
+    pub(super) fn open_project_picker(
+        &mut self,
+        owner: i64,
+        agent: Option<AgentProject>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let load = || {
-            if self.input.read(cx).is_composing() {
-                return Err(ime::FINISH.to_string());
-            }
-            self.check_chat_project(owner)?;
+            self.check_chat_project(owner, agent.as_ref(), cx)?;
             let db = self.local.as_ref().ok_or("工作区已关闭")?;
             let (revision, rows) = db.quick_projects()?;
             let current = if owner == 0 {
@@ -185,6 +219,7 @@ impl Workspace {
                 query.update(cx, |i, cx| i.focus(w, cx));
                 self.project_picker = Some(Picker {
                     owner,
+                    agent,
                     revision,
                     current,
                     rows,
@@ -196,6 +231,25 @@ impl Workspace {
         cx.notify();
     }
 
+    fn project_visit(&self, visit: EntityId) -> Option<&Picker> {
+        self.project_picker
+            .as_ref()
+            .filter(|p| p.query.entity_id() == visit && self.panel == Panel::Projects)
+    }
+
+    fn return_from_projects(&mut self, visit: EntityId, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.project_visit(visit) else {
+            return;
+        };
+        if picker.agent.is_some() {
+            self.close_panel();
+            self.notice.clear();
+            self.focus_agent_project_draft(w, cx);
+        } else {
+            self.page(Page::Chat, w, cx);
+        }
+    }
+
     fn apply_chat_project(
         &mut self,
         visit: EntityId,
@@ -203,35 +257,62 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(picker) = self
-            .project_picker
-            .as_ref()
-            .filter(|p| p.query.entity_id() == visit && self.panel == Panel::Projects)
-        else {
+        let Some(picker) = self.project_visit(visit) else {
             return;
         };
+        if picker.query.read(cx).is_composing() {
+            self.notice = ime::FINISH.into();
+            cx.notify();
+            return;
+        }
         let owner = picker.owner;
-        let checked = self.check_chat_project(owner);
+        let agent = picker.agent.clone();
+        let current = picker.current.clone();
+        let expected = picker.revision;
+        let selected = match &choice {
+            Choice::Existing(i) => {
+                let Some(row) = picker.rows.get(*i) else {
+                    return;
+                };
+                Some(row.clone())
+            }
+            Choice::Create(name)
+                if name.is_empty() || name != picker.query.read(cx).value().trim() =>
+            {
+                return;
+            }
+            _ => None,
+        };
         let apply = || -> Result<()> {
-            checked?;
-            let db = self.local.as_mut().ok_or("工作区已关闭")?;
-            let mut revision = picker.revision;
-            let target = match choice {
-                Choice::Existing(i) => Some(picker.rows.get(i).ok_or("请重新选择项目。")?.clone()),
-                Choice::None => None,
-                Choice::Create(name) => {
-                    let input = picker.query.read(cx);
-                    if input.is_composing() || name != input.value().trim() || name.is_empty() {
-                        return Err("请确认项目名称。".into());
-                    }
-                    let p = db.quick_create_project(&name, revision)?;
-                    self.host.quick_projects_changed(db);
-                    revision += 1;
-                    Some(p)
+            self.check_chat_project(owner, agent.as_ref(), cx)?;
+            if agent.is_some() {
+                let db = self.local.as_ref().ok_or("工作区已关闭")?;
+                if db.quick_projects()?.0 != expected {
+                    return Err("项目列表已变化，请刷新后重选。".into());
                 }
+                if !matches!(choice, Choice::Create(_))
+                    && current.as_ref().map(|p| &p.0) == selected.as_ref().map(|p| &p.0)
+                {
+                    self.return_from_projects(visit, w, cx);
+                    return Ok(());
+                }
+                self.stash(cx)?;
+            }
+            let db = self.local.as_mut().ok_or("工作区已关闭")?;
+            let mut revision = expected;
+            let target = if let Choice::Create(name) = choice {
+                let p = db.quick_create_project(&name, revision)?;
+                self.host.quick_projects_changed(db);
+                revision += 1;
+                Some(p)
+            } else {
+                selected
             };
+            if let Some(source) = agent {
+                return self.switch_agent_project(source, target.map(|p| p.0), revision, w, cx);
+            }
             if let Err(e) = db.set_main_project(owner, target, revision) {
-                return Err(if revision > picker.revision {
+                return Err(if revision > expected {
                     format!("已创建项目，归属未更改。请刷新后重选。{e}")
                 } else {
                     e
@@ -241,18 +322,14 @@ impl Workspace {
                 self.host.updated(db, owner);
                 self.host.quick_projects_changed(db);
             }
+            self.refresh(cx);
+            self.reveal_history_selection();
+            self.page(Page::Chat, w, cx);
             Ok(())
         };
-        match apply() {
-            Ok(()) => {
-                self.refresh(cx);
-                self.reveal_history_selection();
-                self.page(Page::Chat, w, cx);
-            }
-            Err(e) => {
-                self.notice = e;
-                cx.notify();
-            }
+        if let Err(e) = apply() {
+            self.notice = e;
+            cx.notify();
         }
     }
 
@@ -317,7 +394,9 @@ impl Workspace {
             );
         }
         let current = p.current.as_ref().map_or("项目外", |p| p.1.as_str());
-        let create = if p.owner == 0 {
+        let create = if p.agent.is_some() {
+            "新建并切换"
+        } else if p.owner == 0 {
             "新建并选择"
         } else {
             "新建并移入"
@@ -338,12 +417,22 @@ impl Workspace {
                         Button::new("chat-project-back")
                             .small()
                             .ghost()
-                            .label("返回对话")
-                            .on_click(cx.listener(|s, _, w, cx| s.page(Page::Chat, w, cx))),
+                            .label(if p.agent.is_some() {
+                                "返回外部助手"
+                            } else {
+                                "返回对话"
+                            })
+                            .on_click(
+                                cx.listener(move |s, _, w, cx| {
+                                    s.return_from_projects(visit, w, cx)
+                                }),
+                            ),
                     ),
             )
             .child(muted(
-                if p.owner == 0 {
+                if let Some(agent) = &p.agent {
+                    agent.hint()
+                } else if p.owner == 0 {
                     "发送第一条消息后归入项目。项目只用于整理对话。"
                 } else {
                     "选择后立即移动整段对话。草稿和附件会保留。"
@@ -386,15 +475,26 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label("刷新")
-                            .on_click(cx.listener({
-                                let owner = p.owner;
-                                move |s, _, w, cx| s.open_chat_projects(owner, w, cx)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                let Some(p) = s.project_visit(visit) else {
+                                    return;
+                                };
+                                if p.query.read(cx).is_composing() {
+                                    s.notice = ime::FINISH.into();
+                                    cx.notify();
+                                    return;
+                                }
+                                s.open_project_picker(p.owner, p.agent.clone(), w, cx)
                             })),
                     )
                     .child(
                         Button::new("chat-project-none")
                             .small()
-                            .label("移至项目外")
+                            .label(if p.agent.is_some() {
+                                "在项目外新开对话"
+                            } else {
+                                "移至项目外"
+                            })
                             .disabled(p.current.is_none())
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.apply_chat_project(visit, Choice::None, w, cx)

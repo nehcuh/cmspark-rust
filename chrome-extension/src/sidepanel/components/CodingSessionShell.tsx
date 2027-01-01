@@ -3,6 +3,7 @@
 
 import { useRef, type CSSProperties } from "react"
 import { codingDraft, pendingDraft } from "../coding-handoff/drafts"
+import { turnView } from "../coding-handoff/native-turn"
 import { tokens } from "../ui/tokens"
 import { codingHandoffCopy } from "../coding-handoff/copy"
 import type { CodingSessionState } from "../store/agentStore"
@@ -30,6 +31,7 @@ export function CodingSessionShell({
   const { state, dispatch } = useAgentStore()
   const text = codingDraft(state.codingDrafts,session.threadId,session.sessionId)?.text ?? ""
   const waiting = pendingDraft(state.codingDrafts,session.threadId)
+  const turn = turnView(session,state.connectionState === "connected")
   const selected = useRef({ state, session }); selected.current = { state, session }
   const stopControl = useCodingStop(session)
   const capture = captureCodingSelection(state)
@@ -60,7 +62,7 @@ export function CodingSessionShell({
 
   const onSend = () => {
     if (!codingSessionBelongsToThread(session, state.activeThreadId)) return
-    if (composerDisabled || waiting) return
+    if (composerDisabled || waiting || turn?.canSend === false) return
     const t = text.trim()
     if (!t) return
     sendCodingOperation(session, dispatch, { type: "acp.session.prompt", text: t }, capture, current, undefined, {state,text})
@@ -84,25 +86,26 @@ export function CodingSessionShell({
           {codingHandoffCopy.offerTitle} · {session.displayName || session.agentId} · {modeBadge}
         </div>
         <div style={styles.meta}>
-          {live ? codingHandoffCopy.statusRunning : codingHandoffCopy.statusDone}
+          {turn?.title ?? (live ? codingHandoffCopy.statusRunning : codingHandoffCopy.statusDone)}
           {session.transport ? ` · ${session.transport}` : ""}
           {session.workspaceRoot
             ? ` · ${session.workspaceRoot.split(/[/\\]/).filter(Boolean).pop()}`
             : ""}
         </div>
         <div style={styles.headerBtns}>
-          {live ? (
+          {(turn ? turn.canStop : live) ? (
             <button
               type="button"
               style={styles.btn}
               onClick={onStop}
+              disabled={stopControl.pending || turn?.stopping}
               title={
                 modeCMonitorStop
                   ? codingHandoffCopy.ctaStopMonitorTitle
                   : codingHandoffCopy.ctaStopSession
               }
             >
-              {modeCMonitorStop
+              {turn ? turn.stopLabel : modeCMonitorStop
                 ? codingHandoffCopy.ctaStopMonitorSession
                 : codingHandoffCopy.ctaStopSession}
             </button>
@@ -121,7 +124,7 @@ export function CodingSessionShell({
       {session.error ? <div style={styles.err}>{session.error}</div> : null}
 
       <div style={styles.timeline}>
-        {timeline.length === 0 ? (
+        {turn ? <div role="status">{turn.hint} {turn.progress}</div> : timeline.length === 0 ? (
           <div style={styles.empty}>
             {live ? "等待编程助手输出…" : "暂无时间线"}
             {session.progressTail ? (
@@ -180,7 +183,7 @@ export function CodingSessionShell({
             type="button"
             style={styles.send}
             onClick={onSend}
-            disabled={composerDisabled || !!waiting || state.connectionState !== "connected" || !text.trim()}
+            disabled={composerDisabled || !!waiting || turn?.canSend === false || state.connectionState !== "connected" || !text.trim()}
             title={composerDisabled ? codingHandoffCopy.cliComposerDisabled : undefined}
           >
             发送

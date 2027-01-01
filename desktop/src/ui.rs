@@ -4,6 +4,8 @@ pub(crate) mod clipboard;
 mod editor_files;
 pub(super) mod history;
 pub(super) mod history_view;
+#[cfg(feature = "native-runtime")]
+mod message_actions;
 use clipboard::Clipboard;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod app_turn;
@@ -316,6 +318,8 @@ impl Workspace {
             Page::Settings => return "设置".into(),
             #[cfg(feature = "native-runtime")]
             Page::Resources if self.studio.tool_settings => return "设置".into(),
+            #[cfg(feature = "native-runtime")]
+            Page::Resources if self.dedicated_agent() => return self.agent_title(),
             Page::Resources => return "能力".into(),
             Page::Library => return format!("能力 · {}", self.library_title()),
             _ => {}
@@ -403,9 +407,10 @@ impl Workspace {
     pub(crate) fn live_status_counts(&self) -> (usize, usize) {
         #[cfg(feature = "native-runtime")]
         {
-            // One connection-wide Chrome request can coexist with per-turn confirmations.
+            // Chrome and tool requests can coexist with per-turn confirmations.
             let pending = self.host.pending_confirmations(None).len()
-                + usize::from(self.current_cruise_review().is_some());
+                + usize::from(self.current_cruise_review().is_some())
+                + usize::from(self.tool_approval_pending());
             // Exact ticket-to-task deduplication (`P2-07`, `P2-C`): count every active
             // coordinator task once, plus any independent SQLite turn NOT already backed
             // by an active coordinator task, plus running studio jobs.
@@ -450,6 +455,21 @@ impl Workspace {
                 self.drawer = false;
                 w.focus(&self.focus_handle, cx);
                 cx.notify();
+                return;
+            }
+            if self.tool_approval_pending() {
+                // Re-entering Resources from the ACP settings tab would revoke
+                // its own review ticket and close a retained conversation.
+                if self.page != Page::Resources {
+                    self.page(Page::Resources, w, cx);
+                }
+                if self.page == Page::Resources {
+                    self.drawer = false;
+                    self.studio.tools.hub = None;
+                    self.studio.tools.show = true;
+                    w.focus(&self.focus_handle, cx);
+                    cx.notify();
+                }
                 return;
             }
             // Prioritize genuinely active, uncertain, or takeover tasks over historical
@@ -583,6 +603,8 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let t = cx.theme();
         let selected = match p {
+            #[cfg(feature = "native-runtime")]
+            Page::Resources | Page::Chat if self.dedicated_agent() => p == Page::Chat,
             Page::Resources => {
                 #[cfg(feature = "native-runtime")]
                 let is_tool_settings = self.page == Page::Resources && self.studio.tool_settings;
@@ -641,9 +663,18 @@ impl Workspace {
             let Some(r) = self.rows.get(i).filter(|r| r.id.to_string() == id) else {
                 return div().into_any_element();
             };
-            (r.title.clone(), r.pinned, r.interrupted, r.hit.as_ref())
+            let title = r.title.clone();
+            #[cfg(feature = "native-runtime")]
+            let title = match r.acp_name.as_deref() {
+                Some(name) => format!("{name} · {title}"),
+                None => title,
+            };
+            (title, r.pinned, r.interrupted, r.hit.as_ref())
         };
-        let selected = self.page == Page::Chat && id == selection;
+        let in_conversation = self.page == Page::Chat;
+        #[cfg(feature = "native-runtime")]
+        let in_conversation = in_conversation || self.dedicated_agent();
+        let selected = in_conversation && id == selection;
         let label = if interrupted {
             format!("{title} · 上次生成意外中断，打开查看或重试")
         } else {
@@ -708,6 +739,10 @@ impl Workspace {
                     return;
                 }
                 s.choose(&id, w, cx);
+                #[cfg(feature = "native-runtime")]
+                if hit_line.is_none() && s.id() == id {
+                    s.open_saved_agent_thread(w, cx);
+                }
                 if let Some(line) = hit_line
                     && s.id() == id
                     && s.page == Page::Chat
@@ -1235,6 +1270,23 @@ impl Workspace {
                                         s.host.pair_settings = true;
                                     }
                                 })),
+                        )
+                        .when(
+                            self.has_extension_binding() && (self.host.peers.is_empty() || !narrow),
+                            |row| {
+                                row.child(
+                                    Button::new("quick-change-extension")
+                                        .small()
+                                        .label(if narrow {
+                                            "新配对"
+                                        } else {
+                                            "配对新扩展"
+                                        })
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.begin_extension_change(w, cx)
+                                        })),
+                                )
+                            },
                         )
                     })
                     .child(self.template_badge(narrow, cx))
@@ -1770,7 +1822,7 @@ impl Workspace {
             {
                 return None;
             }
-            Some(self.inline_tool_timeline(this, &view, cx))
+            Some(self.inline_tool_timeline(this.clone(), &view, cx))
         });
         #[cfg(not(feature = "native-runtime"))]
         let timeline: Option<AnyElement> = {
@@ -1785,6 +1837,29 @@ impl Workspace {
                 col.child(muted(status, cx).px_2().text_size(px(12.)))
             })
             .child(self.conversation_line(index, self.line(index), false, cx))
+            .map(|column| {
+                #[cfg(feature = "native-runtime")]
+                if let Some(message) = self.local.as_ref().and_then(|db| db.lines.get(index))
+                    && !message.body.is_empty()
+                    && message.state != "live"
+                {
+                    return column.child(
+                        h_flex()
+                            .gap_1()
+                            .px_2()
+                            .when_else(message.user, |r| r.justify_end(), |r| r.pl(px(57.)))
+                            .child(
+                                Clipboard::new(("copy", index))
+                                    .with_size(component::Size::Small)
+                                    .value(message.body.clone())
+                                    .tooltip("复制原文")
+                                    .accessibility_label("复制原文"),
+                            )
+                            .child(self.message_actions(this, index, cx)),
+                    );
+                }
+                column
+            })
     }
 
     pub(crate) fn conversation_line(
@@ -1801,6 +1876,8 @@ impl Workspace {
             _ if compact => 14.,
             _ => 15.,
         };
+        let inline_copy =
+            compact || !cfg!(feature = "native-runtime") || self.local.is_none() || state == "live";
         let copy = Clipboard::new(("copy", index))
             .with_size(component::Size::Small)
             .value(body.to_owned())
@@ -1815,19 +1892,21 @@ impl Workspace {
             .text_size(px(size))
             .line_height(px(size * 1.68));
         if user {
-            line.justify_end().child(copy).child(
-                div()
-                    .max_w(relative(0.84))
-                    .bg(t.accent)
-                    .rounded(px(18.))
-                    .rounded_br(px(6.))
-                    .when_else(compact, |v| v.px_3().py_2(), |v| v.px_4().py_3())
-                    .child(history::marked_message(
-                        self.history_hit_at(index, compact, cx),
-                        body,
-                        cx,
-                    )),
-            )
+            line.justify_end()
+                .when(inline_copy, |v| v.child(copy))
+                .child(
+                    div()
+                        .max_w(relative(0.84))
+                        .bg(t.accent)
+                        .rounded(px(18.))
+                        .rounded_br(px(6.))
+                        .when_else(compact, |v| v.px_3().py_2(), |v| v.px_4().py_3())
+                        .child(history::marked_message(
+                            self.history_hit_at(index, compact, cx),
+                            body,
+                            cx,
+                        )),
+                )
         } else {
             let fallback = self.cat.clone();
             line.items_start()
@@ -1852,7 +1931,7 @@ impl Workspace {
                                         .text_size(px(15.))
                                         .child("CMspark"),
                                 )
-                                .when(!body.is_empty(), |r| r.child(copy)),
+                                .when(inline_copy && !body.is_empty(), |r| r.child(copy)),
                         )
                         .when(!body.is_empty(), |v| {
                             v.child(
@@ -2343,7 +2422,7 @@ impl Workspace {
         } else {
             px(28.)
         };
-        v_flex()
+        let column = v_flex()
             .id("chat-column")
             .relative()
             .test_support()
@@ -2396,33 +2475,61 @@ impl Workspace {
                         ),
                     )
                 },
+            );
+        #[cfg(feature = "native-runtime")]
+        let column = column.when(self.panel == Panel::Agents, |v| {
+            v.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .id("dismiss-agents")
+                    .occlude()
+                    .on_click(cx.listener(|s, _, w, cx| s.dismiss_agents(w, cx))),
             )
-            .when(self.panel == Panel::Models, |v| {
-                v.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .id("dismiss-models")
-                        .occlude()
-                        .on_click(cx.listener(|s, _, w, cx| s.page(Page::Chat, w, cx))),
-                )
-                .child(
-                    v_flex()
-                        .absolute()
-                        .top_0()
-                        .bottom(if w.viewport_size().height < px(540.) {
-                            px(12.)
-                        } else if short {
-                            px(130.)
-                        } else {
-                            px(222.)
-                        })
-                        .left(pad_x)
-                        .right(pad_x)
-                        .justify_end()
-                        .child(self.model_picker(short, cx)),
-                )
-            })
+            .child(
+                v_flex()
+                    .absolute()
+                    .top_0()
+                    .bottom(if w.viewport_size().height < px(540.) {
+                        px(12.)
+                    } else if short {
+                        px(130.)
+                    } else {
+                        px(222.)
+                    })
+                    .left(pad_x)
+                    .right(pad_x)
+                    .justify_end()
+                    .items_end()
+                    .child(self.agent_menu(cx)),
+            )
+        });
+        column.when(self.panel == Panel::Models, |v| {
+            v.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .id("dismiss-models")
+                    .occlude()
+                    .on_click(cx.listener(|s, _, w, cx| s.page(Page::Chat, w, cx))),
+            )
+            .child(
+                v_flex()
+                    .absolute()
+                    .top_0()
+                    .bottom(if w.viewport_size().height < px(540.) {
+                        px(12.)
+                    } else if short {
+                        px(130.)
+                    } else {
+                        px(222.)
+                    })
+                    .left(pad_x)
+                    .right(pad_x)
+                    .justify_end()
+                    .child(self.model_picker(short, cx)),
+            )
+        })
     }
     fn settings_view(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
@@ -2453,14 +2560,10 @@ impl Workspace {
                     return form
                         .child(muted("核对下方接收方和两项数据授权。旧版未标明消息来源，可能包含文件或网页。授权会持续生效。也可返回新建对话，不带入旧记录。完成后回原窗口手动重发。", cx))
                         .child(self.research_and_disclosure_panel(cx))
-                        .child(self.host_view(cx))
-                        .child(self.tabs_card(cx))
-                        .child(self.chrome_handoff_card(cx));
+                        .child(self.host_view(cx));
                 }
                 return form
                     .child(self.host_view(cx))
-                    .child(self.tabs_card(cx))
-                    .child(self.chrome_handoff_card(cx))
                     .child(self.research_and_disclosure_panel(cx));
             }
             if self.studio.general_settings {
@@ -3068,7 +3171,8 @@ impl Workspace {
         });
         let manage_open = !matches!(self.panel, Panel::None | Panel::Models);
         #[cfg(feature = "native-runtime")]
-        let manage_open = manage_open && !matches!(self.panel, Panel::Trash | Panel::Projects);
+        let manage_open =
+            manage_open && !matches!(self.panel, Panel::Trash | Panel::Projects | Panel::Agents);
         let main = main
             .when(manage_open, |v| v.child(self.manage(w, cx)))
             .when(
@@ -3140,6 +3244,17 @@ impl Workspace {
                     v.child(self.chat(narrow, main_available_width, w, cx))
                 },
                 |v| {
+                    #[cfg(feature = "native-runtime")]
+                    if self.page == Page::Resources
+                        && self.panel == Panel::Projects
+                        && let Some(picker) = &self.project_picker
+                    {
+                        return v.child(self.chat_project_picker(picker, cx));
+                    }
+                    #[cfg(feature = "native-runtime")]
+                    if self.dedicated_agent() {
+                        return v.child(self.agent_chat(narrow, cx));
+                    }
                     v.child(
                         div()
                             .id(if self.client.reader.is_some() {

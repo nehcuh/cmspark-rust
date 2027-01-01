@@ -21,9 +21,9 @@ use windows_sys::Win32::{
         Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread, WaitForSingleObject},
     },
 };
-const INVALID_EXE: &str =
+pub(super) const INVALID_EXE: &str =
     "无法使用所选程序。请选择本机固定磁盘上的 .exe 文件，不支持链接、批处理或网络盘。";
-const INVALID_ROOT: &str =
+pub(super) const INVALID_ROOT: &str =
     "无法打开工作目录。请选择本机固定磁盘上的项目文件夹，不支持链接或网络盘。";
 pub(crate) const PROTECTED_ROOT: &str =
     "这个工作目录受保护。请改选普通项目文件夹，避开 AppData、node_modules、系统目录和用户主目录。";
@@ -251,11 +251,12 @@ impl<'a> Session<'a> {
             stdout,
             stderr,
             diagnostic: Default::default(),
-            buffer: vec![],
-            total: 0,
+            output: Default::default(),
             until: Instant::now() + Duration::from_secs(180),
             stop,
             reaped: false,
+            handshake: None,
+            prompt_activity: None,
         })
     }
     pub(super) fn group(&self) -> Group {

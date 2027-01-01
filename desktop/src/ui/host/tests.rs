@@ -13,7 +13,8 @@ fn browser_permissions_show_before_pairing_and_turn_off_for_remote_models(cx: &m
         w.click("pair-settings", cx);
         w.render_frame(cx);
         assert_eq!(w.find("host-tools").disabled(), Some(true));
-        assert!(w.find("host-tools").bounds().top() < w.find("host-pair").bounds().top());
+        assert!(w.find("host-pair").bounds().top() < w.find("host-tools").bounds().top());
+        assert!(w.find("host-advanced").visible());
         app.update(cx, |s, cx| {
             s.host.server = Some(server);
             s.host.peers.insert(peer);
@@ -22,6 +23,15 @@ fn browser_permissions_show_before_pairing_and_turn_off_for_remote_models(cx: &m
         });
         w.render_frame(cx);
         assert_eq!(w.find("host-tools").label(), Some("启用逐次确认"));
+        assert!(w.find("host-advanced").visible());
+        assert_eq!(w.find("host-change-extension").label(), Some("配对新扩展"));
+        assert!(w.try_find("host-rotate").is_none());
+        w.click("host-advanced", cx);
+        w.render_frame(cx);
+        assert!(w.find("host-rotate").visible());
+        assert!(w.find("host-copy").visible());
+        w.click("host-advanced", cx);
+        w.render_frame(cx);
         assert!(w.find("host-tools").bounds().top() < w.find("host-digest").bounds().top());
         assert!(w.try_find(("host-app", 0usize)).is_none());
         w.click("host-tools", cx);

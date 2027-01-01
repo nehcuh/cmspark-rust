@@ -17,6 +17,7 @@ use std::{
 use uuid::Uuid;
 mod directories;
 mod handoff;
+mod history;
 mod mcp;
 mod reviews;
 #[cfg(test)]
@@ -42,7 +43,7 @@ fn submission_id(m: &Value) -> Result<Option<Uuid>> {
         })
         .transpose()
 }
-const BUSY: &str = "请先在桌面的「程序与工具」完成当前操作。";
+const BUSY: &str = "请先在桌面「能力 → 程序与工具」完成当前操作。";
 const WAIT: Duration = Duration::from_millis(550);
 const TTL: Duration = Duration::from_secs(90);
 
@@ -50,6 +51,7 @@ const TTL: Duration = Duration::from_secs(90);
 pub(super) struct State {
     pending: Option<Pending>,
     running: Option<Running>,
+    interrupted: Option<history::Turn>,
     previous: Option<turns::Previous>,
     workspaces: workspace::Selections,
     documents: directories::State,
@@ -86,13 +88,16 @@ struct Session {
     binding: String,
     propose: bool,
     entry: Box<Profile>,
+    history: Box<history::Origin>,
     link: Option<crate::execution::Conversation>,
     parent: Option<Uuid>,
 }
 struct Running {
     session: Session,
+    history: Option<history::Turn>,
     job: u64,
     cancel: Cancel,
+    last_progress: Option<(&'static str, String)>,
 }
 struct Cancel(Arc<AtomicBool>);
 impl Drop for Cancel {
@@ -134,7 +139,11 @@ impl State {
                 _ => {}
             }
         }
-        self.running.take_if(|p| p.session.peer == peer);
+        if let Some(run) = self.running.take_if(|p| p.session.peer == peer) {
+            // Drop the process and its permissions now. Only the local journal
+            // metadata survives until the next nonblocking desktop tick.
+            self.interrupted = run.history;
+        }
         self.previous.take_if(|p| p.session.peer == peer);
     }
     pub(super) fn stop_thread(&mut self, thread: &str) {
@@ -196,6 +205,12 @@ impl Workspace {
 
 impl Session {
     fn valid(&self, s: &Workspace) -> bool {
+        self.link
+            .as_ref()
+            .is_none_or(crate::execution::Conversation::active)
+            && self.authorized(s)
+    }
+    fn authorized(&self, s: &Workspace) -> bool {
         let Some(db) = s.local.as_ref() else {
             return false;
         };
@@ -204,7 +219,8 @@ impl Session {
             && s.host.browser.gate(self.peer, &self.thread).is_ok()
             && s.host.browser.revision(&self.thread) == Some(self.revision)
             && db.host_id(&self.thread, false).ok() == Some(self.row)
-            && workspace::allowed(db, self.row)
+            && workspace::allowed_project(db, self.row)
+                .is_ok_and(|project| project == self.history.project)
             && self.scope(s)
             && profile::list(db).is_ok_and(|profiles| profiles.contains(&self.entry))
     }
@@ -215,6 +231,7 @@ impl Session {
             frame["submission_id"] = json!(id.to_string());
         }
         if state == "running" {
+            frame["acp_phase"] = json!("starting");
             frame["progress_tail"] = json!("本轮已批准，等待本机程序返回。");
         }
         if state == "closed" {
@@ -257,15 +274,20 @@ impl Session {
 }
 
 impl Pending {
-    fn allow(&self, ticket: Uuid, clicks: usize) -> bool {
-        self.ticket == ticket
+    fn awaiting_review(&self, elapsed: Duration) -> bool {
+        !self.revoked
+            && elapsed < TTL
             && !matches!(&self.action,Action::Mcp(q) if q.working())
             && !matches!(&self.action,Action::WorkspaceRead(q) if q.working())
             && !matches!(&self.action,Action::Handoff(q) if q.working())
+    }
+    fn allow(&self, ticket: Uuid, clicks: usize) -> bool {
+        let elapsed = self.received.elapsed();
+        self.ticket == ticket
+            && self.awaiting_review(elapsed)
             && self.ready
-            && !self.revoked
             && clicks <= 1
-            && (WAIT..TTL).contains(&self.received.elapsed())
+            && elapsed >= WAIT
     }
     fn reject(&self, host: &Host, reason: &str) {
         match &self.action {
@@ -376,14 +398,52 @@ impl Workspace {
                 }
                 self.host.browser.gate(peer, thread).map_err(|_| EXPIRED)?;
                 let rows = self.agent_receipts(peer, thread);
-                return Ok(Some(
-                    json!({"type":"acp.sessions.list_result","thread_id":thread,
+                let mut reply = json!({"type":"acp.sessions.list_result","thread_id":thread,
                     "request_id":request,"status":"ok","rows":rows,
-                    "submission_receipts":db.acp_receipts(row)?}),
-                ));
+                    "submission_receipts":db.acp_receipts(row)?});
+                // Recheck the original grant before restoring a panel. Paths
+                // must stay out of thread lists, history rows and receipts.
+                if m["include_current_workspace"] == true {
+                    reply["current_workspace"] = Value::Null;
+                    if let Some(window) = workspace::window_id(m)
+                        && let Some(grant) = self.checked_selection(peer, thread)
+                        && grant.window == Some(window)
+                    {
+                        reply["current_workspace"] = json!(grant.path);
+                        if let Some(event) = self.current_acp_turn(peer, thread) {
+                            reply["current_turn"] = event;
+                        }
+                    }
+                }
+                return Ok(Some(reply));
             }
             "acp.session.cancel" => {
                 let state = &mut self.host.plugins;
+                let submission = state
+                    .pending
+                    .as_ref()
+                    .and_then(|p| match &p.action {
+                        Action::Agent(s, _) if s.owned(peer, m) => s.submission,
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        state
+                            .running
+                            .as_ref()
+                            .filter(|r| r.session.owned(peer, m))
+                            .and_then(|r| r.session.submission)
+                    })
+                    .or_else(|| {
+                        state
+                            .retained()
+                            .filter(|s| s.owned(peer, m))
+                            .and_then(|s| s.submission)
+                    });
+                // A reused session can have a newer turn in another window.
+                // Legacy cancellation is only valid for a legacy submission.
+                if submission_id(m)? != submission {
+                    return Err(EXPIRED.into());
+                }
                 if let Some(p) = state.pending.take_if(|p| {
                     matches!(&p.action,Action::Agent(s,_) if s.owned(peer,m))
                         || matches!(&p.action,Action::Handoff(q) if q.owned(peer,m))
@@ -400,9 +460,11 @@ impl Workspace {
                 } else {
                     return Err(EXPIRED.into());
                 }
-                return Ok(Some(
-                    json!({"type":"acp.session.cancel.ack","thread_id":thread,"session_id":m["session_id"]}),
-                ));
+                let mut ack = json!({"type":"acp.session.cancel.ack","thread_id":thread,"session_id":m["session_id"]});
+                if let Some(id) = submission {
+                    ack["submission_id"] = json!(id.to_string());
+                }
+                return Ok(Some(ack));
             }
             "acp.session.prompt" | "acp.session.followup" => self.next_agent_turn(peer, m)?,
             "acp.apply_diff" | "acp.session.prepare_manual_entry" => {
@@ -410,9 +472,7 @@ impl Workspace {
             }
             "acp.ui_start" => {
                 let row = db.host_id(thread, false)?;
-                if !workspace::allowed(db, row) {
-                    return Err(EXPIRED.into());
-                }
+                let project = workspace::allowed_project(db, row)?;
                 self.host.browser.gate(peer, thread).map_err(|_| EXPIRED)?;
                 let revision = self.host.browser.revision(thread).ok_or(EXPIRED)?;
                 if db.ticket_for(row).is_some() || self.host.parsing_for(thread) {
@@ -441,6 +501,10 @@ impl Workspace {
                         propose: m["mode"] == "propose_diff",
                         binding: profile::identity(&prepared)?,
                         entry: Box::new(entry),
+                        history: Box::new(history::Origin::new(
+                            project,
+                            m["goal"].as_str().ok_or(EXPIRED)?,
+                        )),
                         link: None,
                         parent: None,
                     },
@@ -467,7 +531,7 @@ impl Workspace {
         if let Action::Agent(session, _) = &mut action {
             session.submission = submission;
             let mut frame = session.frame("acp.session.event", "offered");
-            frame["progress_tail"] = json!("请在桌面「工作资源 → 程序与工具」确认本次运行。");
+            frame["progress_tail"] = json!("请在桌面点击「待审批」，核对并确认本次运行。");
             self.host.send(peer, frame);
         }
         self.host.plugins.pending = Some(Pending {
@@ -479,7 +543,7 @@ impl Workspace {
             request,
             action,
         });
-        self.notice = "Chrome 请求审批，请在「工作资源 → 程序与工具」中核对。".into();
+        self.notice = "Chrome 请求审批，点击「待审批」核对本次请求。".into();
         cx.notify();
         Ok(None)
     }
@@ -519,7 +583,105 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn answer_acp(
+        &mut self,
+        job: u64,
+        ticket: Uuid,
+        approve: bool,
+        clicks: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if clicks > 1
+            || !w.is_window_active()
+            || self.page != Page::Resources
+            || !self.studio.tools.show
+        {
+            return;
+        }
+        let runtime = &self.studio.runtime;
+        let Some(activity) = runtime.acp.as_ref().filter(|a| a.job == job) else {
+            return;
+        };
+        if !runtime
+            .running()
+            .iter()
+            .any(|r| r.id == job && r.kind == Kind::Agent && !r.stopping())
+        {
+            return;
+        }
+        let valid = !self.studio.quitting
+            && !self.studio.migration.busy()
+            && self
+                .host
+                .plugins
+                .running
+                .as_ref()
+                .is_none_or(|r| r.job == job && r.session.valid(self));
+        if !activity.answer(ticket, approve && valid) {
+            self.notice = "该请求已处理或已失效，请核对当前任务。".into();
+        } else if !valid {
+            self.notice = "会话或目录已变化，未批准读取。".into();
+        } else {
+            self.notice.clear();
+        }
+        cx.notify();
+    }
+    fn acp_progress(&self, r: &Running) -> Option<(&'static str, String)> {
+        let state = self
+            .studio
+            .runtime
+            .acp
+            .as_ref()
+            .filter(|a| a.job == r.job)?
+            .snapshot();
+        let (phase, summary) = if state.stopping {
+            ("stopping", "正在停止本轮，等待程序退出。".to_owned())
+        } else if state.pending.is_some() {
+            (
+                "permission",
+                "助手申请读取文件，请在桌面点击「待审批」，核对路径并决定是否允许本次读取。"
+                    .to_owned(),
+            )
+        } else if !state.lines.is_empty() {
+            ("working", state.lines.join("\n"))
+        } else {
+            return None;
+        };
+        // The panel only receives client-generated labels and counters. Never
+        // forward agent-supplied titles, paths, plan content or permissions.
+        Some((phase, summary))
+    }
+
+    fn publish_acp_progress(&mut self) {
+        let Some(update) = self
+            .host
+            .plugins
+            .running
+            .as_ref()
+            .and_then(|r| self.acp_progress(r))
+        else {
+            return;
+        };
+        let Some(r) = self.host.plugins.running.as_mut() else {
+            return;
+        };
+        let phase = update.0;
+        if r.last_progress.as_ref() == Some(&update) {
+            return;
+        }
+        let mut event = r.session.frame("acp.session.event", "running");
+        event["acp_phase"] = json!(phase);
+        event["progress_tail"] = json!(update.1);
+        let peer = r.session.peer;
+        r.last_progress = Some(update);
+        self.host.send(peer, event);
+    }
+
     pub(super) fn plugin_tick(&mut self, cx: &mut Context<Self>) {
+        if let Some(turn) = self.host.plugins.interrupted.take() {
+            self.finish_panel_history(Some(turn), "unknown", cx);
+        }
         self.expire_agent(cx);
         self.expire_reviews();
         self.poll_mcp(cx);
@@ -551,7 +713,10 @@ impl Workspace {
             .running()
             .iter()
             .any(|r| r.id == run.job);
-        if busy && run.session.valid(self) {
+        // A process can close its conversation before GPUI receives the
+        // worker's exit. Keep its job until the durable outcome is known.
+        if busy && run.session.authorized(self) {
+            self.publish_acp_progress();
             return;
         }
         let Some(run) = self.host.plugins.running.take() else {
@@ -564,6 +729,7 @@ impl Workspace {
             .is_some_and(|j| j.saved());
         if done && !busy && !run.cancel.0.load(Ordering::Acquire) && run.session.valid(self) {
             self.completed_agent(run.session, run.job, cx);
+            self.finish_panel_history(run.history, "completed", cx);
         } else {
             let mut event = run.session.frame("acp.session.event", "closed");
             let outcome = if busy {
@@ -577,10 +743,42 @@ impl Workspace {
             if let (Some(db), Some(id)) = (self.local.as_ref(), run.session.submission) {
                 let _ = db.settle_acp(run.session.row, id, outcome);
             }
-            event["error"] = json!("已停止或执行失败，请在桌面核对。");
+            let refused = outcome == "failed"
+                && self
+                    .studio
+                    .runtime
+                    .acp
+                    .as_ref()
+                    .is_some_and(|a| a.job == run.job && a.denied());
+            event["acp_phase"] = json!(if refused { "denied" } else { outcome });
+            event["can_follow_up"] = json!(false);
+            event["process_retained"] = json!(false);
+            event["error"] = json!(match (outcome, refused) {
+                ("stopped", _) => "本轮已停止。请核对已执行的操作。",
+                ("unknown", _) => "连接已失效，无法确认结果。请在桌面核对。",
+                (_, true) => "有工具操作未获授权，本轮未完成。",
+                _ => "本轮未完成，请在桌面查看原因。",
+            });
+            self.attach_acp_summary(&mut event, run.job);
             self.host.send(run.session.peer, event);
+            self.finish_panel_history(run.history, if refused { "denied" } else { outcome }, cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn plugin_awaiting_review(&self) -> bool {
+        self.host
+            .plugins
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.awaiting_review(p.received.elapsed()))
+    }
+
+    pub(crate) fn plugin_agent_summary(&self) -> Option<&str> {
+        let Action::Agent(_, prepared) = &self.host.plugins.pending.as_ref()?.action else {
+            return None;
+        };
+        prepared.agent_summary()
     }
 
     pub(crate) fn plugin_review(&self) -> Option<(Uuid, &str, bool, bool)> {
@@ -746,6 +944,9 @@ impl Workspace {
                     .iter()
                     .find(|j| j.kind == Kind::Agent)
                 {
+                    if let Some(a) = self.studio.runtime.acp.as_ref().filter(|a| a.job == job.id) {
+                        a.set_origin(format!("Chrome · {}", session.entry.name));
+                    }
                     self.host.response(
                         p.peer,
                         &p.request,
@@ -760,10 +961,31 @@ impl Workspace {
                     );
                     self.host
                         .send(p.peer, session.frame("acp.session.event", "running"));
+                    let history = session.history.start(
+                        session.row,
+                        job.id,
+                        &session.entry.name,
+                        session.entry.connection_id(),
+                        session.propose,
+                    );
+                    let history = if self
+                        .local
+                        .as_ref()
+                        .is_some_and(|db| history.save(db).is_ok())
+                    {
+                        Some(history)
+                    } else {
+                        self.notice =
+                            "本轮已启动，但未能保存 ACP 历史。请核对本轮结果，不要重复发送。"
+                                .into();
+                        None
+                    };
                     self.host.plugins.running = Some(Running {
                         session,
+                        history,
                         job: job.id,
                         cancel: Cancel(job.cancel_token()),
+                        last_progress: None,
                     });
                 } else {
                     if let (Some(db), Some(id)) = (self.local.as_ref(), session.submission) {

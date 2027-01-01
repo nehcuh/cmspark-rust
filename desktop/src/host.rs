@@ -3921,7 +3921,7 @@ impl Workspace {
         if self.host.server.as_ref().is_some_and(wire::Server::expired) {
             self.close_host(false)?;
             if self.has_extension_binding() {
-                return Err("更换扩展的配对码已过期，请再次点「更换扩展」。".into());
+                return Err("配对码已过期，请再次点「配对新扩展」。".into());
             }
         }
         if self.host.server.is_some() {
@@ -3997,7 +3997,7 @@ impl Workspace {
             self.host.status = if moving {
                 "新端口的配对码已过期。原配对已保留，可重连原扩展。"
             } else if self.has_extension_binding() {
-                "更换扩展的配对码已过期。可重连原扩展，或在设置中再次点「更换扩展」。"
+                "配对码已过期。可重连原扩展，或再次点「配对新扩展」。"
             } else {
                 "配对码已过期，点击「配对」重新生成。"
             }

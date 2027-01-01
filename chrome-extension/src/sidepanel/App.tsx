@@ -41,7 +41,7 @@ import { SlashCommandPopover } from "./components/SlashCommandPopover"
 import { AtThreadPopover } from "./components/AtThreadPopover"
 import { SkillCraftPanel } from "./components/SkillCraftPanel"
 import { NotebooklmImporterPanel } from "./components/NotebooklmImporterPanel"
-import { PairingCode, usePairingRecovery } from "./components/PairingCode"
+import { PairingCode, ExtensionManager, usePairingRecovery } from "./components/PairingCode"
 import { ConnectionDiagnostics } from "./components/ConnectionDiagnostics"
 import { LogBar } from "./components/LogBar"
 import { SelectedTabDialog } from "./components/SelectedTabDialog"
@@ -213,16 +213,17 @@ function AppContent() {
 
   const activeCodingSession = selectCodingSession(appState)
   const codingPanelThreadRef = useRef(appState.activeThreadId)
+  const continuingCoding = !!appState.activeThreadId && appState.codingCreatedThreadId === appState.activeThreadId
   // Background progress never opens the foreground conversation's panel.
   useEffect(() => {
     if (codingPanelThreadRef.current !== appState.activeThreadId) {
       codingPanelThreadRef.current = appState.activeThreadId
-      setCodingPanelOpen(false)
+      if (!continuingCoding) setCodingPanelOpen(false)
       setCodingPanelSeed(undefined)
       return
     }
     if (activeCodingSession) setCodingPanelOpen(true)
-  }, [appState.activeThreadId, activeCodingSession?.sessionId])
+  }, [appState.activeThreadId, activeCodingSession?.sessionId, continuingCoding])
 
   // Show auto-matched skill toast (#321 PR-3: single queue, no bare setToast)
   useEffect(() => {
@@ -305,7 +306,7 @@ function AppContent() {
         <ErrorBoundary>
         <CodingAgentPanel
           key={appState.activeThreadId || "no-thread"}
-          open={codingPanelOpen && codingPanelThreadRef.current === appState.activeThreadId}
+          open={codingPanelOpen && (continuingCoding || codingPanelThreadRef.current === appState.activeThreadId)}
           onClose={() => setCodingPanelOpen(false)}
           workspaceRoot={
             (
@@ -1990,9 +1991,14 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
 
 function DisconnectedBanner({ visible, onRetry, onOpenTab }: { visible: boolean; onRetry: () => void; onOpenTab?: () => void }) {
   const [pairing, setPairing] = useState(false)
-  const { status, recheck } = usePairingRecovery(visible, pairing)
+  const { status, recheck, needsReload } = usePairingRecovery(visible, pairing)
 
   if (!visible) return null
+  if (needsReload) return (
+    <PanelBanner tone="neutral" role="status" title="完成扩展更新" actions={<ExtensionManager />}>
+      {status?.hint}
+    </PanelBanner>
+  )
 
   return (
     <PanelBanner
@@ -2001,10 +2007,10 @@ function DisconnectedBanner({ visible, onRetry, onOpenTab }: { visible: boolean;
       role="status"
       actions={
         <>
-          {onOpenTab && <button type="button" disabled={pairing} style={panelBannerBtnStyles.secondary} onClick={onOpenTab}>仅连接当前页</button>}
-          {status?.paired && <button type="button" disabled={pairing} style={panelBannerBtnStyles.secondary} onClick={onRetry}>
+          {status?.paired && <button type="button" disabled={pairing} style={panelBannerBtnStyles.primary} onClick={onRetry}>
             重新连接
           </button>}
+          {onOpenTab && <button type="button" disabled={pairing} style={panelBannerBtnStyles.secondary} onClick={onOpenTab}>仅连接当前页</button>}
           {status?.paired === null && <button type="button" style={panelBannerBtnStyles.secondary} onClick={recheck}>重新检查</button>}
           <ConnectionDiagnostics connection="disconnected" paired={status?.paired} />
         </>

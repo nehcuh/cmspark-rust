@@ -41,6 +41,7 @@ pub(crate) struct Draft {
 pub(crate) struct Review {
     pub preview: String,
     files: Vec<Change>,
+    base: PathBuf,
 }
 struct Change {
     path: PathBuf,
@@ -121,7 +122,11 @@ impl Draft {
             files.len(),
             self.diff
         );
-        Ok(Review { preview, files })
+        Ok(Review {
+            preview,
+            files,
+            base: base.to_owned(),
+        })
     }
 }
 
@@ -135,6 +140,13 @@ impl Change {
 }
 
 impl Review {
+    pub(crate) fn reviewed_files(&self) -> String {
+        self.files
+            .iter()
+            .filter_map(|change| change.path.strip_prefix(&self.base).ok()?.to_str())
+            .collect::<Vec<_>>()
+            .join("、")
+    }
     pub(crate) fn apply(self, stop: &AtomicBool) -> Result<usize> {
         for change in &self.files {
             if stop.load(Ordering::Acquire) {

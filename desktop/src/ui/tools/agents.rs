@@ -246,7 +246,12 @@ impl Workspace {
         let args = candidate.arguments();
         // Keep the local ACP draft. Retire the prior connection, arguments,
         // directory and review even when both agents use the same folder.
+        let setup = tools.setup.take();
         tools.select(None, w, cx);
+        tools.setup = setup;
+        if let Some(state) = &mut tools.setup {
+            state.problem = None;
+        }
         tools.program = Some(program);
         tools.arguments.update(cx, |v, cx| v.set_value(args, w, cx));
         self.notice.clear();

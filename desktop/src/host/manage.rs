@@ -38,6 +38,10 @@ impl Workspace {
         self.studio.edits.files.contains_key(&row)
             || self.studio.edits.missing.contains_key(&row)
             || self.studio.tools.has_agent_draft(row, cx)
+            || self
+                .local
+                .as_ref()
+                .is_some_and(|db| db.has_acp_draft(row).unwrap_or(true))
             || self.studio.quick.parked(public)
             || self.studio.quick.thread == public
     }

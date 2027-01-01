@@ -16,11 +16,16 @@ mod live;
 
 fn click(id: gpui_kit::ElementId, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     w.render_frame(cx);
-    let bounds = w.find("resources-scroll").bounds();
+    let scroll = if w.try_find("settings-tools-scroll").is_some() {
+        "settings-tools-scroll"
+    } else {
+        "resources-scroll"
+    };
+    let bounds = w.find(scroll).bounds();
     let button = w.find(id.clone()).bounds();
     if !bounds.contains(&button.center()) {
         w.scroll(
-            "resources-scroll",
+            scroll,
             ScrollDelta::Pixels(point(px(0.), bounds.center().y - button.center().y)),
             cx,
         );
@@ -277,8 +282,17 @@ fn agent_profile_switch_keeps_the_draft_and_rechecks_the_chosen_scope(cx: &mut T
         click(("agent-intent", 1usize).into(), w, cx);
         click("prepare-process".into(), w, cx);
         let prior = app.read(cx).studio.tools.pending.as_ref().unwrap().ticket;
+        assert_eq!(app.read(cx).live_status_counts(), (1, 0));
+        w.click("sidebar-live-status", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.read(cx).studio.tools.pending.as_ref().unwrap().ticket,
+            prior
+        );
         click("deny-process".into(), w, cx);
-        click(("profile-select", 1usize).into(), w, cx);
+        assert_eq!(app.read(cx).live_status_counts(), (0, 0));
+        click("acp-switch".into(), w, cx);
+        click(("acp-pick", 1usize).into(), w, cx);
         click("prepare-process".into(), w, cx);
         app.update(cx, |s, cx| {
             let t = &mut s.studio.tools;
@@ -288,11 +302,26 @@ fn agent_profile_switch_keeps_the_draft_and_rechecks_the_chosen_scope(cx: &mut T
             assert!(t.agent.review_current(p.ticket, cx));
             assert!(p.preview.contains("请求仅审查") && p.preview.contains(goal));
             assert!(p.preview.contains("agentB") && !p.preview.contains("agentA"));
+            let summary = p.agent_summary().unwrap();
+            assert_eq!(summary.matches(goal).count(), 1);
+            assert!(summary.contains("agentB") && summary.contains("工作目录"));
+            assert!(!summary.contains("agentA") && !summary.contains("启动参数  []"));
             assert!(s.studio.runtime.running().is_empty());
         });
+        click("acp-review-detail".into(), w, cx);
+        let ticket = app.read(cx).studio.tools.pending.as_ref().unwrap().ticket;
+        assert_eq!(app.read(cx).studio.tools.expanded_request, Some(ticket));
+        assert_ne!(app.read(cx).studio.tools.direct_request, Some(ticket));
+        click("acp-direct-opt-in".into(), w, cx);
+        assert_eq!(app.read(cx).studio.tools.direct_request, Some(ticket));
         click("deny-process".into(), w, cx);
         click("tool-conversation".into(), w, cx);
         click("prepare-process".into(), w, cx);
+        let tool = &app.read(cx).studio.tools;
+        let next = tool.pending.as_ref().unwrap();
+        assert_ne!(tool.expanded_request, Some(next.ticket));
+        assert_ne!(tool.direct_request, Some(next.ticket));
+        assert!(next.agent_summary().unwrap().contains("连续会话"));
         assert!(
             app.read(cx)
                 .studio
@@ -344,6 +373,120 @@ fn agent_profile_switch_keeps_the_draft_and_rechecks_the_chosen_scope(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn acp_settings_review_survives_its_own_live_status_shortcut(cx: &mut TestAppContext) {
+    let project = fixture_project();
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| s.page(Page::Settings, w, cx));
+        w.render_frame(cx);
+        w.click("settings-agent", cx);
+        app.update(cx, |s, cx| {
+            let t = &mut s.studio.tools;
+            t.program = Some(fake(project.path(), "kimi"));
+            t.directory = Some(project.path().to_owned());
+            t.agent
+                .task
+                .update(cx, |v, cx| v.set_value("核对折扣", w, cx));
+            cx.notify();
+        });
+        click("prepare-process".into(), w, cx);
+        let ticket = app.read(cx).studio.tools.pending.as_ref().unwrap().ticket;
+        assert_eq!(app.read(cx).live_status_counts(), (1, 0));
+        w.click("sidebar-live-status", cx);
+        w.render_frame(cx);
+        let s = app.read(cx);
+        assert!(s.studio.tool_settings);
+        assert_eq!(s.studio.tools.pending.as_ref().unwrap().ticket, ticket);
+        assert!(s.studio.tools.agent.review_current(ticket, cx));
+        assert!(s.studio.runtime.running().is_empty());
+        click("deny-process".into(), w, cx);
+        assert_eq!(app.read(cx).live_status_counts(), (0, 0));
+        assert_eq!(
+            app.read(cx)
+                .studio
+                .tools
+                .agent
+                .task
+                .read(cx)
+                .value()
+                .as_str(),
+            "核对折扣"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn acp_read_approval_opens_from_chat_without_approving_or_losing_the_draft(
+    cx: &mut TestAppContext,
+) {
+    use std::time::{Duration, Instant};
+    let project = fixture_project();
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, _| w.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        // Keep completion queued while exercising the permission UI. The
+        // disposable program is removed before submit so it cannot be run.
+        let (events, _work) = async_channel::bounded(8);
+        let activity = app.update(cx, |s, cx| {
+            s.page(Page::Chat, w, cx);
+            s.set_input("先写到这里".into(), w, cx);
+            let t = &mut s.studio.tools;
+            t.show = false;
+            t.mode = Mode::Agent;
+            t.program = Some(fake(project.path(), "kimi"));
+            t.directory = Some(project.path().to_owned());
+            t.agent
+                .task
+                .update(cx, |v, cx| v.set_value("核对折扣", w, cx));
+            let request = crate::runtime::Request::Execute(Box::new(t.prepare(cx).unwrap()));
+            fs::remove_file(t.program.take().unwrap()).unwrap();
+            let rt = &mut s.studio.runtime;
+            rt.submit(s.local.as_ref().unwrap(), &events, request)
+                .unwrap();
+            rt.acp.clone().unwrap()
+        });
+        assert_eq!(app.read(cx).live_status_counts(), (0, 1));
+        for stop in [false, true] {
+            let worker = activity.clone();
+            let until = Instant::now() + Duration::from_secs(5);
+            let read = std::thread::spawn(move || {
+                worker.permission(1, "read", "export.py".into(), &Default::default(), until)
+            });
+            while activity.snapshot().pending.is_none() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            app.update(cx, |_, cx| cx.notify());
+            w.render_frame(cx);
+            assert_eq!(app.read(cx).live_status_counts(), (1, 1));
+            if stop {
+                app.update(cx, |s, cx| {
+                    s.studio.runtime.stop(activity.job);
+                    cx.notify();
+                });
+            } else {
+                assert!(w.try_find("acp-allow-once").is_none());
+                w.click("sidebar-live-status", cx);
+                w.render_frame(cx);
+                assert!(app.read(cx).page == Page::Resources);
+                assert_eq!(app.read(cx).input.read(cx).value().as_str(), "先写到这里");
+                assert_eq!(app.read(cx).live_status_counts(), (1, 1));
+                assert!(w.find("acp-allow-once").visible());
+                w.click("acp-refuse", cx);
+            }
+            assert!(!read.join().unwrap());
+            w.render_frame(cx);
+            assert_eq!(app.read(cx).live_status_counts(), (0, 1));
+            assert!(w.try_find("acp-allow-once").is_none());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn failure_preserves_the_agent_task_and_only_its_own_success_clears_it(cx: &mut TestAppContext) {
     let project = fixture_project();
     let (win, app) = fixture(cx, true);
@@ -358,15 +501,22 @@ fn failure_preserves_the_agent_task_and_only_its_own_success_clears_it(cx: &mut 
                 .task
                 .update(cx, |v, cx| v.set_value("请查第一列", w, cx));
             let mut approved = t.prepare(cx).unwrap();
-            t.agent.review(&mut approved, cx);
+            t.agent.review(&mut approved, None, cx);
             assert!(t.agent.review_current(approved.ticket, cx));
             t.agent.submitted(101);
             assert!(!t.agent.review_current(approved.ticket, cx));
             t.finish_agent_task(101, false, w, cx);
             assert_eq!(t.agent.task.read(cx).value().as_str(), "请查第一列");
             let mut retry = t.prepare(cx).unwrap();
-            t.agent.review(&mut retry, cx);
+            t.agent.review(&mut retry, None, cx);
             assert!(retry.preview.contains("上次结果未确认"));
+            let denied =
+                crate::acp::Activity::new(101, "桌面".into(), "project".into(), Default::default());
+            denied.finish("denied");
+            let mut after_denial = t.prepare(cx).unwrap();
+            t.agent.review(&mut after_denial, Some(&denied), cx);
+            assert!(after_denial.preview.contains("上次有操作未获授权"));
+            assert!(!after_denial.preview.contains("上次结果未确认"));
             t.agent.submitted(102);
             t.finish_agent_task(101, true, w, cx);
             assert_eq!(t.agent.task.read(cx).value().as_str(), "请查第一列");
@@ -376,7 +526,7 @@ fn failure_preserves_the_agent_task_and_only_its_own_success_clears_it(cx: &mut 
             t.finish_agent_task(102, true, w, cx);
             assert_eq!(t.agent.task.read(cx).value().as_str(), "再查第二列");
             let mut fresh = t.prepare(cx).unwrap();
-            t.agent.review(&mut fresh, cx);
+            t.agent.review(&mut fresh, Some(&denied), cx);
             assert!(!fresh.preview.contains("上次结果未确认"));
             t.agent.submitted(103);
             t.finish_agent_task(103, true, w, cx);
@@ -404,7 +554,7 @@ fn agent_task_and_late_completion_follow_the_project_but_not_the_launch_scope(
                 .task
                 .update(cx, |v, cx| v.set_value("原草稿", w, cx));
             let mut p = t.prepare(cx).unwrap();
-            t.agent.review(&mut p, cx);
+            t.agent.review(&mut p, None, cx);
             t.pending = Some(p);
             let next = Some(("new".to_string(), "新项目".to_string()));
             s.local.as_mut().unwrap().draft_project = next.clone();
@@ -426,7 +576,7 @@ fn agent_task_and_late_completion_follow_the_project_but_not_the_launch_scope(
             t.program = Some(fake(project.path(), "kimi"));
             t.directory = Some(project.path().to_owned());
             let mut p = t.prepare(cx).unwrap();
-            t.agent.review(&mut p, cx);
+            t.agent.review(&mut p, None, cx);
             t.agent.submitted(104);
             s.local.as_mut().unwrap().draft_project = next;
             s.page(Page::Resources, w, cx);

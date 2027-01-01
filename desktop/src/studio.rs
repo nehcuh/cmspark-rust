@@ -847,10 +847,16 @@ impl Workspace {
             #[cfg(not(target_os = "macos"))]
             return;
         }
+        let agent = matches!(&req,Request::Execute(p) if p.mode==crate::execution::Mode::Agent);
         let recording = matches!(req, Request::Record(..));
         self.notice.clear();
         match self.studio.runtime.submit(db, &self.tx, req) {
             Err(e) => self.notice = e,
+            Ok(()) if agent => {
+                if let Some(activity) = &self.studio.runtime.acp {
+                    self.watch_acp(activity.job, cx);
+                }
+            }
             Ok(()) if recording => {
                 let id = self.studio.runtime.recording().map(|r| r.id);
                 cx.spawn(async move |this, cx| {
@@ -923,12 +929,19 @@ impl Workspace {
                 self.attach_review_result(job)
             }
             Ok(Some(job)) if job.kind == crate::store::jobs::Kind::Agent => {
+                self.studio.tools.record_agent_result(
+                    job.id,
+                    &self.studio.runtime,
+                    job.saved() && self.studio.runtime.tool_output_job == Some(job.id),
+                    self.local.as_ref(),
+                );
                 self.studio.tools.finish_agent_task(
                     job.id,
                     job.saved() && self.studio.runtime.tool_output_job == Some(job.id),
                     w,
                     cx,
                 );
+                self.advance_acp_queue(job.id, w, cx);
             }
             Ok(Some(job)) if job.kind.service() == Service::Files => {
                 self.studio

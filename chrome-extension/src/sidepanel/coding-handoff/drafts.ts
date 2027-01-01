@@ -25,7 +25,16 @@ export type DraftAction =
 
 const key = (thread: string, session: string) => JSON.stringify([thread, session])
 export function codingDraft(drafts: CodingDrafts, thread?: string | null, session = "") {
-  return thread ? drafts[key(thread, session)] : undefined
+  return drafts[key(thread ?? "", session)]
+}
+// The blank owner is an unbound local task. Only the matching thread.created
+// receipt may attach its latest text. No workspace or permission is copied.
+export function attachNewTask(drafts:CodingDrafts, threadId:string):CodingDrafts {
+  const unbound = codingDraft(drafts,null)
+  if (!threadId || !unbound || codingDraft(drafts,threadId)) return drafts
+  const next = {...drafts}
+  delete next[key("","")]
+  return editCodingDrafts(next,{type:"ACP_DRAFT_EDIT",threadId,sessionId:"",text:unbound.text})
 }
 export function blocksSend(submission?: Submission): boolean {
   return !!submission && ["waiting","accepted","unknown"].includes(submission.phase)
@@ -35,7 +44,7 @@ export function pendingDraft(drafts: CodingDrafts, thread?: string | null) {
 }
 
 export function editCodingDrafts(drafts: CodingDrafts, action: DraftAction): CodingDrafts {
-  if (!action.threadId) return drafts
+  if (!action.threadId && (action.type !== "ACP_DRAFT_EDIT" || action.sessionId !== "")) return drafts
   if (action.type === "ACP_DRAFT_FORGET") {
     const id = key(action.threadId, action.sessionId)
     if (!drafts[id] || blocksSend(drafts[id].submission)) return drafts
@@ -90,7 +99,7 @@ export function restoreCodingDrafts(current: CodingDrafts, snapshot: unknown): C
   if (!Array.isArray(snapshot)) return current
   const result = {...current}
   for (const row of snapshot) {
-    if (!row || typeof row.threadId !== "string" || !row.threadId ||
+    if (!row || typeof row.threadId !== "string" || (!row.threadId && (row.sessionId !== "" || row.submission)) ||
         typeof row.sessionId !== "string" || typeof row.text !== "string") continue
     const {threadId, sessionId, text} = row
     const id = key(threadId,sessionId)
@@ -110,11 +119,26 @@ export function restoreCodingDrafts(current: CodingDrafts, snapshot: unknown): C
   return result
 }
 
+export function receiptOutcome(id:string, receipts:unknown): "completed" | "rejected" | "failed" | "stopped" | undefined {
+  if (!Array.isArray(receipts) || receipts.length > 64) return
+  const matched = receipts.filter(item => item?.submission_id === id)
+  if (matched.length === 1 && ["completed","rejected","failed","stopped"].includes(matched[0].turn_outcome))
+    return matched[0].turn_outcome
+}
+
 export function reconcileDrafts(drafts: CodingDrafts, threadId: string, receipts: unknown): CodingDrafts {
   const pending = pendingDraft(drafts, threadId)?.submission
-  if (!pending || pending.phase !== "unknown" || !Array.isArray(receipts) || receipts.length > 64) return drafts
-  const matched = receipts.filter(item => item?.submission_id === pending.id)
-  if (matched.length !== 1 || !["completed","rejected","failed","stopped"].includes(matched[0].turn_outcome)) return drafts
-  return editCodingDrafts(drafts, {type:"ACP_DRAFT_RECEIPT", threadId,
-    submissionId:pending.id, outcome:matched[0].turn_outcome})
+  if (pending?.phase !== "unknown") return drafts
+  const outcome = receiptOutcome(pending.id,receipts)
+  return outcome ? editCodingDrafts(drafts, {type:"ACP_DRAFT_RECEIPT",threadId,submissionId:pending.id,outcome}) : drafts
+}
+
+// Only a verified live turn is strong enough to promote unknown to
+// accepted. An ordinary late forwarding ACK must never do this.
+export function reattachDraft(drafts:CodingDrafts, threadId:string, submissionId:string, completed:boolean) {
+  const draft = pendingDraft(drafts,threadId)
+  if (draft?.submission?.phase !== "unknown" || draft.submission.id !== submissionId) return drafts
+  if (completed) return editCodingDrafts(drafts,{type:"ACP_DRAFT_RECEIPT",threadId,submissionId,outcome:"completed"})
+  const text = draft.revision === draft.submission.revision ? "" : draft.text
+  return {...drafts,[key(threadId,draft.sessionId)]:{...draft,text,submission:{...draft.submission,phase:"accepted" as const}}}
 }

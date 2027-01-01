@@ -615,7 +615,20 @@ fn occupied_remembered_port_cannot_silently_change_the_pairing() {
         assert!(Server::pair_on(dir.path(), None, tx.clone(), &ports).is_err());
         assert!(key::resume(dir.path(), ID, port).unwrap() == original);
     }
+    let pending = Server::replace_on(dir.path(), tx.clone(), &[port, 0]).unwrap();
+    assert_ne!(pending.port(), port);
+    assert!(pending.extension_id().is_none());
+    assert!(
+        pending
+            .pairing_key()
+            .ends_with(&format!(".{}", pending.port()))
+    );
+    drop(pending);
+    assert!(key::resume(dir.path(), ID, port).unwrap() == original);
     drop(blocked);
+    let preferred = Server::replace_on(dir.path(), tx.clone(), &[0, port]).unwrap();
+    assert_eq!(preferred.port(), port);
+    drop(preferred);
     let service = Server::pair_on(dir.path(), None, tx, &[0, 0, port]).unwrap();
     assert_eq!(service.extension_id(), Some(ID));
     assert!(service.pairing_key() == original.as_str());

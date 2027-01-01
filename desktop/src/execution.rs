@@ -13,12 +13,15 @@ mod platform;
 #[cfg(windows)]
 #[path = "execution/windows.rs"]
 mod platform;
+mod recovery;
+mod stream;
 #[cfg(windows)]
 pub(crate) use platform::PROTECTED_ROOT;
 use platform::{ChildStderr, ChildStdout, identity};
 pub(crate) mod patch;
 pub(crate) mod profile;
 pub(crate) use conversation::Conversation;
+pub(crate) use recovery::agent_recovery;
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -30,6 +33,7 @@ use std::{
 
 const CHANGED: &str = "程序或目录已变化，请重新核对。";
 const BROKEN: &str = "子进程响应中断，请检查程序与启动参数。";
+const TIMEOUT: &str = "进程等待超时，已请求停止。";
 const LIMIT: usize = 1024 * 1024;
 
 // A working directory must pass the production path policy. Windows TEMP
@@ -133,25 +137,146 @@ pub struct Prepared {
     pub ticket: uuid::Uuid,
     pub mode: Mode,
     pub preview: String,
+    // Never parse user-controlled lines out of the full request for display.
+    agent_summary: Option<String>,
     route: Route,
     created: Instant,
     credential: Option<profile::Credential>,
     provider: Option<String>,
     lease: Option<conversation::Lease>,
+    pub(crate) resume: Option<uuid::Uuid>,
 }
 enum Route {
     Local(Program),
     Http(protocol::http::Destination, Operation),
 }
+/// Scoped to one desktop invocation. Never inferred from the program name,
+/// user prompt, a retained transport or a browser-supplied profile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentAccess {
+    #[default]
+    Ask,
+    Read,
+    Auto,
+    Never,
+}
+
+impl AgentAccess {
+    fn native(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => Some("yolo"),
+            Self::Never => Some("auto"),
+            _ => None,
+        }
+    }
+}
+
 struct Program {
+    access: AgentAccess,
     root: PathBuf,
     exe: PathBuf,
     selected: PathBuf,
     args: Vec<String>,
     op: Option<Operation>,
+    // A turn owns its observer. Never attach it to the resident process.
+    activity: Option<crate::acp::Activity>,
     before: (Identity, Identity),
 }
+// Display only. Access checks and process identity keep the canonical path.
+pub(crate) fn display_local_path(path: &str) -> &str {
+    #[cfg(windows)]
+    if let Some(drive) = path.strip_prefix(r"\\?\")
+        && drive.as_bytes().get(1..3) == Some(b":\\")
+        && drive.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return drive;
+    }
+    path
+}
+
+impl Program {
+    fn launch_summary(&self) -> String {
+        fn display(path: &Path) -> &str {
+            display_local_path(path.to_str().expect("validated program path"))
+        }
+        let mut summary = format!(
+            "工作目录  {}\n程序  {}",
+            display(&self.root),
+            display(&self.exe)
+        );
+        if display(&self.selected) != display(&self.exe) {
+            summary.push_str(&format!("\n调用路径  {}", display(&self.selected)));
+        }
+        if !self.args.is_empty() {
+            summary.push_str(&format!("\n启动参数  {}", serde_json::json!(&self.args)));
+        }
+        summary
+    }
+}
+
 impl Prepared {
+    pub(crate) fn desktop_access(&mut self, access: AgentAccess) -> Result<()> {
+        let Route::Local(p) = &mut self.route else {
+            return Err(CHANGED.into());
+        };
+        let Some(Operation::AcpPrompt { prompt, .. }) = &p.op else {
+            return Err(CHANGED.into());
+        };
+        if self.mode != Mode::Agent
+            || p.activity.is_some()
+            || (access.native().is_some() && profile::panel::restricted_prompt(prompt))
+        {
+            return Err("请核对助手、任务方式和工具权限。".into());
+        }
+        p.access = access;
+        Ok(())
+    }
+    pub(crate) fn reviewed_settings(&self) -> Option<&protocol::options::Review> {
+        self.lease.as_ref()?.review.as_ref()
+    }
+
+    pub(crate) fn bind_settings(&mut self, review: protocol::options::Review) -> Result<()> {
+        if self.mode != Mode::Agent {
+            return Err(CHANGED.into());
+        }
+        self.lease.as_mut().ok_or(CHANGED)?.review = Some(review);
+        Ok(())
+    }
+
+    pub(crate) fn agent_summary(&self) -> Option<&str> {
+        self.agent_summary.as_deref()
+    }
+
+    pub(crate) fn review_note(&mut self, note: &str) {
+        self.preview.push_str(note);
+        if let Some(summary) = &mut self.agent_summary {
+            summary.push_str(note);
+        }
+    }
+
+    pub(crate) fn review_task(&mut self, intent: &str, goal: &str, warning: &str) {
+        let title = profile::panel::agent_heading(intent, goal);
+        self.preview.insert_str(0, &format!("{title}{warning}"));
+        if let Some(summary) = &mut self.agent_summary {
+            // Escape line breaks so a task cannot impersonate a launch field.
+            let goal = Value::String(goal.to_owned());
+            summary.insert_str(0, &format!("{intent}  {goal}\n{warning}"));
+        }
+    }
+
+    pub(crate) fn observe_acp(&mut self, activity: crate::acp::Activity) {
+        if let Route::Local(p) = &mut self.route
+            && matches!(&p.op, Some(Operation::AcpPrompt { .. }))
+        {
+            match p.access {
+                AgentAccess::Read | AgentAccess::Auto => activity.grant_desktop_reads(),
+                AgentAccess::Never => activity.grant_desktop_tools(),
+                AgentAccess::Ask => {}
+            }
+            p.activity = Some(activity);
+        }
+    }
+
     /// Pin a model request to the exact public catalog entry the user saw.
     /// The server is queried again only after a fresh desktop confirmation.
     pub(crate) fn pin_catalog(&mut self, entry: Value) -> Result<()> {
@@ -226,11 +351,13 @@ impl Prepared {
             mode,
             preview,
             Route::Local(Program {
+                access: AgentAccess::Ask,
                 exe,
                 selected,
                 root,
                 args,
                 op,
+                activity: None,
                 before,
             }),
         ))
@@ -252,11 +379,16 @@ impl Prepared {
             ticket: uuid::Uuid::new_v4(),
             mode,
             preview,
+            agent_summary: match &route {
+                Route::Local(p) if mode == Mode::Agent => Some(p.launch_summary()),
+                _ => None,
+            },
             route,
             created: Instant::now(),
             credential: None,
             provider: None,
             lease: None,
+            resume: None,
         }
     }
     fn operation(
@@ -318,11 +450,14 @@ impl Prepared {
         }
         Ok(op)
     }
+    pub(crate) fn review_pending(&self) -> bool {
+        self.created.elapsed() < Duration::from_secs(90)
+    }
     pub fn can_confirm(&self, ticket: uuid::Uuid, clicks: usize) -> bool {
         self.ticket == ticket
             && clicks <= 1
             && self.created.elapsed() >= Duration::from_millis(550)
-            && self.created.elapsed() < Duration::from_secs(90)
+            && self.review_pending()
     }
     pub fn execute(self, stop: &AtomicBool) -> Result<String> {
         self.execute_with(stop, profile::read)
@@ -347,6 +482,9 @@ impl Prepared {
         stop: &AtomicBool,
         get: impl FnOnce(&str) -> Result<zeroize::Zeroizing<String>>,
     ) -> Result<String> {
+        if self.resume.is_some() && self.lease.is_none() {
+            return Err(protocol::ACP_RESUME.into());
+        }
         if stop.load(Ordering::Acquire) || self.lease.as_ref().is_some_and(|l| !l.active()) {
             return Err("已取消".into());
         }
@@ -382,15 +520,16 @@ impl Prepared {
                 }
             }
         };
+        if self.mode == Mode::Agent && stop.load(Ordering::Acquire) {
+            return Err("已停止。外部程序可能已改变原件，请核对。".into());
+        }
         if let Some(token) = &secret {
             // A tool may echo a key on stderr or in an otherwise valid reply.
             // No raw diagnostics or reflected key enters the job journal or UI.
             return match result {
                 Ok(body) if !body.contains(token.as_str()) => Ok(body),
                 Ok(_) => Err("服务返回了本次凭据，已隐藏响应。".into()),
-                Err(_) => Err(
-                    "已停止或服务未能完成，凭据相关诊断已隐藏。操作可能已生效，请先核对。".into(),
-                ),
+                Err(error) => Err(recovery::credential_failure(self.mode, &error, token).into()),
             };
         }
         result
@@ -403,6 +542,7 @@ impl Program {
         created: Instant,
         stop: &'a AtomicBool,
         credential: Option<(&str, &str)>,
+        previous: Option<tempfile::TempDir>,
     ) -> Result<(Session<'a>, tempfile::TempDir)> {
         // Isolate program caches and temporary files without disclosing the
         // user's real home directory, credentials, or environment.
@@ -413,7 +553,10 @@ impl Program {
             use std::os::unix::fs::PermissionsExt;
             scratch.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let scratch = scratch.tempdir().map_err(|_| "无法创建临时工作目录。")?;
+        let scratch = match previous {
+            Some(home) => home,
+            None => scratch.tempdir().map_err(|_| "无法创建临时工作目录。")?,
+        };
         // Keep the reviewed binary as exec target, but preserve argv[0] for
         // virtual environments and multi-call executables.
         let mut cmd = Command::new(&self.exe);
@@ -446,15 +589,30 @@ impl Program {
         stop: &AtomicBool,
         credential: Option<(&str, &str)>,
     ) -> Result<String> {
-        let (mut process, _scratch) = self.start(self.directory()?, created, stop, credential)?;
+        let (mut process, _scratch) =
+            self.start(self.directory()?, created, stop, credential, None)?;
+        let agent = matches!(&self.op, Some(Operation::AcpPrompt { .. }));
         let outcome = if let Some(op) = self.op {
-            let result = protocol::run(op, &mut process);
-            process.finish_protocol();
+            let mut state = protocol::Context::default();
+            state.desktop_permission = self.access.native();
+            let result = process.invoke(
+                &mut state,
+                op,
+                self.activity.as_ref(),
+                credential.map(|(_, key)| key),
+            );
+            process.finish_protocol((agent && result.is_ok()).then_some(&mut state));
+            if agent
+                && result.is_ok()
+                && let Some(activity) = &self.activity
+            {
+                activity.report_settings(&state.options);
+            }
             result
         } else {
             process.terminal()
         };
-        let text = outcome.map_err(|error| process.diagnose(error))?;
+        let text = outcome.map_err(|error| process.diagnose(error, agent))?;
         if text.len() > LIMIT {
             return Err("输出超过 1 MiB".into());
         }
@@ -469,13 +627,38 @@ struct Session<'a> {
     stdout: ChildStdout,
     stderr: ChildStderr,
     diagnostic: zeroize::Zeroizing<Vec<u8>>,
-    buffer: Vec<u8>,
-    total: usize,
+    output: stream::Output,
     until: Instant,
     stop: &'a AtomicBool,
     reaped: bool,
+    handshake: Option<Instant>,
+    prompt_activity: Option<crate::acp::Activity>,
 }
 impl Session<'_> {
+    fn invoke(
+        &mut self,
+        state: &mut protocol::Context,
+        op: Operation,
+        activity: Option<&crate::acp::Activity>,
+        credential: Option<&str>,
+    ) -> Result<String> {
+        self.check()?;
+        self.output.begin(&op);
+        if matches!(&op, Operation::AcpPrompt { .. }) {
+            self.handshake = Some(Instant::now() + Duration::from_secs(30));
+            self.prompt_activity = activity.cloned();
+        }
+        let observation = activity.map(|activity| protocol::Observation {
+            activity,
+            stop: self.stop,
+            until: self.until,
+            credential,
+        });
+        let text = state.run_observed(op, self, observation)?;
+        state.options.redact(credential);
+        self.check()?;
+        Ok(text)
+    }
     // Never publish raw stderr, which may contain prompts or credentials.
     // Drain concurrently with stdout even when the service fills the pipe.
     fn drain_stderr(&mut self) {
@@ -491,43 +674,38 @@ impl Session<'_> {
             }
         }
     }
-    fn diagnose(&mut self, error: String) -> String {
+    fn diagnose(&mut self, error: String, agent: bool) -> String {
         self.drain_stderr();
         let Ok(diagnostic) = std::str::from_utf8(&self.diagnostic) else {
             return error;
         };
-        let note = if diagnostic.contains("ModuleNotFoundError")
-            || diagnostic.contains("Cannot find module")
-        {
-            "请检查程序的虚拟环境与模块依赖。"
-        } else if diagnostic.contains("No such file") || diagnostic.contains("command not found") {
-            "请检查文件路径与运行环境。"
-        } else if diagnostic.contains("Permission denied")
-            || diagnostic.contains("Operation not permitted")
-        {
-            "请检查所选程序与文件的访问权限。"
-        } else if diagnostic.contains("unrecognized argument")
-            || diagnostic.contains("unknown option")
-        {
-            "程序不接受当前启动参数。"
-        } else {
-            return error;
-        };
-        format!("{error} {note}")
+        recovery::diagnose(error, diagnostic, agent)
     }
     fn check(&self) -> Result<()> {
         if self.stop.load(Ordering::Acquire) {
             Err("已停止。程序可能已产生外部更改，请核对。".into())
+        } else if self
+            .handshake
+            .is_some_and(|deadline| Instant::now() > deadline)
+        {
+            Err(recovery::HANDSHAKE_TIMEOUT.into())
         } else if Instant::now() > self.until {
-            Err("进程等待超时，已请求停止。".into())
+            Err(TIMEOUT.into())
         } else {
             Ok(())
         }
     }
-    fn finish_protocol(&mut self) {
+    fn finish_protocol(&mut self, mut state: Option<&mut protocol::Context>) {
         drop(self.child.stdin.take());
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(350) && self.check().is_ok() {
+            // Some agents emit usage after end_turn. Reuse the existing
+            // shutdown window and the resident reader's exact session check.
+            if let Some(context) = state.as_deref_mut()
+                && (context.options.usage.is_some() || self.idle(context).is_err())
+            {
+                state = None;
+            }
             if !matches!(self.exited(), Ok(false)) {
                 break;
             }
@@ -541,14 +719,7 @@ impl Session<'_> {
             self.drain_stderr();
             match self.stdout.read(&mut chunk) {
                 Ok(0) => return Ok(false),
-                Ok(n) => {
-                    self.total += n;
-                    if self.total > LIMIT {
-                        return Err("程序输出超过 1 MiB，已停止。".into());
-                    }
-                    self.buffer.extend_from_slice(&chunk[..n]);
-                    return Ok(true);
-                }
+                Ok(n) => return self.output.append(&chunk[..n]),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     // A background grandchild may still hold stdout after the
                     // reviewed parent exits. Never wait on it for three minutes.
@@ -560,14 +731,7 @@ impl Session<'_> {
                     if self.exited()? {
                         // Drain the race between EAGAIN and waitid before EOF.
                         match self.stdout.read(&mut chunk) {
-                            Ok(n) if n > 0 => {
-                                self.total += n;
-                                if self.total > LIMIT {
-                                    return Err("输出超过 1 MiB".into());
-                                }
-                                self.buffer.extend_from_slice(&chunk[..n]);
-                                return Ok(true);
-                            }
+                            Ok(n) if n > 0 => return self.output.append(&chunk[..n]),
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             _ => return Ok(false),
                         }
@@ -589,7 +753,7 @@ impl Session<'_> {
                 if !status.success() {
                     return Err(format!("程序未成功退出（{status}），请核对结果。"));
                 }
-                let text = String::from_utf8(std::mem::take(&mut self.buffer))
+                let text = String::from_utf8(std::mem::take(&mut self.output.buffer))
                     .map_err(|_| "命令输出不符合 UTF-8")?;
                 return Ok(if text.trim().is_empty() {
                     "程序成功退出，无标准输出。".into()
@@ -603,6 +767,26 @@ impl Session<'_> {
 }
 
 impl Transport for Session<'_> {
+    fn acp_setting_start(&mut self, model: bool) {
+        // Initialization has completed. Slow configuration RPCs after a
+        // human pause share the original turn deadline, never restart it.
+        self.handshake = None;
+        if let Some(activity) = &self.prompt_activity {
+            let phase = if model {
+                "等待助手确认模型 · 问题尚未发送"
+            } else {
+                "等待助手确认运行模式 · 问题尚未发送"
+            };
+            activity.progress(Some(phase), None);
+        }
+    }
+    fn acp_prompt_start(&mut self) {
+        self.handshake = None;
+        if let Some(activity) = self.prompt_activity.take() {
+            activity.progress(Some("等待助手响应"), None);
+            activity.prompt_start();
+        }
+    }
     fn send(&mut self, frame: &Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(frame).map_err(|_| BROKEN)?;
         bytes.push(b'\n');
@@ -615,14 +799,9 @@ impl Transport for Session<'_> {
         let mut offset = 0;
         loop {
             self.check()?;
-            if let Some(i) = self.buffer[offset..].iter().position(|c| *c == b'\n') {
-                let n = offset + i;
-                let frame = serde_json::from_slice(&self.buffer[..n])
-                    .map_err(|_| "服务未返回有效的 JSON 行")?;
-                self.buffer.drain(..=n);
+            if let Some(frame) = self.output.frame(&mut offset)? {
                 return Ok(frame);
             }
-            offset = self.buffer.len();
             if !self.read()? {
                 return Err(BROKEN.into());
             }

@@ -3,6 +3,8 @@
 use super::*;
 use crate::execution::Conversation;
 
+const RETAINED: &str = "本轮已完成，可继续提问。每次都需桌面批准，结果仅在桌面显示。";
+
 pub(super) struct Previous {
     pub session: Session,
     pub(super) completed: Instant,
@@ -41,21 +43,27 @@ impl Session {
             && s.host.plugins.previous.is_none()
     }
     pub(super) fn scope(&self, s: &Workspace) -> bool {
-        self.link.as_ref().is_none_or(Conversation::active)
-            && s.host.plugins.workspaces.matches(
-                self.peer,
-                &self.thread,
-                self.row,
-                self.revision,
-                self.entry.agent_root(),
-            )
+        s.host.plugins.workspaces.matches(
+            self.peer,
+            &self.thread,
+            self.row,
+            self.revision,
+            self.entry.agent_root(),
+        )
     }
 }
 impl Workspace {
     pub(super) fn decline_followup(&mut self, mut session: Session, request: &Value) {
+        session.history.goal.clear();
         let (completed, submission) = session.prior_turn.take().expect("active follow-up");
         let mut denied = session.frame("acp.session.prompt.denied", "running");
         denied["turn_outcome"] = json!("rejected");
+        denied["acp_phase"] = json!("completed");
+        denied["can_follow_up"] = json!(true);
+        denied["process_retained"] = json!(true);
+        if let Some(id) = submission {
+            denied["retained_submission_id"] = json!(id.to_string());
+        }
         denied["error"] = json!("已拒绝本次追问，原会话仍可继续。");
         denied["request_type"] = request["type"].clone();
         denied["progress_tail"] = denied["error"].clone();
@@ -68,6 +76,44 @@ impl Workspace {
             completed,
             patch: None,
         });
+    }
+
+    // An open panel may have missed the last progress notification. Only
+    // the live owner can recover controls. Stored receipts have no authority.
+    pub(super) fn current_acp_turn(&self, peer: u64, thread: &str) -> Option<Value> {
+        let state = &self.host.plugins;
+        let session = if let Some(run) = &state.running {
+            &run.session
+        } else {
+            let old = state.previous.as_ref()?;
+            if old.completed.elapsed() >= Duration::from_secs(300) {
+                return None;
+            }
+            state.retained()?
+        };
+        if session.peer != peer
+            || session.thread != thread
+            || session.submission.is_none()
+            || !session.valid(self)
+            || self.studio.quitting
+            || self.studio.migration.busy()
+        {
+            return None;
+        }
+        let mut event = session.frame("acp.session.event", "running");
+        if let Some(run) = &state.running {
+            if let Some((phase, summary)) = self.acp_progress(run) {
+                event["acp_phase"] = json!(phase);
+                event["progress_tail"] = json!(summary);
+            }
+        } else {
+            event["acp_phase"] = json!("completed");
+            event["turn_outcome"] = json!("completed");
+            event["can_follow_up"] = json!(true);
+            event["process_retained"] = json!(true);
+            event["progress_tail"] = json!(RETAINED);
+        }
+        Some(event)
     }
 
     pub(super) fn agent_receipts(&self, peer: u64, thread: &str) -> Vec<Value> {
@@ -156,32 +202,48 @@ impl Workspace {
             return Err(EXPIRED.into());
         }
         if let Some(context) = &session.link {
-            context.attach(&mut prepared)?
+            context.attach(&mut prepared)?;
+            context.require_resident(&mut prepared)?;
         } else {
-            prepared
-                .preview
-                .push_str("\n上一进程已结束。本轮新建智能体会话，不带入历史文本。");
+            prepared.review_note("\n上一进程已结束。本轮新建智能体会话，不带入历史文本。");
         }
         let previous = self.host.plugins.previous.take().ok_or(EXPIRED)?;
         let mut session = previous.session;
+        session.history.goal = text.trim().to_owned();
         session.prior_turn = live.then_some((previous.completed, session.submission));
         session.parent = (!live).then_some(session.id);
         if !live {
+            session.history.group = None;
             session.id = Uuid::new_v4();
             session.created = chrono::Utc::now();
         }
         Ok(Action::Agent(session, Box::new(prepared)))
     }
+    pub(super) fn attach_acp_summary(&self, frame: &mut Value, job: u64) {
+        let Some(activity) = self.studio.runtime.acp.as_ref().filter(|a| a.job == job) else {
+            return;
+        };
+        let mut lines = activity.snapshot().lines;
+        if let Some(note) = frame["progress_tail"]
+            .as_str()
+            .filter(|note| !note.is_empty())
+        {
+            lines.push(note.to_owned());
+        }
+        frame["progress_tail"] = json!(lines.join("\n"));
+    }
     pub(super) fn completed_agent(&mut self, session: Session, job: u64, cx: &mut Context<Self>) {
         let live = session.link.is_some();
         let mut event = session.frame("acp.session.event", if live { "running" } else { "closed" });
         event["turn_outcome"] = json!("completed");
+        event["acp_phase"] = json!("completed");
+        event["can_follow_up"] = json!(live);
+        event["process_retained"] = json!(live);
         if let (Some(db), Some(id)) = (self.local.as_ref(), session.submission) {
             let _ = db.settle_acp(session.row, id, "completed");
         }
         if live {
-            event["progress_tail"] =
-                json!("本轮已完成，可继续提问。每次都需桌面批准，结果仅在桌面显示。");
+            event["progress_tail"] = json!(RETAINED);
         } else {
             event["handback"] = json!("已完成，结果仅在桌面的「程序与工具」中显示。");
         }
@@ -206,6 +268,7 @@ impl Workspace {
                 "未收到可用的统一差异，请在桌面查看原始回复。"
             });
         }
+        self.attach_acp_summary(&mut event, job);
         self.host.send(session.peer, event);
         self.host.plugins.previous = Some(Previous {
             session,
@@ -245,6 +308,9 @@ impl Workspace {
                 || panel::manual(&last.session.entry, &last.session.binding).is_some()
             {
                 let mut event = last.session.frame("acp.session.event", "closed");
+                event["acp_phase"] = json!("ended");
+                event["can_follow_up"] = json!(false);
+                event["process_retained"] = json!(false);
                 event["manual_entry_supported"] = json!(false);
                 event["pending_diffs"] = json!([]);
                 self.host.send(last.session.peer, event);
@@ -287,7 +353,10 @@ impl Workspace {
             Ok(link)
         });
         match context {
-            Ok(link) => session.link = Some(link),
+            Ok(link) => {
+                session.link = Some(link);
+                session.history.group = Some(Uuid::new_v4());
+            }
             Err(error) => {
                 self.notice = error;
                 cx.notify();

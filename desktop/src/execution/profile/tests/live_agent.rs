@@ -110,6 +110,22 @@ fn review_followup_and_propose() {
     // end_turn, while a person would still be reading the response.
     thread::sleep(Duration::from_secs(2));
     assert!(link.active(), "the conversation closed between turns");
+    let link = if env::var("CMSPARK_TEST_ACP_RESUME").as_deref() == Ok("1") {
+        link.disconnect_fixture();
+        for _ in 0..100 {
+            if !link.active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(link.resumable());
+        let resumed = link.resume(&entry).unwrap();
+        assert!(!link.resumable() && link.resume(&entry).is_err());
+        println!("Disconnected fixture offered exactly one native resume");
+        resumed
+    } else {
+        link
+    };
     let next = approved(
         &entry,
         "只回答上一轮的核对编号和文件首行完整 QA 编号，不再访问文件。",

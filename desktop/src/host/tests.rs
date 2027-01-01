@@ -4,6 +4,8 @@ use std::io::{BufRead, Write};
 use std::time::Instant;
 #[cfg(windows)]
 mod acp;
+#[cfg(windows)]
+mod upgrade;
 
 #[gpui_kit::test]
 fn internal_tray_and_overlay_never_enter_the_authenticated_panel_router(cx: &mut TestAppContext) {
@@ -146,6 +148,10 @@ fn paired_workspace(cx: &mut TestAppContext) {
         std::env::var("CMSPARK_HOST_FIXTURE").as_deref(),
         Ok("isolated")
     );
+    #[cfg(windows)]
+    let upgrade_dir = upgrade::prepare();
+    #[cfg(not(windows))]
+    let upgrade_dir = None::<std::path::PathBuf>;
     #[cfg(not(windows))]
     let dir = crate::store::private_test_dir();
     // GetTempPath2 may ignore TMPDIR on Windows. Use the fixture's own
@@ -191,7 +197,11 @@ fn paired_workspace(cx: &mut TestAppContext) {
         .update_window(win, |_, w, cx| {
             let ui = app.update(cx, |s, cx| {
                 let ui = std::mem::replace(&mut s.tx, tx);
-                s.local = Some(Store::open(dir.path()).unwrap());
+                s.local = Some(Store::open(upgrade_dir.as_deref().unwrap_or(dir.path())).unwrap());
+                #[cfg(windows)]
+                if upgrade_dir.is_some() {
+                    upgrade::prepare_kimi(s.local.as_ref().unwrap());
+                }
                 if let Some(probe) = &probe {
                     let base = std::env::var("CMSPARK_TEST_REMOTE_BASE").unwrap();
                     let address = url::Url::parse(&base).expect("test endpoint");
@@ -250,8 +260,31 @@ fn paired_workspace(cx: &mut TestAppContext) {
                 // New installs must start at the user's button. Pass only what
                 // GPUI actually copied to its private test clipboard.
                 w.render_frame(cx);
-                assert!(w.find("quick-pair").visible());
-                w.click("quick-pair", cx);
+                if upgrade_dir.is_some() {
+                    // Use the normal port picker. Only these two backup ports
+                    // can be resumed by the installed program in this test.
+                    app.update(cx, |s, cx| s.page(Page::Settings, w, cx));
+                    w.render_frame(cx);
+                    w.click("pair-settings", cx);
+                    w.render_frame(cx);
+                    w.click("host-advanced", cx);
+                    for index in [2usize, 1] {
+                        w.render_frame(cx);
+                        let button = ("host-parallel", index);
+                        assert!(w.find(button).visible());
+                        w.click(button, cx);
+                        if app.read(cx).host.server.is_some() {
+                            break;
+                        }
+                    }
+                    assert!(
+                        app.read(cx).host.server.is_some(),
+                        "both test ports unavailable"
+                    );
+                } else {
+                    assert!(w.find("quick-pair").visible());
+                    w.click("quick-pair", cx);
+                }
                 let code = cx
                     .read_from_clipboard()
                     .and_then(|item| item.text())
@@ -307,6 +340,39 @@ fn paired_workspace(cx: &mut TestAppContext) {
         match input.try_recv() {
             Ok(line) if line == "quit" => break,
             #[cfg(windows)]
+            Ok(line) if upgrade_dir.is_some() => {
+                assert!(matches!(line.as_str(), "upgrade-ready" | "upgrade-close" | "upgrade-reopen"));
+                let ready = cx.update_window(win, |_, w, cx| {
+                    w.render_frame(cx);
+                    let sentinel = "保留原来的剪贴板";
+                    match line.as_str() {
+                        "upgrade-close" => {
+                            assert!(w.find("host-stop").visible());
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(sentinel.into()));
+                            w.click("host-stop", cx);
+                            assert!(app.read(cx).host.server.is_none());
+                        }
+                        "upgrade-reopen" => {
+                            assert!(w.find("host-reopen").visible());
+                            w.click("host-reopen", cx);
+                            let s = app.read(cx);
+                            assert!(s.host.server.is_some() && s.has_extension_binding());
+                            assert!(!s.host.tools && !s.host_remote());
+                        }
+                        _ => {
+                            if !app.read(cx).host.resume {
+                                if !w.find("host-resume").visible() { return false }
+                                w.click("host-resume", cx);
+                            }
+                            return upgrade::ready(app.read(cx))
+                        }
+                    }
+                    assert!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some(sentinel));
+                    true
+                }).unwrap();
+                publish(json!({"action":line, "ready":ready}));
+            }
+            #[cfg(windows)]
             Ok(line) if line.starts_with("acp-") && acp.is_some() => {
                 let f = acp.as_mut().unwrap();
                 let pick = cx.did_prompt_for_paths();
@@ -320,11 +386,21 @@ fn paired_workspace(cx: &mut TestAppContext) {
                 let result = cx.update_window(win, |_, w, cx| {
                     let click = app.update(cx, |s, cx| {
                         s.plugin_tick(cx);
+                        // Activating a virtual window takes a frame. On a fresh
+                        // profile there has not been a previous reject click.
+                        if line == "acp-status" && s.plugin_review().is_some() {
+                            w.activate_window();
+                        }
                         if line == "acp-end" {
                             let (id, _) = s.held_agent().expect("expected retained session");
                             s.end_agent(id, cx);
                         }
-                        if matches!(line.as_str(), "acp-approve" | "acp-deny" | "acp-retain") {
+                        if matches!(line.as_str(), "acp-allow-read" | "acp-deny-read") {
+                            assert!(f.controlled);
+                            let permission = s.studio.runtime.acp.as_ref().unwrap().snapshot().pending.unwrap();
+                            assert!(permission.ready && permission.target == "export.py");
+                            Some(if line == "acp-allow-read" { "acp-allow-once" } else { "acp-refuse" })
+                        } else if matches!(line.as_str(), "acp-approve" | "acp-deny" | "acp-retain") {
                             let (_, summary, ready, run) = s.plugin_review().expect("missing request");
                             assert!(run && ready);
                             let click = f.check(&line, summary);
@@ -339,13 +415,23 @@ fn paired_workspace(cx: &mut TestAppContext) {
                     if let Some(button) = click {
                         w.render_frame(cx);
                         assert!(w.find(button).visible());
+                        assert!(w.is_window_active(), "fixture needs a focused desktop before approval");
                         w.click(button, cx);
                     }
                     let s = app.read(cx);
-                    f.status(&line, pick, s.plugin_review().is_some_and(|(_,_,ready,_)| ready),
+                    if line == "acp-approve" && f.controlled {
+                        assert!(s.studio.runtime.busy(crate::store::jobs::Service::Tools),
+                            "controlled launch rejected: expired={} busy={} storage={} declined={}",
+                            s.notice.contains("失效"), s.notice.contains("先在桌面"),
+                            s.notice.contains("存储"), s.notice.contains("已拒绝"));
+                    }
+                    let mut status = f.status(&line, pick, s.plugin_review().is_some_and(|(_,_,ready,_)| ready),
                         s.held_agent().is_some(),
                         s.studio.runtime.busy(crate::store::jobs::Service::Tools),
-                        s.studio.runtime.tool_output.as_deref().unwrap_or(""))
+                        s.studio.runtime.tool_output.as_deref().unwrap_or(""));
+                    status["permission"] = json!(s.studio.runtime.acp.as_ref().is_some_and(|a|
+                        a.snapshot().pending.is_some_and(|q| q.ready && q.target == "export.py")));
+                    status
                 }).unwrap();
                 publish(result);
             }
@@ -880,7 +966,15 @@ fn paired_workspace(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(5));
     }
     cx.update_window(win, |_, _, cx| {
-        app.update(cx, |s, _| s.close_host(false).unwrap())
+        app.update(cx, |s, _| {
+            if upgrade_dir.is_some() {
+                // Mirror application exit. The UI's explicit disconnect would
+                // also cancel the startup setting we just exercised.
+                s.host.close();
+            } else {
+                s.close_host(false).unwrap();
+            }
+        })
     })
     .unwrap();
 }
@@ -1111,7 +1205,7 @@ fn enrollment_receipt_repairs_id_without_rpc_and_rejects_a_stale_receipt(cx: &mu
 }
 
 #[gpui_kit::test]
-fn settings_change_extension_requires_confirmation_and_can_be_abandoned(cx: &mut TestAppContext) {
+fn idle_extension_pairing_from_chat_keeps_the_old_binding_until_verified(cx: &mut TestAppContext) {
     let (win, app) = crate::tests::fixture(cx, false);
     let dir = crate::store::private_test_dir();
     let id = "abcdefghijklmnopabcdefghijklmnop";
@@ -1120,6 +1214,47 @@ fn settings_change_extension_requires_confirmation_and_can_be_abandoned(cx: &mut
             s.local = Some(Store::open(dir.path()).unwrap());
             s.host.extension = id.into();
             s.enable_host(0, cx).unwrap();
+            s.page(Page::Chat, w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.find("quick-pair").visible());
+        assert!(w.find("quick-change-extension").visible());
+        w.click("quick-change-extension", cx);
+        let saved = super::wire::key::remembered(dir.path()).unwrap().unwrap();
+        assert_eq!(saved.0, id);
+        let clipboard = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        let server = app.read(cx).host.server.as_ref().unwrap();
+        assert!(server.extension_id().is_none());
+        assert!(clipboard == server.pairing_key() && clipboard != saved.2.as_str());
+        app.update(cx, |s, cx| s.page(Page::Settings, w, cx));
+        w.render_frame(cx);
+        w.click("pair-settings", cx);
+        w.render_frame(cx);
+        assert!(w.find("host-advanced").visible());
+        assert!(w.find("host-copy").visible());
+        w.click("host-stop", cx);
+        w.render_frame(cx);
+        assert!(w.find("host-advanced").visible());
+        assert!(w.find("host-reopen").visible());
+        assert!(w.find("host-change-extension").visible());
+        assert!(super::wire::key::remembered(dir.path()).unwrap().unwrap() == saved);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_change_extension_with_startup_preference_requires_confirmation(
+    cx: &mut TestAppContext,
+) {
+    let (win, app) = crate::tests::fixture(cx, false);
+    let dir = crate::store::private_test_dir();
+    let id = "abcdefghijklmnopabcdefghijklmnop";
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.local = Some(Store::open(dir.path()).unwrap());
+            s.host.extension = id.into();
+            s.enable_host(0, cx).unwrap();
+            s.host.resume = true;
             s.page(Page::Settings, w, cx);
         });
         w.render_frame(cx);

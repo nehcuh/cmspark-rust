@@ -7,6 +7,7 @@ import vm from "node:vm"
 import ts from "typescript"
 import { createMiniRelay } from "../src/background/mini-actions"
 import { createBriefRelay } from "../src/background/brief-relay"
+import { createAcpWorkspaceRelay } from "../src/background/acp-workspace-relay"
 import { createContextMatchRelay } from "../src/background/context-match"
 import { createEnterpriseTrustRelay } from "../src/background/enterprise-trust"
 import { createObsidianRelay } from "../src/background/obsidian"
@@ -48,7 +49,7 @@ function fixture(ending = "\n", flags: { open?: boolean; enabled?: boolean } = {
   const notesRelay = createObsidianRelay()
   const enterpriseTrust = createEnterpriseTrustRelay()
   const producer = exact(background, n => ts.isFunctionDeclaration(n) && n.name?.text === "handleStateChange")
-  const emit = compile(`export ${producer}`, { updateBadge() {}, discardDownloads() {}, discardPictures() { pictureDisconnects++ }, notesRelay, enterpriseTrust, briefRelay: createBriefRelay(), contextMatches: createContextMatchRelay(), miniRelay: createMiniRelay(), meetingVisualRelay: { disconnect() { visualDisconnects++ } }, cockpitNativeRelay: { disconnect() { nativeDisconnects++ } }, chrome: { runtime: { sendMessage(message: unknown) { route(message); return Promise.resolve() } } }, scheduleDisconnectNotification() {}, clearGraphRequests() {}, cancelDisconnectNotification() {}, clearDisconnectedNotification() {}, wsClient: { send() {} } }).handleStateChange
+  const emit = compile(`export ${producer}`, { updateBadge() {}, discardDownloads() {}, discardPictures() { pictureDisconnects++ }, notesRelay, enterpriseTrust, briefRelay: createBriefRelay(), acpWorkspaceRelay:createAcpWorkspaceRelay(), contextMatches: createContextMatchRelay(), miniRelay: createMiniRelay(), meetingVisualRelay: { disconnect() { visualDisconnects++ } }, cockpitNativeRelay: { disconnect() { nativeDisconnects++ } }, chrome: { runtime: { sendMessage(message: unknown) { route(message); return Promise.resolve() } } }, scheduleDisconnectNotification() {}, clearGraphRequests() {}, cancelDisconnectNotification() {}, clearDisconnectedNotification() {}, wsClient: { send() {} } }).handleStateChange
   const render = () => compile(`export function install(){${effect}}`, { state, uncertainId: undefined, open: flags.open !== false, threadId: "owner", storeAcpEnabled: flags.enabled !== false, session: selectCodingSession(state), dispatch,
     crypto: { randomUUID: () => `connection-${++sequence}` }, chrome: { runtime: { lastError: undefined, sendMessage(message: unknown, done: () => void) { wire.push(message); done() } } },
     useEffect(fn: () => void, next: unknown[]) { if (!dependencies || next.some((value, i) => !Object.is(value, dependencies![i]))) { dependencies = next; fn() } },
@@ -59,6 +60,44 @@ function fixture(ending = "\n", flags: { open?: boolean; enabled?: boolean } = {
   }
   return { get state() { return state }, get nativeDisconnects() { return nativeDisconnects }, get visualDisconnects() { return visualDisconnects }, get pictureDisconnects() { return pictureDisconnects }, notesRelay, enterpriseTrust, wire, route, emit, render, dispatch, deliver }
 }
+
+test("ACP workspace relay uses the browser window, isolates replies across windows and discards late paths", async () => {
+  const relay = createAcpWorkspaceRelay()
+  const sender = (windowId:number) => ({id:"id",url:"chrome-extension://id/sidepanel.html",
+    tab:{windowId,incognito:true}} as chrome.runtime.MessageSender)
+  const sent:any[]=[], a:any[]=[], b:any[]=[]
+  const client = {getState:()=>"connected",isNativeDesktop:()=>true,desktopBrowserConnectionCurrent:()=>()=>true,
+    send:(msg:object)=>{sent.push(msg); return true}}
+  const ask = {type:"acp.sessions.list",request_id:"same",thread_id:"owner",include_current_workspace:true}
+  assert.ok(relay.forward(ask,sender(1),"id",client,r=>a.push(r)))
+  assert.ok(relay.forward(ask,sender(2),"id",client,r=>b.push(r)))
+  await Promise.resolve()
+  assert.deepEqual(sent.map(m=>m.acp_window_id),[1,2])
+  assert.notStrictEqual(sent[0].request_id,sent[1].request_id)
+  assert.ok(relay.receive({...sent[1],type:"acp.sessions.list_result",current_workspace:null}))
+  assert.equal(a.length,0)
+  assert.ok(relay.receive({...sent[0],type:"acp.sessions.list_result",current_workspace:"/private"}))
+  assert.equal(a[0].current_workspace,"/private")
+  assert.equal(a[0].request_id,"same")
+  assert.equal(b[0].current_workspace,null)
+  assert.ok(relay.forward({...ask,type:"workspace.pick"},sender(2),"id",client,r=>b.push(r)))
+  await Promise.resolve()
+  relay.disconnect()
+  assert.ok(relay.receive({...sent[2],type:"workspace.pick_result",path:"/private",bound:true}))
+  assert.ok(!JSON.stringify(b).includes("/private"))
+  assert.equal(relay.forward(ask,{...sender(1),url:"https://example.org"},"id",client,()=>{}),false)
+  assert.ok(relay.forward({...ask,acp_window_id:77},sender(1),"id",client,r=>b.push(r)))
+  await Promise.resolve()
+  assert.equal(sent.length,3)
+  const side = createAcpWorkspaceRelay(async()=>-1)
+  const panel = {id:"id",url:"chrome-extension://id/sidepanel.html",frameId:0}
+  assert.ok(side.forward({...ask,acp_window_id:77},panel,"id",client,r=>a.push(r)))
+  assert.ok(side.forward({...ask,acp_window_id:77},{...panel,url:"chrome-extension://id/tabs/workspace.html"},"id",client,r=>b.push(r)))
+  await Promise.resolve()
+  assert.equal(sent.length,4)
+  assert.equal(sent[3].acp_window_id,77)
+  side.disconnect()
+})
 
 test("#732 management connection observations preserve chat, while the existing status action still clears disconnected work", async () => {
   const f = fixture(); f.render(); await f.deliver(0, true)

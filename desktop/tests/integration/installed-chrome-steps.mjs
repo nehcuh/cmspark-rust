@@ -47,8 +47,8 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
   const { send, findTarget, attach, read, click, buttons } = pipe
   const base = "chrome-extension://" + extensionId(extension) + "/"
   const entry = JSON.parse(readFileSync(resolve(extension,"manifest.json"),"utf8")).background.service_worker
-  const worker = await wait("production MV3", () => findTarget(base + entry), 15000)
-  assert.equal(worker.type, "service_worker")
+  // A returning Chrome profile can leave the extension worker asleep until
+  // the popup or panel sends its first message. Check the exact build then.
   const page = await wait("synthetic page", () => findTarget(origin + "/"))
   const web = await attach(page.targetId)
   await wait("local HTTPS certificate and page", () => read(web, 'document.body?.innerText.includes("LOOPBACK_VISIBLE_TEXT")'))
@@ -57,8 +57,11 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
   await click(popup, "打开侧边栏")
   const target = await wait("actual side panel", () => findTarget(base + "sidepanel.html"))
   const panel = await attach(target.targetId)
+  const worker = await wait("production MV3", () => findTarget(base + entry), 15000)
+  assert.equal(worker.type, "service_worker")
   const dom = script => read(panel, script)
-  const visible = selector => dom("!!" + element(selector) + "?.offsetWidth")
+  const visible = selector => dom("!!" + element(selector) + "?.offsetWidth" +
+    (selector === field ? " && !" + element(field) + "?.closest('details:not([open])')" : ""))
   const tap = selector => click(panel, selector, true)
   const menu = () => visible(control("menu"))
   const chip = () => dom(element(control("chip")) + '?.title || ""')
@@ -69,8 +72,25 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
   const chat = label => dom('document.querySelector(".cm-chat-content")?.innerText.includes(' + JSON.stringify(label) + ')')
   const openMenu = async () => { if (!await menu()) await use("chip") }
   const closeMenu = async () => { if (await menu()) await use("chip") }
-  if (phase !== "upgraded") await wait("visible pairing field", () => visible(field), 15000)
+  if (phase === "acp-qa" && !fixture)
+    await wait("pairing prompt or saved QA binding", async () => await visible(field) || await buttons(panel, "重新连接") ||
+      await visible('button.cm-chat-model[aria-label^="设置对话模型"]'), 30000)
+  else if (!["upgraded", "intermediate", "reopened"].includes(phase))
+    await wait("visible pairing field", () => visible(field), 15000)
   pass(phase + " popup opened the visible side panel in Chrome for Testing")
+  if (fixture?.kimi && phase === "upgraded") {
+    const { installedAcp } = await import("./installed-acp-manual.mjs")
+    await wait("automatically paired production panel", async () =>
+      !await visible(field) && await visible('button.cm-chat-model[aria-label^="设置对话模型"]'), 18000)
+    assert.equal(await dom("navigator.serviceWorker.getRegistration().then(r => r?.active?.scriptURL)"), base + entry)
+    pass("installed Kimi workspace resumed the original test pairing")
+    return installedAcp({ pipe, panel, dom, tap, field, input: commands(chrome, "fresh"),
+      show: () => send("Page.bringToFront", {}, web), desktop: fixture.desktop })
+  }
+  if (!fixture && process.argv[2] === "--installed" && process.argv.includes("--acp")) {
+    const { installedAcp } = await import("./installed-acp-manual.mjs")
+    return installedAcp({ pipe, panel, dom, tap, field, input: commands(chrome, phase) })
+  }
 
   async function paste() {
     // No clipboard API, clipboard event listener, secret argument or simulated
@@ -90,7 +110,9 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
     await tap("textarea")
     const retained = retry && await dom('document.activeElement.matches("textarea") && document.activeElement.value === ' + JSON.stringify(prompt))
     if (!retained) {
-      assert(await dom('document.activeElement.matches("textarea") && !document.activeElement.value'), "empty composer")
+      const editor = await dom('({focused:document.activeElement.matches("textarea"), empty:!document.querySelector("textarea")?.value, enabled:!document.querySelector("textarea")?.disabled})')
+      assert(editor.empty, "unexpected draft in the composer")
+      assert(editor.enabled && editor.focused, "composer did not receive focus")
       await send("Input.insertText", { text: prompt }, panel)
     } else pass("blocked prompt was retained in the composer")
     await delay(200)
@@ -276,9 +298,13 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
       guidance: await dom('["授权","标签标题","未开启","外发","已拒绝","请在桌面","未连接","当前页","不可用","未发送","重试","输入权"].filter(t=>document.body.innerText.includes(t))'),
     })],
   ])
-  if (fixture?.acp) {
+  if (fixture && ["legacy", "intermediate", "upgraded", "reopened"].includes(phase)) {
+    const { verifyUpgrade } = await import("./upgrade-panel.mjs")
+    return verifyUpgrade({ phase, fixture, panel, pipe, base, entry, outcomes, dom, visible,
+      field, tap, contains, compose, idle, chat, ask, paste, pass })
+  } else if (fixture?.acp) {
     const { acpSteps } = await import("./host-acp-ui.mjs")
-    for (const name of steps.keys()) if (!["paste", "ask"].includes(name)) steps.delete(name)
+    for (const name of steps.keys()) if (!fixture.steps.includes(name)) steps.delete(name)
     acpSteps({ steps, pipe, base, panel, page, dom, visible, tap, pass, compose, idle, chrome,
       chat, outcomes, origin, marker, fixture, chip, toolsOff })
   } else if (fixture?.live || fixture?.gateway) {
@@ -346,8 +372,8 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
     })
     steps.set("move", async () => {
       await focus()
-      await wait("old connection offline", () => visible(field))
       const details = 'details:has([data-testid="pairing-code-banner"])'
+      await wait("old connection offline", () => visible(details))
       if (!await dom(element(details) + "?.open")) await tap(details + " > summary")
       await pasteInto(field)
       await click(panel, "验证并切换")
@@ -451,7 +477,8 @@ async function testPanel({ chrome, extension, origin, outcomes, phase, marker },
   } else if (phase !== "fresh") {
     const allowed = phase === "legacy" ? ["paste","ask","continue","offline","rejoin"] : ["rejoin","retry","text-only"]
     steps.set("offline", async () => {
-      await wait("desktop stopped", () => visible(field), 20000)
+      await wait("desktop stopped", async () => await visible(field) || await buttons(panel, "重新连接") ||
+        await visible('details:has([data-testid="pairing-code-banner"])'), 20000)
       pass("original desktop disconnected")
     })
     steps.set("rejoin", async () => {
@@ -528,6 +555,13 @@ export async function runInstalled() {
 // GPUI test host with a private clipboard and workspace. Live requests require
 // --remote-browser or an explicit --local-steps / --local-handoff gateway.
 export async function runWindowFixture(executable) {
+  const upgrade = process.argv.indexOf("--upgrade-from")
+  if (process.env.CMSPARK_TEST_UPGRADE_KIMI === "1") {
+    const { checkInstalledAcp } = await import("./installed-acp-manual.mjs")
+    checkInstalledAcp()
+  } else if (upgrade >= 0 && (upgrade !== 4 || !process.argv[upgrade + 1] ||
+      !(process.argv.length === 6 || (process.argv.length === 7 && process.argv[6] === "--windows-focus"))))
+    throw new Error("Use host-chrome.mjs <test-host> --browser-window --upgrade-from <previous build> [--windows-focus]")
   const { withBrowserHost } = await import("./host-window-fixture.mjs")
   await freshChrome(async (context, fixture) => {
     const pipe = chromePipe(context.chrome)
@@ -536,5 +570,6 @@ export async function runWindowFixture(executable) {
     } finally {
       await pipe.send("Browser.close").catch(() => context.chrome.kill())
     }
-  }, undefined, (model, start, gateway) => withBrowserHost(executable, model, start, gateway))
+  }, upgrade >= 0 ? process.argv[upgrade + 1] : undefined,
+    (model, start, gateway) => withBrowserHost(executable, model, start, gateway))
 }

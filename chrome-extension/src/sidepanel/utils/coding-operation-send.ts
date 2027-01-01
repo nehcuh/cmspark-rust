@@ -19,7 +19,7 @@ export function clearCodingOperationFeedback(): void { for (const row of pending
 
 /** Consume a single actual reply only when its original local request can be identified. */
 export function takeCodingOperationReply(message: Record<string, unknown>, dispatch?: (action: AgentAction) => void): AgentAction | null {
-  if (message.type === "error" && message.family !== "acp") return null
+  if (message.type === "error" && (message.family !== "acp" || message.request_type === "acp.session.cancel")) return null
   if (typeof message.thread_id !== "string") return null
   const nativeId = typeof message.submission_id === "string" ? message.submission_id : undefined
   const ownerRows = [...pending.values()].filter(row => row.threadId === message.thread_id &&

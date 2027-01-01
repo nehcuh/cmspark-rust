@@ -38,13 +38,13 @@ export type PairingFailureReason =
   | "storage_read_error"
   | "storage_error"
 
-export const reconnectDesktop = "在桌面端点「重连扩展」（旧版叫「连接已配对扩展」），无需重新粘贴。"
-export const replaceExtension = "重装扩展后若仍连不上，请在桌面端「设置 → 浏览器扩展」点「更换扩展」。旧版没有此项时，请先更新桌面端以保留原配对。"
+export const reconnectDesktop = "请打开桌面端。连接已开启时会自动恢复，未开启时点「重连扩展」。无需重新粘贴。"
+export const replaceExtension = "重装扩展或换浏览器后，在桌面端点「配对新扩展」（旧版叫「更换扩展」）。旧版没有此项时，请先更新桌面端。"
 
 export function pairingFailureMessage(reason?: PairingFailureReason | string): string {
   switch (reason) {
     case "unreachable":
-      return "无法连接到桌面端本机端口。请启动桌面端，点「配对」或「重连扩展」后重试。" + replaceExtension
+      return "暂时未能连接。请打开桌面端，首次配对请点「配对并复制」，已配对请点「重连扩展」，无需重新粘贴。" + replaceExtension
     case "handshake_rejected":
       return "未通过验证，扩展保留了原配对信息。请从桌面端重新复制有效配对码。" + replaceExtension
     case "storage_read_error":
@@ -56,7 +56,7 @@ export function pairingFailureMessage(reason?: PairingFailureReason | string): s
     case "invalid_code":
       return "配对码不完整，请从本机桌面端重新复制。"
     default:
-      return "配对未更改。请在桌面端点「配对」或「复制配对码」，再粘贴最新配对码。"
+      return "配对未更改。请从桌面端「设置 → 浏览器扩展」重新复制配对码，再粘贴一次。"
   }
 }
 

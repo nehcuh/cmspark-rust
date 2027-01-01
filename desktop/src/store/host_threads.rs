@@ -145,6 +145,8 @@ fn title(alias: &Value) -> Result<String> {
 }
 
 #[cfg(feature = "native-runtime")]
+mod branch;
+#[cfg(feature = "native-runtime")]
 pub(crate) mod manage;
 #[cfg(feature = "native-runtime")]
 mod protocol;

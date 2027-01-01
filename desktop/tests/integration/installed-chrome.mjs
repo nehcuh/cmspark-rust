@@ -9,6 +9,7 @@ import { cpSync, readFileSync, renameSync, existsSync, mkdtempSync, realpathSync
 import http from "node:http"
 import https from "node:https"
 import { tmpdir } from "node:os"
+import { upgradeReply } from "./upgrade-panel.mjs"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { localSearch, containsDailyDraft } from "./browser-foreground.mjs"
@@ -100,6 +101,7 @@ function reply(request, origin) {
   const { messages } = request
   const last = messages.findLastIndex(m => m.role === "user")
   const prompt = last < 0 ? "" : text(messages[last])
+  if (process.argv[2] !== "--installed" && process.argv.includes("--upgrade-from")) return upgradeReply(prompt)
   if (windowTest) {
     if (containsDailyDraft(request)) throw Error("unexpected daily search disclosure")
     const result = windowTest.reply(request, prompt, last)
@@ -347,30 +349,60 @@ export async function freshChrome(driver, previous, fixture) {
     fileURLToPath(new URL("../../../chrome-extension/build/chrome-mv3-prod", import.meta.url)))
   if (!existsSync(join(production, "manifest.json"))) throw new Error("Build the production extension first")
   const root = realpathSync(tmpdir())
-  const profile = mkdtempSync(join(root, "cm-installed-"))
-  let services
+  const reuse = driver && !previous && !fixture && process.argv[2] === "--installed" &&
+    process.argv.includes("--acp") && process.env.CMSPARK_TEST_INSTALLED_ACP_PROFILE !== undefined
+  const qa = reuse ? (await import("./installed-acp-profile.mjs")).acquireAcpProfile(production) : null
+  const profile = qa?.profile ?? mkdtempSync(join(root, "cm-installed-"))
+  let services, qaBrowser
   try {
     services = await fixtures(fixture ? 0 : driver ? 19733 : modelPort)
-    if (fixture) return await fixture(services.model, host => launch(production, "fresh", host),services.gateway)
-    if (!previous) return await launch(production, "fresh")
-    // Preserve path (unpacked ID) and storage across an actual browser restart.
-    const old = realpathSync(previous)
-    const manifest = JSON.parse(readFileSync(join(old, "manifest.json"), "utf8"))
-    if (manifest.name !== "CMspark Browser Agent" || !["2.6.0", "3.0.0"].includes(manifest.version))
-      throw new Error("Expected the unpacked CMspark 2.6.0 or 3.0.0 release")
-    const extension = join(profile, "extension-under-test")
-    cpSync(old, extension, { recursive: true })
-    await launch(extension, "legacy")
-    if (process.exitCode) return
-    renameSync(extension, join(profile, "prior-build"))
-    cpSync(production, extension, { recursive: true })
-    await launch(extension, "upgraded")
+    if (fixture) return await fixture(services.model, run, services.gateway)
+    if (qa) return await launch(qa.extension, "acp-qa")
+    await run()
+
+    async function run(host) {
+      if (!previous) return launch(production, "fresh", host)
+      // Preserve path (unpacked ID) and storage across an actual browser restart.
+      const old = realpathSync(previous)
+      const manifest = JSON.parse(readFileSync(join(old, "manifest.json"), "utf8"))
+      const supported = ["2.6.0", "3.0.0"].includes(manifest.version) ||
+        (manifest.version_name === "3.0.0" && /^3\.0\.0\.[1-9]\d{0,4}$/.test(manifest.version) &&
+          Number(manifest.version.split(".")[3]) <= 65535)
+      if (manifest.name !== "CMspark Browser Agent" || !supported)
+        throw new Error("Expected the unpacked CMspark 2.6.0 or 3.0.0 release")
+      const extension = join(profile, "extension-under-test")
+      cpSync(old, extension, { recursive: true })
+      await launch(extension, "legacy", host)
+      if (process.exitCode) return
+      if (host?.desktop) {
+        await host.desktop.replace()
+        await host.desktop.start()
+      }
+      if (host?.desktop && process.env.CMSPARK_TEST_INTERMEDIATE_EXTENSION) {
+        const intermediate = realpathSync(process.env.CMSPARK_TEST_INTERMEDIATE_EXTENSION)
+        const mid = JSON.parse(readFileSync(join(intermediate, "manifest.json"), "utf8"))
+        const next = JSON.parse(readFileSync(join(production, "manifest.json"), "utf8"))
+        if (mid.name !== manifest.name || mid.version_name !== next.version_name ||
+            mid.version === next.version || mid.background.service_worker === next.background.service_worker)
+          throw Error("Expected two distinct builds of the same extension product version")
+        cpSync(intermediate, extension, { recursive: true })
+        await launch(extension, "intermediate", host)
+        if (process.exitCode) return
+      } else renameSync(extension, join(profile, "prior-build"))
+      cpSync(production, extension, { recursive: true })
+      await launch(extension, "upgraded", host)
+      if (host?.desktop && !host.kimi && !process.exitCode) await launch(extension, "reopened", host)
+    }
   } finally {
     services?.close()
-    const path = realpathSync(profile)
-    if (dirname(path) !== root || !basename(path).startsWith("cm-installed-") || path !== profile)
-      throw new Error("Refusing to remove an unexpected profile path")
-    rmSync(path, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 })
+    if (qa) {
+      if (!qaBrowser?.pid || qaBrowser.exitCode !== null || qaBrowser.signalCode) qa.release()
+    } else {
+      const path = realpathSync(profile)
+      if (dirname(path) !== root || !basename(path).startsWith("cm-installed-") || path !== profile)
+        throw new Error("Refusing to remove an unexpected profile path")
+      rmSync(path, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 })
+    }
   }
 
   async function launch(extension, phase, host) {
@@ -392,8 +424,10 @@ export async function freshChrome(driver, previous, fixture) {
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
       "--ignore-certificate-errors-spki-list=" + pin, origin + "/",
     ], { env, stdio: driver ? ["ignore", "ignore", "ignore", "pipe", "pipe"] : "ignore" })
+    if (qa) qaBrowser = chrome
     await once(chrome, "spawn")
-    if (services.gateway) console.log("READY isolated local test host and explicit loopback gateway")
+    if (qa) console.log("READY isolated ACP QA browser")
+    else if (services.gateway) console.log("READY isolated local test host and explicit loopback gateway")
     else if (manual) console.log("READY manual browser", "page=" + origin + "/", "chrome_pid=" + chrome.pid)
     else if (live) console.log("READY native remote test, no local model listener")
     else console.log("READY", "model=http://" + loopback + ":" + model + "/v1", "name=" + modelName,

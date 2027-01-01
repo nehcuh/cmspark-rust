@@ -264,6 +264,7 @@ pub struct Runtime {
     pub file_status: String,
     pub plan_status: String,
     pub tool_status: String,
+    pub(crate) acp: Option<crate::acp::Activity>,
     pub tool_output: Option<String>,
     pub tool_output_job: Option<u64>,
 }
@@ -309,7 +310,7 @@ impl Runtime {
         &mut self,
         db: &Store,
         tx: &async_channel::Sender<Event>,
-        request: Request,
+        mut request: Request,
     ) -> Result<()> {
         let (kind, parent, ext) = request.spec()?;
         let uses_model = match &request {
@@ -480,6 +481,7 @@ impl Runtime {
             self.tool_output = None;
             self.tool_output_job = None;
             self.tool_status.clear();
+            self.acp = None;
         }
         if kind == Kind::Folder {
             self.file_status.clear();
@@ -508,6 +510,13 @@ impl Runtime {
             (browser, page)
         };
         let stop = Arc::new(AtomicBool::new(false));
+        if let Request::Execute(invocation) = &mut request
+            && let Some((origin, root)) = crate::execution::profile::agent_origin(invocation)
+        {
+            let activity = crate::acp::Activity::new(id, origin, root, stop.clone());
+            invocation.observe_acp(activity.clone());
+            self.acp = Some(activity);
+        }
         let signal = stop.clone();
         let tx = tx.clone();
         let retiring = self.retiring.clone();
@@ -714,6 +723,9 @@ impl Runtime {
                 self.release_browser();
                 self.web_status = "临时浏览器已关闭，请重新打开".into();
             }
+            if let Some(activity) = self.acp.as_ref().filter(|a| a.job == id) {
+                activity.finish("failed");
+            }
             db.finish_job(id, "error", detail)?;
             return Err(detail.into());
         };
@@ -871,6 +883,13 @@ impl Runtime {
             Ok(Output::Review(_)) => Err("会议任务不匹配。".to_owned()),
             other => other,
         };
+        let activity = self.acp.as_ref().filter(|a| a.job == id);
+        let result = match result {
+            Ok(_) if activity.is_some_and(|a| a.denied()) => {
+                Err("本轮有操作未获授权，请核对执行情况。".to_owned())
+            }
+            other => other,
+        };
         let (state, detail) = match &result {
             _ if cancelled && run.kind.service() == Service::Tools => {
                 ("stopped", "已停止。程序或服务可能已产生外部更改，请核对。")
@@ -934,6 +953,21 @@ impl Runtime {
             if let Err(e) = db.publish_plan(id, plan) {
                 db.finish_job(id, "error", "计划未保存")?;
                 return Err(e);
+            }
+        } else if let Some(activity) = activity {
+            // Don't publish completion until the journal has actually settled.
+            let saved = db.finish_job(id, state, detail);
+            activity.finish(if cancelled {
+                "stopped"
+            } else if activity.denied() {
+                "denied"
+            } else if state == "done" && matches!(saved, Ok(true)) {
+                "completed"
+            } else {
+                "failed"
+            });
+            if !saved? {
+                return Err("任务记录已变化，请核对文件".into());
             }
         } else if !db.finish_job(id, state, detail)? {
             return Err("任务记录已变化，请核对文件".into());

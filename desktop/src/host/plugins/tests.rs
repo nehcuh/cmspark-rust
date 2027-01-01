@@ -5,6 +5,8 @@ use crate::host::wire::fixture::read;
 use crate::{Page, execution::profile, store::private_test_dir, tests::fixture};
 use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
 use serde_json::json;
+#[cfg(unix)]
+use uuid::Uuid;
 
 #[gpui_kit::test]
 fn desktop_controls_require_fresh_single_click_and_live_peer(cx: &mut TestAppContext) {
@@ -17,8 +19,8 @@ fn desktop_controls_require_fresh_single_click_and_live_peer(cx: &mut TestAppCon
             app.update(cx, |s, cx| {
                 s.host.server = Some(server);
                 s.host.peers.insert(peer);
-                s.page(Page::Resources, w, cx);
-                s.studio.tools.show = true;
+                s.page(Page::Chat, w, cx);
+                s.studio.tools.show = false;
                 cx.notify();
             });
         })
@@ -32,8 +34,16 @@ fn desktop_controls_require_fresh_single_click_and_live_peer(cx: &mut TestAppCon
                 app.update(cx,|s,cx|{
                     assert!(s.handle_plugin(peer,&request,w,cx).unwrap().is_none());
                     assert!(s.handle_plugin(peer,&request,w,cx).is_err());
+                    assert_eq!(s.live_status_counts(), (1, 0));
                 });
                 w.render_frame(cx);
+                if action == "reject" {
+                    assert!(w.try_find("plugin-approve").is_none());
+                    w.click(if small { "header-live-status" } else { "sidebar-live-status" }, cx);
+                    w.render_frame(cx);
+                    assert!(app.read(cx).page == Page::Resources);
+                    assert_eq!(app.read(cx).live_status_counts(), (1, 0));
+                }
                 assert_eq!(w.find("plugin-approve").disabled(),Some(true));
                 let approve=w.find("plugin-approve").bounds();
                 let reject=w.find("plugin-reject").bounds();
@@ -57,6 +67,7 @@ fn desktop_controls_require_fresh_single_click_and_live_peer(cx: &mut TestAppCon
                 }
                 let s=app.read(cx);
                 assert!(s.host.plugins.pending.is_none());
+                assert_eq!(s.live_status_counts().0, 0);
                 let rows=profile::list(s.local.as_ref().unwrap()).unwrap();
                 if matches!(action,"approve"|"disconnect"){
                     assert_eq!(rows.len(),1);
@@ -173,7 +184,7 @@ read -r request || exit 0
     {
         cx.update_window(win,|_,w,cx|{
             app.update(cx,|s,cx|{
-                let pick=json!({"type":"workspace.pick","thread_id":"thread","initial_path":"/never-used"});
+                let pick=json!({"type":"workspace.pick","thread_id":"thread","initial_path":"/never-used","acp_window_id":81});
                 assert!(s.handle_plugin(peer,&pick,w,cx).unwrap().is_none());
             });
         }).unwrap();
@@ -233,7 +244,7 @@ read -r request || exit 0
     }
     let offered = read(&mut socket);
     assert_eq!(offered["state"], "offered");
-    let next = json!({"type":"acp.session.prompt","session_id":offered["session_id"],"thread_id":"thread","text":"Second private turn"});
+    let next = json!({"type":"acp.session.prompt","session_id":offered["session_id"],"thread_id":"thread","submission_id":Uuid::new_v4().to_string(),"text":"Second private turn"});
     for turn in 1..=if keep { 2 } else { 1 } {
         if turn == 2 {
             cx.update_window(win, |_, w, cx| {
@@ -244,10 +255,14 @@ read -r request || exit 0
                         bad[field] = json!("other");
                         assert!(s.handle_plugin(peer, &bad, w, cx).is_err());
                     }
+                    s.page(Page::Chat, w, cx);
                     assert!(s.handle_plugin(peer, &next, w, cx).unwrap().is_none());
                     assert!(s.handle_plugin(peer, &next, w, cx).is_err());
                     assert!(s.studio.runtime.running().is_empty());
+                    assert_eq!(s.live_status_counts(), (1, 0));
                 });
+                w.render_frame(cx);
+                w.click("sidebar-live-status", cx);
                 w.render_frame(cx);
                 assert_eq!(w.find("plugin-approve").disabled(), Some(true));
             })
@@ -291,10 +306,38 @@ read -r request || exit 0
             std::thread::sleep(Duration::from_millis(5));
         }
         cx.update(|cx| {
+            let state = app.read(cx);
+            let expected = if turn == 1 { output } else { "DESKTOP_ONLY_2" };
+            assert_eq!(state.studio.runtime.tool_output.as_deref(), Some(expected));
+            let db = state.local.as_ref().unwrap();
+            let thread = db.host_id("thread", false).unwrap();
+            let history = db.acp_history(thread, None, None).unwrap();
+            assert_eq!(history.len(), turn);
+            let last = history.last().unwrap();
+            assert_eq!(last.status, "已完成");
+            assert_eq!(last.response.as_deref(), Some(expected));
             assert_eq!(
-                app.read(cx).studio.runtime.tool_output.as_deref(),
-                Some(if turn == 1 { output } else { "DESKTOP_ONLY_2" })
-            )
+                last.goal,
+                if turn == 1 {
+                    "Review this"
+                } else {
+                    "Second private turn"
+                }
+            );
+            assert_eq!(
+                last.intent,
+                if draft {
+                    "起草修改"
+                } else {
+                    "请求仅审查"
+                }
+            );
+            assert_eq!(last.session.is_some(), keep);
+            assert_eq!(last.session, history[0].session);
+            if let Some(group) = last.session {
+                assert_ne!(offered["session_id"], group.to_string());
+            }
+            assert_eq!(db.host_history(thread).unwrap()["messages"], json!([]));
         });
         for (i, state) in [
             "running",
@@ -421,6 +464,19 @@ read -r request || exit 0
             );
             assert_eq!(row["created_at"].as_str().unwrap().len(), 24);
             assert!(s.agent_receipts(peer + 1, "thread").is_empty());
+            assert!(reply.get("current_workspace").is_none());
+            assert!(s.panel_directory(peer + 1, "thread").is_none());
+            let mut refresh = request.clone();
+            refresh["include_current_workspace"] = json!(true);
+            for wrong_window in [json!(null), json!(82), json!(0), json!("81")] {
+                refresh["acp_window_id"] = wrong_window;
+                let other = s.handle_plugin(peer, &refresh, w, cx).unwrap().unwrap();
+                assert!(other["current_workspace"].is_null());
+                assert!(other.get("current_turn").is_none());
+            }
+            refresh["acp_window_id"] = json!(81);
+            let fresh = s.handle_plugin(peer, &refresh, w, cx).unwrap().unwrap();
+            assert_eq!(fresh["current_workspace"], json!(root));
             for forbidden in [
                 "Review this",
                 "Second private turn",
@@ -435,8 +491,15 @@ read -r request || exit 0
     if keep {
         cx.update_window(win,|_,w,cx|{
             app.update(cx,|s,cx|{
-                let cancel=json!({"type":"acp.session.cancel","session_id":offered["session_id"],"thread_id":"thread"});
-                assert_eq!(s.handle_plugin(peer,&cancel,w,cx).unwrap().unwrap()["type"],"acp.session.cancel.ack");
+                let mut cancel=json!({"type":"acp.session.cancel","session_id":offered["session_id"],"thread_id":"thread"});
+                assert!(s.handle_plugin(peer,&cancel,w,cx).is_err());
+                cancel["submission_id"] = json!(Uuid::new_v4().to_string());
+                assert!(s.handle_plugin(peer,&cancel,w,cx).is_err());
+                assert!(s.held_agent().is_some());
+                cancel["submission_id"] = next["submission_id"].clone();
+                let reply=s.handle_plugin(peer,&cancel,w,cx).unwrap().unwrap();
+                assert_eq!(reply["type"],"acp.session.cancel.ack");
+                assert_eq!(reply["submission_id"],next["submission_id"]);
                 assert!(s.handle_plugin(peer,&next,w,cx).is_err());
                 assert!(s.held_agent().is_none());
             });

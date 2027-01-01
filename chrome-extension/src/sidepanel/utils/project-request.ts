@@ -1,4 +1,5 @@
 import type { Thread } from "../types"
+import { isDesktopBroadcast } from "../../shared/desktop-broadcast"
 export interface Project { id: string; name: string; created_at: string; updated_at: string; archived_at: string | null }
 export interface ProjectState { revision: number; projects: Project[] }
 export interface ProjectChanged { type: "project.changed"; revision: number; operation_id: string; project?: Project; thread?: Thread; project_id?: string | null; thread_id?: string; unchanged?: boolean }
@@ -49,6 +50,17 @@ export function requestProject(type: string, data: Record<string, any>, signal: 
 
 export class ThreadCreateNotSentError extends Error {}
 
+// The first ACP thread is selected atomically with its unbound draft.
+// While that receipt is pending, generic first-thread auto-selection must
+// not move the user to an unrelated thread or unmount the creation panel.
+const codingRequests = new Set<string>()
+export function creatingCodingThread() { return codingRequests.size > 0 }
+export async function requestCodingThread(id:string,signal:AbortSignal,onCreated:(thread:Thread)=>void) {
+  codingRequests.add(id)
+  try { return await requestProjectThread(signal,onCreated,{id,alias:"编程接力"}) }
+  finally { codingRequests.delete(id) }
+}
+
 /** Existing thread.create, then a separate explicit project.set; no fake cross-store transaction. */
 export function requestProjectThread(signal: AbortSignal, onCreated?: (thread: Thread) => void,
   { alias = "新项目对话", id = crypto.randomUUID() }: { alias?: string; id?: string } = {},
@@ -61,7 +73,13 @@ export function requestProjectThread(signal: AbortSignal, onCreated?: (thread: T
       error ? reject(error) : resolve(value!)
     }
     const cancel = () => finish(new Error("创建对话结果请刷新核实。"))
-    const receive = (message: any) => { if (message?.id !== id) return; if (message.type === "thread.created" && message.thread?.id === id) { onCreated?.(message.thread); finish(undefined, message.thread) } else if (message.type === "error") finish(new Error("新对话尚未确认创建，请刷新核实。")) }
+    const receive = (message:any,sender?:chrome.runtime.MessageSender) => {
+      if (message?.id !== id || (sender && !isDesktopBroadcast(sender))) return
+      if (message.type === "thread.created" && message.thread?.id === id) {
+        onCreated?.(message.thread)
+        finish(undefined, message.thread)
+      } else if (message.type === "error") finish(new Error("新对话尚未确认创建，请刷新核实。"))
+    }
     if (signal.aborted) { cancel(); return }
     chrome.runtime.onMessage.addListener(receive); signal.addEventListener("abort", cancel, { once: true })
     timer = setTimeout(() => finish(new Error("创建对话结果请刷新核实。")), 15_000)

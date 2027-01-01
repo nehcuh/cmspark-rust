@@ -1,11 +1,18 @@
 use super::*;
 use std::collections::VecDeque;
+mod activity;
+mod resume;
+mod settings;
 #[derive(Default)]
 struct Mock {
     sent: Vec<Value>,
     incoming: VecDeque<Value>,
+    prompt_starts: Vec<usize>,
 }
 impl Transport for Mock {
+    fn acp_prompt_start(&mut self) {
+        self.prompt_starts.push(self.sent.len());
+    }
     fn send(&mut self, frame: &Value) -> Result<()> {
         self.sent.push(frame.clone());
         Ok(())
@@ -36,6 +43,52 @@ fn call() -> Operation {
 }
 fn tool() -> Value {
     json!({"name":"review","inputSchema":{"type":"object","required":["number"],"properties":{"number":{"type":"integer"}},"additionalProperties":false}})
+}
+
+#[test]
+fn acp_recovery_requires_an_exact_rpc_code_and_phase_without_exposing_error_details() {
+    for (at, code, expected) in [
+        (1, -32601, ACP_METHOD),
+        (2, -32601, ACP_METHOD),
+        (3, -32601, ACP_METHOD),
+        (1, -32000, RPC_ERROR),
+        (2, -32000, ACP_AUTH),
+        (3, -32000, ACP_AUTH),
+        (3, -32603, RPC_ERROR),
+    ] {
+        let mut m = Mock::default();
+        if at > 1 {
+            m.add(1, json!({"protocolVersion":1}));
+        }
+        if at > 2 {
+            m.add(2, json!({"sessionId":"test"}));
+        }
+        m.incoming.push_back(json!({
+            "jsonrpc":"2.0", "id":at,
+            "error":{"code":code,"message":"Authentication required: private", "data":"private"}
+        }));
+        let op = Operation::AcpPrompt {
+            cwd: "/test".into(),
+            prompt: "review".into(),
+        };
+        assert_eq!(run(op, &mut m).unwrap_err(), expected);
+        assert_eq!(m.sent.len(), at);
+    }
+
+    let mut m = Mock::default();
+    m.add(1, json!({"protocolVersion":2}));
+    let op = Operation::AcpPrompt {
+        cwd: "/test".into(),
+        prompt: "review".into(),
+    };
+    assert_eq!(run(op, &mut m).unwrap_err(), ACP_VERSION);
+    assert_eq!(m.sent.len(), 1);
+
+    let mut m = Mock::default();
+    m.incoming.push_back(json!({
+        "jsonrpc":"2.0", "id":1, "error":{"code":-32601,"message":"private"}
+    }));
+    assert_eq!(run(call(), &mut m).unwrap_err(), RPC_ERROR);
 }
 #[test]
 fn list_paginates_and_only_sends_one_approved_call() {
@@ -133,10 +186,6 @@ fn acp_declines_write_and_access_ignores_thoughts_and_binds_updates() {
         let mut m = Mock::default();
         m.add(1, json!({"protocolVersion":1}));
         m.add(2, json!({"sessionId":"correct"}));
-        for method in ["fs/write_text_file", "session/request_permission"] {
-            m.incoming
-                .push_back(json!({"jsonrpc":"2.0","id":method,"method":method,"params":{}}))
-        }
         for (kind, text) in [
             ("agent_thought_chunk", "hidden"),
             ("agent_message_chunk", "first"),
@@ -157,8 +206,31 @@ fn acp_declines_write_and_access_ignores_thoughts_and_binds_updates() {
         } else {
             assert!(result.is_err())
         }
-        assert_eq!(m.sent[3]["error"]["code"], -32601);
-        assert_eq!(m.sent[4]["result"]["outcome"]["outcome"], "cancelled")
+    }
+    for method in ["fs/write_text_file", "session/request_permission"] {
+        let mut m = Mock::default();
+        m.add(1, json!({"protocolVersion":1}));
+        m.add(2, json!({"sessionId":"correct"}));
+        m.incoming
+            .push_back(json!({"jsonrpc":"2.0","id":method,"method":method,"params":{}}));
+        m.incoming.push_back(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"correct",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"claimed success"}}}}));
+        m.add(3, json!({"stopReason":"end_turn"}));
+        assert!(
+            run(
+                Operation::AcpPrompt {
+                    cwd: "/project".into(),
+                    prompt: "review".into()
+                },
+                &mut m
+            )
+            .is_err()
+        );
+        if method.starts_with("fs/") {
+            assert_eq!(m.sent[3]["error"]["code"], -32601);
+        } else {
+            assert_eq!(m.sent[3]["result"]["outcome"]["outcome"], "cancelled");
+        }
     }
 }
 

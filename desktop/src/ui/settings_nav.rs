@@ -46,7 +46,7 @@ impl Workspace {
             self.notice = if self.studio.migration.busy() {
                 "请等待导入完成后再管理工具。"
             } else {
-                "请先结束当前工具任务或取消待处理的确认。可在工作资源中查看。"
+                "请先在「能力 → 程序与工具」结束当前任务或取消待处理的确认。"
             }
             .into();
             cx.notify();

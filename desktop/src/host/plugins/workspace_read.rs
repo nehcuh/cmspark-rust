@@ -94,7 +94,7 @@ impl Workspace {
         }
         let Stage::Running(_, rx) = &q.stage else {
             if !p.ready && p.received.elapsed() >= WAIT {
-                self.notice = "请在「工作资源 → 程序与工具」核对本次工作区读取。".into();
+                self.notice = "点击「待审批」核对本次工作区读取。".into();
             }
             return;
         };

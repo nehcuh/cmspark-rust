@@ -295,7 +295,7 @@ impl Workspace {
                 preview,
             })),
         });
-        self.notice = "Chrome 请求审批，请在「工作资源 → 程序与工具」中核对。".into();
+        self.notice = "Chrome 请求审批，点击「待审批」核对本次请求。".into();
         cx.notify();
         Ok(None)
     }

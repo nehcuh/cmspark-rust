@@ -6,9 +6,11 @@ export function codingControlAction(message: Record<string, unknown>): AgentActi
       typeof message.thread_id !== "string" || !message.thread_id) return null
   if (message.type === "acp.session.cancel.ack") return {
     type: "ACP_CANCEL_RECEIPT", sessionId: message.session_id, threadId: message.thread_id,
+    ...(typeof message.submission_id === "string" ? {submissionId:message.submission_id} : {}),
   }
   if (message.type === "error" && message.family === "acp" && message.request_type === "acp.session.cancel") return {
     type: "ACP_CONTROL_ERROR", sessionId: message.session_id, threadId: message.thread_id,
+    ...(typeof message.submission_id === "string" ? {submissionId:message.submission_id} : {}),
     error: typeof message.error === "string" && message.error ? message.error : "编程助手错误",
   }
   if (message.type === "error" && message.family === "acp" &&

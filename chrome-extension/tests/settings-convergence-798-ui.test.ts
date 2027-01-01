@@ -455,6 +455,7 @@ test("CodingHandoffSettingsSection isolates unrelated errors, handles timeout un
   const native = { nativeReview: true, acpEnabled: true, acpAgents: [
     { id:"review", display_name:"Review", command:"", enabled:true, source:"config" },
   ] }
+  assert.match(textOf(render({...native,acpAgents:[]})), /设置 → ACP 智能体.*允许扩展查看名称.*保存连接/)
   sent.length = 0
   tree = render(native)
   assert.match(textOf(tree), /桌面已分享的编程助手/)
@@ -462,6 +463,7 @@ test("CodingHandoffSettingsSection isolates unrelated errors, handles timeout un
   flatten(tree).find(n => n.type === "input").props.onChange()
   assert.equal(sent[0].type, "acp.toggle_enabled")
   assert.equal(sent[0].enabled, false)
+  assert.match(textOf(findStatus(render(native))), /待审批.*本次更改/)
   emit({ type:"acp.list", enabled:false, agents:[] })
   assert.equal(listeners.size, 1)
   emit({ type:"acp.list", id:sent[0].id, enabled:false, agents:native.acpAgents })

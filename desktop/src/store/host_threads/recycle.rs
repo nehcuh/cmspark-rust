@@ -9,6 +9,7 @@ pub(crate) struct Recycled {
     pub title: String,
     pub stamp: i64,
     pub messages: usize,
+    pub acp_turns: usize,
     pub workers: usize,
     pub draft: bool,
 }
@@ -24,7 +25,8 @@ impl Store {
                 EXISTS(SELECT 1 FROM drafts WHERE thread=t.id AND body<>''
                     UNION ALL SELECT 1 FROM mini_draft WHERE thread=h.public_id
                     UNION ALL SELECT 1 FROM mini_shelf WHERE thread=h.public_id
-                    UNION ALL SELECT 1 FROM editor_reminders WHERE row_id=t.id)
+                    UNION ALL SELECT 1 FROM editor_reminders WHERE row_id=t.id),
+                (SELECT COUNT(*) FROM acp_history WHERE thread=t.id)
              FROM host_threads h JOIN threads t ON t.id=h.thread
              WHERE h.trashed IS NOT NULL AND t.archived=0 AND (?1 IS NULL OR t.id=?1)
                 AND NOT EXISTS(SELECT 1 FROM native_workers WHERE child=t.id)
@@ -40,6 +42,7 @@ impl Store {
                 messages: r.get(4)?,
                 workers: r.get(5)?,
                 draft: r.get(6)?,
+                acp_turns: r.get(7)?,
             })
         })
         .map_err(db_error)?

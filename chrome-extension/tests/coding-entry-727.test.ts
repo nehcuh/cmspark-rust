@@ -12,6 +12,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { agentReducer, initialState, selectCodingSession, codingSessionBelongsToThread } from "../src/sidepanel/store/agentStore"
 import * as embedEntry from "../src/sidepanel/coding-handoff/embed-entry"
 import * as drafts from "../src/sidepanel/coding-handoff/drafts"
+import * as nativeTurn from "../src/sidepanel/coding-handoff/native-turn"
 import { resolveFocusBandSlot, FOCUS_BAND_MAX_PX, FOCUS_BAND_PRIMARY_MAX_PX, FOCUS_BAND_SECONDARY_MAX_PX } from "../src/sidepanel/components/focus-band-priority"
 const root = path.resolve(__dirname, "../../src/sidepanel")
 function source(file: string) { return ts.createSourceFile(file, fs.readFileSync(path.join(root, file), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX) }
@@ -88,6 +89,7 @@ test("#722 actual Chip SSR preserves its already-shipped pending-start status an
     if (id === "../coding-handoff/copy") return { codingHandoffCopy: copy }
     if (id === "../coding-handoff/embed-entry") return embedEntry
     if (id === "../coding-handoff/drafts") return drafts
+    if (id === "../coding-handoff/native-turn") return nativeTurn
     if (id === "../store/agentStore") return store
     if (id === "../hooks/useCodingStop") return { useCodingStop: () => ({ stop() {}, pending: false }) }
     if (id === "../utils/coding-operation-send") return { sendCodingOperation: () => { throw Error("NO_ACTION_FROM_RENDER") } }

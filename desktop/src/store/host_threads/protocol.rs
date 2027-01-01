@@ -239,8 +239,11 @@ impl Store {
                 .db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM host_files f JOIN host_messages m ON f.line=m.line
-                WHERE m.thread=? AND (m.submission IS NOT NULL OR length(f.digest)<>70
-                   OR substr(f.digest,1,6)<>'quick:' OR substr(f.digest,7) GLOB '*[^a-f0-9]*'))",
+                JOIN host_threads h ON h.thread=m.thread
+                WHERE m.thread=? AND (m.submission IS NOT NULL OR
+                   (NOT (f.digest='branch:text-only' AND COALESCE(h.fork_origin,'') LIKE 'desktop/%')
+                   AND (length(f.digest)<>70 OR substr(f.digest,1,6)<>'quick:'
+                        OR substr(f.digest,7) GLOB '*[^a-f0-9]*'))))",
                     [id],
                     |r| r.get::<_, bool>(0),
                 )
@@ -995,6 +998,7 @@ impl Store {
                 || tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM lines WHERE thread=?1
+                        UNION ALL SELECT 1 FROM acp_history WHERE thread=?1
                         UNION ALL SELECT 1 FROM drafts WHERE thread=?1 AND body<>''
                         UNION ALL SELECT 1 FROM mini_draft WHERE thread=?2
                         UNION ALL SELECT 1 FROM mini_shelf WHERE thread=?2
@@ -1085,66 +1089,11 @@ impl Store {
                 params![op, origin, source,id],
             )
             .map_err(db_error)?;
-            let expected_lines: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM lines WHERE thread=? AND id<=? AND id NOT IN (SELECT value FROM json_each(?))",
-                    params![source, last, excluded],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?;
-            let copied_lines = tx
-                .execute(
-                    "INSERT INTO lines(thread,user,body,state) SELECT ?,user,body,state FROM lines WHERE thread=? AND id<=? AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY id",
-                    params![id, source, last, excluded],
-                )
-                .map_err(db_error)?;
-            let actual_lines: i64 = tx
-                .query_row("SELECT COUNT(*) FROM lines WHERE thread=?", [id], |r| {
-                    r.get(0)
-                })
-                .map_err(db_error)?;
-            if expected_lines <= 0
-                || copied_lines as i64 != expected_lines
-                || actual_lines != expected_lines
-            {
-                return Err("复制对话历史行数校验失败，已回滚。".into());
-            }
+            branch::copy_history(&tx, source, id, last, &excluded, false)?;
             tx.execute("INSERT INTO active_packs(thread,pack,snapshot) SELECT ?,pack,snapshot FROM active_packs WHERE thread=?",
                 params![id,source]).map_err(db_error)?;
             if last <= self.fleet_line_floor(source)? {
                 self.clear_fleet_inputs(id)?;
-            }
-            tx.execute("INSERT OR IGNORE INTO thread_title_taints(thread,mask) SELECT ?,mask FROM thread_title_taints WHERE thread=?",
-                params![id,source]).map_err(db_error)?;
-            // A fork copies replay restrictions (including durable uncertainty
-            // markers and unresolved dispatched side effects), never an
-            // authorization. Map rows after excluding local review notices (P0-07).
-            for copy in [
-                "INSERT INTO host_files(line,digest) SELECT copy.id,f.digest FROM old JOIN host_files f ON f.line=old.id JOIN copy USING(n)",
-                "INSERT INTO desktop_web_turns(line) SELECT copy.id FROM old JOIN desktop_web_turns w ON w.line=old.id JOIN copy USING(n)",
-                "INSERT INTO desktop_task_window_turns(line) SELECT copy.id FROM old JOIN desktop_task_window_turns w ON w.line=old.id JOIN copy USING(n)",
-                "INSERT INTO desktop_app_turns(line) SELECT copy.id FROM old JOIN desktop_app_turns a ON a.line=old.id JOIN copy USING(n)",
-                "INSERT INTO public_query_turns(line) SELECT copy.id FROM old JOIN public_query_turns q ON q.line=old.id JOIN copy USING(n)",
-                "INSERT INTO line_taints(line,mask) SELECT copy.id,COALESCE(t.mask,4) FROM old LEFT JOIN line_taints t ON t.line=old.id JOIN copy USING(n)",
-                "INSERT OR IGNORE INTO uncertain_lines(line,created) SELECT copy.id,u.created FROM old JOIN uncertain_lines u ON u.line=old.id JOIN copy USING(n)",
-                "INSERT OR IGNORE INTO uncertain_lines(line,created) SELECT copy.id,u.created FROM old JOIN operation_uncertain u ON u.line=old.id JOIN copy USING(n)",
-                "INSERT OR IGNORE INTO uncertain_lines(line,created) SELECT copy.id,cast(unixepoch('subsec')*1000 AS INTEGER) FROM old JOIN operation_dispatched d ON d.line=old.id JOIN native_operations o ON o.id=d.operation_id JOIN copy USING(n) WHERE d.side_effect=1 AND (o.outcome IS NULL OR o.outcome<>'ok')",
-            ] {
-                tx.execute(&format!(
-                    "WITH old AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?1 AND id<=?2 AND id NOT IN (SELECT value FROM json_each(?4))),
-                     copy AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?3)
-                     {copy}"),
-                    params![source,last,id,excluded]).map_err(db_error)?;
-            }
-            let copied_taints: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM line_taints WHERE line IN (SELECT id FROM lines WHERE thread=?)",
-                    [id],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?;
-            if copied_taints != expected_lines {
-                return Err("复制对话来源分类行数校验失败，已回滚。".into());
             }
             id
         };

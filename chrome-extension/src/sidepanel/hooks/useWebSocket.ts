@@ -26,6 +26,7 @@ import { overlayStandbyFromError, useAgentStore, type AgentAction } from "../sto
 import { fleetSelectionRevision } from "../utils/fleet-progress"
 import { normalizeDocumentWarning, parseDocumentNotices } from "../utils/document-warning"
 import { codingControlAction } from "../utils/coding-control-message"
+import { creatingCodingThread } from "../utils/project-request"
 import type { ComputerTaskEventView, LLMConfig, Message, MessageAttachment, VoiceExternalState } from "../types"
 import { downloadMarkdown } from "../utils/obsidian-export"
 import { appEntriesForPanel, isAppsErrorMessage } from "../utils/apps-utils"
@@ -1177,8 +1178,10 @@ export function useWebSocket() {
           break
 
         case "thread.created": {
+          if (sender && !isDesktopBroadcast(sender)) return false
           // Upsert: don't duplicate if already added locally
           dispatch({ type: "UPSERT_THREAD", thread: msg.thread })
+          if (!activeThreadRef.current && creatingCodingThread()) break
           // Auto-select when:
           //  - quick action explicitly requests it, OR
           //  - no thread is currently active (fresh load: our new blank thread)

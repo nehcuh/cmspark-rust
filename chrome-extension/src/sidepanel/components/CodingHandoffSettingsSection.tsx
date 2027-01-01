@@ -85,7 +85,7 @@ export function CodingHandoffSettingsSection({
     const reqId = nextAcpListRequestId(type)
     setBusy(type === "acp.rediscover" ? "rediscover" : "adopt")
     const needsApproval = nativeReview && type !== "acp.rediscover"
-    setFlash(needsApproval ? { text: "请在桌面的「程序与工具」核对本次更改。", tone: "status" } : null)
+    setFlash(needsApproval ? { text: "请在桌面点击「待审批」，核对本次更改。", tone: "status" } : null)
     let settled = false
     let timer: ReturnType<typeof setTimeout> | null = null
     const cleanup = () => {
@@ -165,7 +165,7 @@ export function CodingHandoffSettingsSection({
               <strong>{a.display_name}</strong>
               <span style={styles.agentMeta}>{a.enabled ? "逐次批准" : "暂不可用"}</span>
             </li>)}
-          </ul> : <p style={styles.hint}>请在桌面的「工作资源 → 程序与工具」中保存 ACP 连接。只有你选择分享的名称会显示在这里。</p>}
+          </ul> : <p style={styles.hint}>请在桌面「设置 → ACP 智能体」选择「允许扩展查看名称」，再保存连接。这里只显示你分享的名称。</p>}
         </div>
         <button type="button" style={styles.redetect} disabled={busy !== "none"}
           onClick={() => runList("acp.rediscover", "已核对本机连接")}>重新检查连接</button>

@@ -255,9 +255,16 @@ impl Server {
     /// The prior pairing stays on disk until the new panel confirms possession.
     /// The caller must explicitly stop the existing connection first.
     pub(super) fn replace_extension(dir: &Path, tx: Sender<Event>) -> Result<Self, String> {
+        Self::replace_on(dir, tx, if cfg!(test) { &[0] } else { PAIRING_PORTS })
+    }
+
+    fn replace_on(dir: &Path, tx: Sender<Event>, allowed: &[u16]) -> Result<Self, String> {
         let old = key::remembered(dir)?.ok_or("没有可更换的扩展，请使用首次配对。")?;
-        let port = if cfg!(test) { 0 } else { old.1 };
-        Self::open(dir, &[port], Access::Replace(old), tx)
+        // Only explicit replacement can enroll a different extension. Prefer the
+        // original port but keep the prior binding until the new panel confirms.
+        let mut ports = allowed.to_vec();
+        ports.sort_by_key(|&port| port != old.1);
+        Self::open(dir, &ports, Access::Replace(old), tx)
     }
 
     pub(super) fn first_on_port(
@@ -267,7 +274,7 @@ impl Server {
         tx: Sender<Event>,
     ) -> Result<Self, String> {
         if previous.is_some_and(|id| !id.is_empty()) || key::remembered(dir)?.is_some() {
-            return Err("已有配对，请先重连扩展。若要连接另一份扩展，请点「更换扩展」。".into());
+            return Err("已配对。原扩展可直接重连，新安装的扩展请点「配对新扩展」。".into());
         }
         Self::open(dir, &[port], Access::First(Duration::from_secs(300)), tx)
     }

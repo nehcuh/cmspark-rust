@@ -2420,11 +2420,17 @@ fn phase3a_r3_live_nav_priority_exact_counts_atomic_stop_and_per_task_collapse(
         let toggle_a1 = gpui_kit::SharedString::from(format!("inline-timeline-toggle-{task_a1}"));
         let steps_a1 = gpui_kit::SharedString::from(format!("inline-timeline-steps-{task_a1}"));
         let steps_a2 = gpui_kit::SharedString::from(format!("inline-timeline-steps-{task_a2}"));
-        assert!(w.find(steps_a1.clone()).visible());
+        // Message actions add a row below each turn. Bring the first
+        // timeline header into view, then check the other turn independently.
         assert!(w.find(steps_a2.clone()).visible());
+        app.read(cx).list.clone().update(cx, |list, cx| list.scroll_to_item(1, cx));
+        w.render_frame(cx);
+        assert!(w.find(steps_a1.clone()).visible());
         w.click(toggle_a1, cx);
         w.render_frame(cx);
         assert!(w.try_find(steps_a1).is_none());
+        app.read(cx).list.clone().update(cx, |list, cx| list.scroll_to_item(3, cx));
+        w.render_frame(cx);
         assert!(
             w.find(steps_a2).visible(),
             "P2-F: collapsing Turn 1 timeline must NOT collapse Turn 2 timeline"

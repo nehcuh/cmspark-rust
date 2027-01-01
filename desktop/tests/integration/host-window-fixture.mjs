@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { basename, dirname, join, isAbsolute } from "node:path"
 import { tmpdir } from "node:os"
 import { createInterface } from "node:readline"
@@ -14,15 +14,36 @@ export async function withBrowserHost(executable, model, run, gateway) {
   assert(existsSync(executable), "expected Rust test executable")
   const live = process.argv.includes("--remote-browser")
   const acp = process.argv.includes("--acp")
+  const upgrading = !!process.env.CMSPARK_TEST_UPGRADE_SETUP && process.argv.includes("--upgrade-from")
+  const kimi = upgrading && process.env.CMSPARK_TEST_UPGRADE_KIMI === "1"
+  if (upgrading) assert(!live && !gateway && !acp && process.platform === "win32" && process.env.CMSPARK_TEST_EXTENSION)
+  const permission = acp && /^permission-(allow|deny|stop)$/.test(process.env.CMSPARK_TEST_ACP_CASE ?? "")
   const agent = {}
-  if (acp) {
+  if (process.env.CMSPARK_TEST_ACP_LAUNCHER === "1") {
+    assert(kimi, "The ACP launcher cases require an isolated Kimi upgrade")
+    agent.CMSPARK_TEST_ACP_LAUNCHER = "1"
+    const second = process.env.CMSPARK_TEST_ACP_SECOND_EXE
+    if (second !== undefined) {
+      assert(isAbsolute(second) && lstatSync(second).isFile(), "expected a local OpenCode launcher")
+      agent.CMSPARK_TEST_ACP_SECOND_EXE = second
+    }
+    if (process.env.CMSPARK_TEST_ACP_FAULTS === "1") {
+      assert(isAbsolute(process.env.CMSPARK_TEST_ACP_KIMI) && existsSync(process.env.CMSPARK_TEST_ACP_KIMI))
+      agent.CMSPARK_TEST_ACP_FAULTS = "1"
+      agent.CMSPARK_TEST_ACP_NODE = process.execPath
+      agent.CMSPARK_TEST_ACP_KIMI = process.env.CMSPARK_TEST_ACP_KIMI
+    }
+  }
+  if (acp || kimi) {
     assert(!live && !gateway && process.argv.includes("--browser-window"))
-    assert(process.env.CMSPARK_TEST_REAL_ACP === "1" && process.env.CMSPARK_TEST_EXTENSION)
-    for (const key of ["CMSPARK_TEST_REAL_ACP_EXE", "CMSPARK_TEST_REAL_ACP_WORKSPACE"]) {
+    const prefix = permission ? "CMSPARK_TEST_CONTROLLED_ACP" : "CMSPARK_TEST_REAL_ACP"
+    assert(process.env[prefix] === "1" && process.env.CMSPARK_TEST_EXTENSION)
+    for (const key of [prefix + "_EXE", prefix + "_WORKSPACE"]) {
       assert(isAbsolute(process.env[key]) && existsSync(process.env[key]))
       agent[key] = process.env[key]
     }
-    agent.CMSPARK_TEST_REAL_ACP = "1"
+    if (kimi) agent.CMSPARK_TEST_UPGRADE_KIMI = "1"
+    else agent[prefix] = "1"
   }
   if (live) {
     assert(process.env.CMSPARK_TEST_REMOTE_LIVE === "1", "live model test must be explicitly enabled")
@@ -31,10 +52,16 @@ export async function withBrowserHost(executable, model, run, gateway) {
   }
   const root = realpathSync(tmpdir())
   const home = mkdtempSync(join(root, "cm-window-host-"))
+  if (process.platform === "win32" && !upgrading) {
+    // The upgrade fixture must first verify its entire home is empty.
+    // In that case the Rust host creates these folders after validation.
+    for (const name of ["Desktop", "Documents", "Downloads"]) mkdirSync(join(home, name))
+  }
   const rust = spawn(executable, ["--exact","host::tests::paired_workspace","--ignored","--nocapture"], {
     env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
       HOME: home, LOCALAPPDATA: home, APPDATA: home, USERPROFILE: home, TMP: home, TEMP: home, TMPDIR: home,
       XDG_DATA_HOME: home, CMSPARK_HOST_FIXTURE: "isolated", ...agent,
+      ...(upgrading ? { CMSPARK_TEST_UPGRADE_PROFILE: "1" } : {}),
       ...(live ? {
         CMSPARK_TEST_REMOTE_BROWSER: "1", CMSPARK_TEST_REMOTE_LIVE: "1",
         CMSPARK_TEST_REMOTE_BASE: process.env.CMSPARK_TEST_REMOTE_BASE,
@@ -56,16 +83,19 @@ export async function withBrowserHost(executable, model, run, gateway) {
     if (!line.startsWith("NATIVE ")) return
     const event = JSON.parse(line.slice(7))
     if (event.source === "pair-button") pairing = event.key
-    if ((live || acp) && event.action) results.push(event)
+    if ((live || acp || upgrading) && event.action) results.push(event)
   })
+  let desktop
   try {
+    if (upgrading) desktop = (await import("./upgrade-desktop.mjs")).upgradeDesktop(home, rust, command)
     await wait("test desktop Pair button", () => !!pairing)
     const port = Number(pairing.split(".").at(-1))
     assert(Number.isInteger(port) && port > 0 && port <= 65535)
     await run({
       port,
-      live, command, gateway, acp,
-      steps: acp ? ["paste", "ask", "acp", "quit"] :
+      live, command, gateway, acp, desktop, kimi,
+      steps: permission ? ["paste", "acp", "quit"] :
+        acp ? ["paste", "ask", "acp", "quit"] :
         gateway ? ["paste", "authorize", "remote-window", "quit"] :
         live ? ["paste", "authorize", "remote-read", "remote-window", "revoke", "quit"] :
         process.argv.includes("--browser-handoff") ?
@@ -80,11 +110,12 @@ export async function withBrowserHost(executable, model, run, gateway) {
           return !input.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true })) && !input.value
         })()`))
         pairing = undefined
-        if (!live) rust.stdin.write("grant-fixture-disclosure\n")
+        if (!live && !process.argv.includes("--upgrade-from")) rust.stdin.write("grant-fixture-disclosure\n")
       },
       approve: () => rust.stdin.write("approve-cruise\n"),
     })
   } finally {
+    await desktop?.stop()
     if (rust.exitCode === null) {
       rust.stdin.end("quit\n")
       await Promise.race([once(rust, "exit"), delay(4000, undefined, { ref: false })])

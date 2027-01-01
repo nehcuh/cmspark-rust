@@ -471,6 +471,7 @@ impl Store {
              WHERE t.archived=0 AND t.pinned=0 AND h.trashed IS NULL
                AND t.id NOT IN (?1,?2) AND t.updated BETWEEN ?3 AND ?4
                AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.thread=t.id AND d.body<>'')
+               AND NOT EXISTS (SELECT 1 FROM acp_history WHERE thread=t.id)
                AND NOT EXISTS (SELECT 1 FROM mini_draft WHERE thread=h.public_id)
                AND NOT EXISTS (SELECT 1 FROM mini_shelf WHERE thread=h.public_id)
                AND NOT EXISTS (SELECT 1 FROM editor_reminders WHERE row_id=t.id)

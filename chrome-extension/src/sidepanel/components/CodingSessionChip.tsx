@@ -4,6 +4,7 @@ import { useEffect, useRef, type CSSProperties } from "react"
 import { tokens } from "../ui/tokens"
 import { codingHandoffCopy } from "../coding-handoff/copy"
 import { codingDraft, pendingDraft } from "../coding-handoff/drafts"
+import { turnView } from "../coding-handoff/native-turn"
 import { isModeCInvolved, modeCBannerText, modeCStopLabel, modeCStopTitle } from "../coding-handoff/embed-entry"
 import type { CodingSessionState } from "../store/agentStore"
 import { useAgentStore, codingSessionBelongsToThread, selectCodingOperationError, selectCodingManualEntry } from "../store/agentStore"
@@ -26,6 +27,7 @@ export function CodingSessionChip({
     currentState.current.activeCodingSelectionRevision === state.activeCodingSelectionRevision
   const live = session.state === "running" || session.state === "offered" || session.state === "confirmed"
   const stopControl = useCodingStop(session)
+  const turn = turnView(session,state.connectionState === "connected")
   const actionError = selectCodingOperationError(state, session)
   const manualEntry = selectCodingManualEntry(state, session)
   const draft = codingDraft(state.codingDrafts, session.threadId, session.sessionId)
@@ -33,7 +35,7 @@ export function CodingSessionChip({
 
   useEffect(() => {
     if (session.state !== "closed" || session.executionPhase === "preparing" || session.executionPhase === "running" || session.executionPhase === "closing") return
-    if (actionError || manualEntry || draft?.text || draft?.submission || waiting) return
+    if (session.nativeTurn || actionError || manualEntry || draft?.text || draft?.submission || waiting) return
     // Do not auto-dismiss while applyable diffs remain (UX: 应用 diff must stay reachable)
     if (session.hasPendingDiff) return
     const t = window.setTimeout(() => {
@@ -41,7 +43,7 @@ export function CodingSessionChip({
         threadRevision: state.activeThreadSelectionRevision, selectionRevision: state.activeCodingSelectionRevision })
     }, 12_000)
     return () => window.clearTimeout(t)
-  }, [state.activeThreadSelectionRevision, state.activeCodingSelectionRevision, session.state, session.executionPhase, session.sessionId, session.hasPendingDiff, actionError, manualEntry, draft, waiting, dispatch])
+  }, [state.activeThreadSelectionRevision, state.activeCodingSelectionRevision, session.state, session.executionPhase, session.sessionId, session.hasPendingDiff, session.nativeTurn, actionError, manualEntry, draft, waiting, dispatch])
   const peers = (state.codingSessionIdsByThread[session.threadId] || []).map(id => state.codingSessionsById[id]).filter(Boolean)
   const counts = { offered: peers.filter(row => row.state === "offered").length,
     preparing: peers.filter(row => row.executionPhase === "preparing").length,
@@ -81,8 +83,9 @@ export function CodingSessionChip({
   return (
     <div style={{ ...styles.row, ...(compact ? styles.compact : {}) }} role="status" aria-label="编程助手会话">
       <div style={styles.meta}>
-        <span style={styles.dot} data-live={live ? "1" : "0"} />
+        <span style={styles.dot} data-live={(turn ? turn.phase === "working" : live) ? "1" : "0"} />
         <span style={styles.title}>
+          {turn ? <>{turn.title} · {session.displayName || session.agentId} · {modeBadge}</> : <>
           {codingHandoffCopy.productName} · {label} · {modeBadge}
           {session.transport ? ` · ${session.transport}` : ""}
           {session.cancelConfirmed || session.cancelled ? " · 已停止" : live
@@ -90,14 +93,15 @@ export function CodingSessionChip({
             : session.state === "closed"
               ? ` · ${codingHandoffCopy.statusDone}`
               : ` · ${session.state}`}
+          </>}
         </span>
       </div>
-      {!compact && tail ? <div style={styles.tail}>{tail}</div> : null}
+      {!compact && (turn ? turn.progress : tail) ? <div style={styles.tail}>{turn ? turn.progress : tail}</div> : null}
       {session.error && !(session.state === "closed" && session.error === "cancelled") ? <div style={styles.err}>{session.error}</div> : null}
       {stopControl.error ? <div style={styles.err} role="alert">{stopControl.error}</div> : null}
       {actionError ? <div style={styles.err} role="alert">{actionError}</div> : null}
       {waiting?.submission?.phase === "unknown" ? <div role="status">请打开面板核对上次发送结果。</div> : null}
-      {stopControl.pending ? <div role="status">停止请求已发送，等待本机会话确认。</div> : null}
+      {stopControl.pending ? <div role="status">{turn?.hint || "停止请求已发送，等待本机会话确认。"}</div> : null}
       {live && modeCHint ? (
         <div style={styles.modeCHint}>{modeCBannerText(session.localTerminal)}</div>
       ) : null}
@@ -106,18 +110,18 @@ export function CodingSessionChip({
           if (!codingSessionBelongsToThread(session, state.activeThreadId)) return
           window.dispatchEvent(new CustomEvent("cmspark:open-coding-handoff"))
         }}>{codingHandoffCopy.ctaOpenPanel}</button>
-        {live ? (
+        {(turn ? turn.canStop : live) ? (
           <button
             type="button"
             style={styles.stop}
             onClick={stopControl.stop}
-            disabled={stopControl.pending}
-            title={modeCStopTitle(session.localTerminal, session.openLocalTerminal)}
+            disabled={stopControl.pending || turn?.stopping}
+            title={turn?.stopLabel ?? modeCStopTitle(session.localTerminal, session.openLocalTerminal)}
           >
-            {modeCStopLabel(session.localTerminal, session.openLocalTerminal)}
+            {turn?.stopLabel ?? modeCStopLabel(session.localTerminal, session.openLocalTerminal)}
           </button>
         ) : null}
-        {!live && session.state === "closed" ? (
+        {!turn && !live && session.state === "closed" ? (
           <button type="button" style={styles.stop} onClick={onFollowup} disabled={!!waiting || state.connectionState !== "connected"}>
             {codingHandoffCopy.ctaFollowup}
           </button>
