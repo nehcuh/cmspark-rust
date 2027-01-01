@@ -16,8 +16,13 @@ fn node(root: &Path) -> PathBuf {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // Discovery resolves directory aliases, including macOS /var -> /private/var.
+        path.canonicalize().unwrap()
     }
-    path
+    #[cfg(windows)]
+    {
+        path
+    }
 }
 
 #[test]
@@ -31,6 +36,23 @@ fn npm_discovery_skips_missing_runtimes_and_wrappers_and_does_not_probe() {
     let program = node(&root);
     assert_eq!(nodes(&dirs), [program]);
     assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn npm_discovery_deduplicates_directory_aliases_and_checks_the_real_runtime() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = fixture_project();
+    let real = temp.path().join("bin");
+    let alias = temp.path().join("alias");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &alias).unwrap();
+    let program = node(&real);
+    let dirs = [alias, real];
+    assert_eq!(nodes(&dirs).as_slice(), std::slice::from_ref(&program));
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(nodes(&dirs).is_empty());
+    assert_eq!(fs::read_dir(&dirs[1]).unwrap().count(), 1);
 }
 
 #[gpui_kit::test]

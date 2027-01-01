@@ -944,6 +944,8 @@ pub struct Browser {
     #[cfg(test)]
     after_wait_poll_sleep_hook: Option<WaitErrHook>,
     #[cfg(test)]
+    last_wait_budget: Option<Duration>,
+    #[cfg(test)]
     before_final_snapshot_nav_check_hook: Option<WaitErrHook>,
 }
 
@@ -1066,6 +1068,8 @@ impl Browser {
             before_wait_err_classify_hook: None,
             #[cfg(test)]
             after_wait_poll_sleep_hook: None,
+            #[cfg(test)]
+            last_wait_budget: None,
             #[cfg(test)]
             before_final_snapshot_nav_check_hook: None,
         };
@@ -1347,6 +1351,8 @@ impl Browser {
             before_wait_err_classify_hook: None,
             #[cfg(test)]
             after_wait_poll_sleep_hook: None,
+            #[cfg(test)]
+            last_wait_budget: None,
             #[cfg(test)]
             before_final_snapshot_nav_check_hook: None,
         };
@@ -2809,6 +2815,10 @@ impl Browser {
             return Err(WAIT_TIMEOUT_ERR.into());
         }
         let condition_until = Instant::now() + effective_dur;
+        #[cfg(test)]
+        {
+            self.last_wait_budget = Some(effective_dur);
+        }
         let is_pumped = self.pipe.is_pumped();
         loop {
             // Check condition expiry FIRST before takeover interruption (`R9-P1-05`):
@@ -3745,6 +3755,8 @@ impl Browser {
             #[cfg(test)]
             after_wait_poll_sleep_hook: None,
             #[cfg(test)]
+            last_wait_budget: None,
+            #[cfg(test)]
             before_final_snapshot_nav_check_hook: None,
         }
     }
@@ -3784,6 +3796,8 @@ impl Browser {
                 before_wait_err_classify_hook: None,
                 #[cfg(test)]
                 after_wait_poll_sleep_hook: None,
+                #[cfg(test)]
+                last_wait_budget: None,
                 #[cfg(test)]
                 before_final_snapshot_nav_check_hook: None,
             },

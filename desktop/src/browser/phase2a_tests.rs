@@ -4404,7 +4404,7 @@ fn phase2a_real_chrome_locked_profile_returns_explicit_cleanup_failed() {
 
 /// Phase 2B Round 4 (`R3-P1-09` & `R3-P1-10`):
 /// - Real `Browser::execute_settled_with_budget` on `Action::WaitFor` with small remaining
-///   active budget (`5ms` / `0ms`) MUST NOT clamp duration up to `50ms`!
+///   active budget (`8ms` / `0ms`) MUST NOT clamp duration up to `50ms`!
 /// - Real `Browser::resume` pre-navigation `about:blank` path MUST perform LIVE CDP
 ///   `Page.getFrameTree` + `Runtime.evaluate("location.href")` verification and fail closed
 ///   if the live document navigated away from `about:blank`!
@@ -4413,9 +4413,8 @@ fn r3_p1_09_and_p1_10_real_cdp_wait_budget_no_clamp_and_blank_resume_live_verify
     use super::pipe::PumpCmd;
     use std::sync::mpsc;
 
-    // 1. `R3-P1-10`: WaitFor with `remaining_active = Some(Duration::ZERO)` returns WAIT_TIMEOUT
-    //    immediately without issuing any CDP probe, and `Some(Duration::from_millis(8))` finishes
-    //    strictly under 45ms (NEVER clamped up to 50ms)!
+    // 1. R3-P1-10: an exhausted budget rejects dispatch. Observe the actual
+    // deadline budget for a short wait since OS scheduling can delay wakeup.
     {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PumpCmd>();
         let probes = Arc::new(AtomicUsize::new(0));
@@ -4516,7 +4515,9 @@ fn r3_p1_09_and_p1_10_real_cdp_wait_budget_no_clamp_and_blank_resume_live_verify
             "zero remaining_active MUST return WALL_CLOCK_EXCEEDED immediately, got {zero_res:?}"
         );
         assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert_eq!(browser.last_wait_budget, None);
 
+        let remaining = Duration::from_millis(8);
         let started = Instant::now();
         let tiny_res = browser.execute_settled_with_budget(
             Action::WaitFor {
@@ -4524,16 +4525,16 @@ fn r3_p1_09_and_p1_10_real_cdp_wait_budget_no_clamp_and_blank_resume_live_verify
                 timeout_ms: 5_000,
             },
             &cancel,
-            Some(Duration::from_millis(8)),
+            Some(remaining),
         );
-        let elapsed = started.elapsed();
         assert!(
             matches!(tiny_res, Err(ActionError::FailedBeforeDispatch(ref m)) if m == WAIT_TIMEOUT_ERR),
             "small remaining_active MUST return WAIT_TIMEOUT, got {tiny_res:?}"
         );
+        assert_eq!(browser.last_wait_budget, Some(remaining));
         assert!(
-            elapsed < Duration::from_millis(45),
-            "WaitFor with 8ms remaining_active MUST NOT clamp up to 50ms (took {elapsed:?})"
+            started.elapsed() >= remaining,
+            "wait ended before its deadline"
         );
         drop(browser);
         pump.join().unwrap();
